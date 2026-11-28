@@ -1858,7 +1858,30 @@ async function verifyFrontendUI() {
     await sleep(100);
     await evaluate(`document.querySelector('#settingsDialog .settings-content .segmented button:nth-child(2)').click()`);
     await sleep(200);
+    // Verify all 5 permission modes (including highest full_auto 完全托管) render cleanly on one row without wrap/overflow
+    const policyBarAudit = await evaluate(`(() => {
+      const bar = document.querySelector('#agentPolicyModeBar');
+      const btns = [...document.querySelectorAll('#agentPolicyModeBar button')];
+      const barRect = bar?.getBoundingClientRect();
+      return {
+        modes: btns.map(b => b.getAttribute('data-policy-mode')),
+        labels: btns.map(b => b.textContent?.trim()),
+        maxBtnHeight: Math.max(0, ...btns.map(b => b.getBoundingClientRect().height)),
+        maxOverflow: barRect ? Math.max(0, ...btns.map(b => b.getBoundingClientRect().right - barRect.right)) : 999,
+      };
+    })()`);
+    assert.deepEqual(
+      policyBarAudit.modes,
+      ['readonly', 'smart', 'ask_all', 'trusted', 'full_auto'],
+      'Expected all 5 permission modes in #agentPolicyModeBar, got ' + JSON.stringify(policyBarAudit),
+    );
+    assert.ok(policyBarAudit.maxBtnHeight <= 36, 'Expected single-row permission buttons without wrap, got ' + JSON.stringify(policyBarAudit));
+    assert.ok(policyBarAudit.maxOverflow <= 1, 'Expected zero horizontal overflow in #agentPolicyModeBar, got ' + JSON.stringify(policyBarAudit));
+    await click('#agentPolicyModeBar button[data-policy-mode="full_auto"]');
+    await until(() => evaluate("document.querySelector('.policy-mode-hint')?.textContent?.includes('最高权限')"), 'full_auto policy hint');
     await shot('12-Redaction-Engine');
+    await click('#agentPolicyModeBar button[data-policy-mode="trusted"]');
+    await until(() => evaluate("document.querySelector('.policy-mode-hint')?.textContent?.includes('常规运维自动放行')"), 'restored trusted policy hint');
     // Also exercise collapsible advanced rules & redaction tester
     await evaluate(`document.querySelector('#advancedGuardFold summary').click()`);
     await sleep(150);
@@ -2609,37 +2632,62 @@ async function verifyFrontendUI() {
     await click('#connectDialog [data-close]');
     await until(() => evaluate("!document.querySelector('#connectDialog')"), 'closed edit host modal');
 
-    // Verify High-Risk Agent Approval Dialog button hierarchy (neutral 拒绝 .btn + solid danger 允许一次 .btn-danger-solid)
+    // Verify High-Risk Agent Approval Dialog: uncrushable multi-line command box, bounded audit badges, and button hierarchy
     await evaluate(`window.runtime.EventsEmit('agent:approval', {
       id: 'req-danger-1',
       source: 'mcp',
       clientName: 'Claude Code',
       host: 'Tokyo Production',
       tool: 'shell_exec',
-      summary: 'rm -rf /var/tmp/old-release && systemctl restart nginx',
+      summary: [
+        'export LC_ALL=C',
+        'rm -rf /var/tmp/old-release && systemctl restart nginx',
+        'python3 - <<\\'PY\\'',
+        'import json, os, platform',
+        'print(json.dumps({"host": platform.node(), "cwd": os.getcwd()}))',
+        'PY',
+      ].join('\\n'),
       reason: '包含不可逆删除与服务重启操作，请人工核对后放行',
       risk: 'danger',
       canRememberSession: false,
       segments: [
         { raw: 'rm -rf /var/tmp/old-release', program: 'rm', args: ['-rf', '/var/tmp/old-release'], wrapped: false, hasRedir: false, risk: 'danger', reason: '递归删除' },
-        { raw: 'systemctl restart nginx', program: 'systemctl', args: ['restart', 'nginx'], wrapped: false, hasRedir: false, risk: 'caution', reason: '服务重启' }
+        { raw: 'systemctl restart nginx', program: 'systemctl', args: ['restart', 'nginx'], wrapped: false, hasRedir: false, risk: 'caution', reason: '服务重启' },
+        ...Array.from({ length: 30 }, (_, idx) => ({
+          raw: idx % 2 === 0 ? 'echo step_' + idx + '_very_long_segment_token_for_overflow_guard_check' : 'import',
+          program: idx % 2 === 0 ? 'very_long_command_name_that_must_truncate_cleanly_inside_card_' + idx : 'import',
+          args: [],
+          wrapped: false,
+          hasRedir: false,
+          risk: 'caution',
+        }))
       ]
     })`);
     await until(() => evaluate("!!document.querySelector('#agentApprovalDialog')"), 'high-risk agent approval dialog');
     const approvalAudit = await evaluate(`(() => {
       const sheet = document.querySelector('#agentApprovalDialog .modal-sheet');
+      const cmdBox = document.querySelector('#agentApprovalCommand');
+      const card = document.querySelector('#agentApprovalDialog .approval-audit-card');
+      const pills = [...document.querySelectorAll('#agentApprovalDialog .approval-seg-pill')];
       const btns = [...document.querySelectorAll('#agentApprovalDialog .modal-footer button')];
       const denyBtn = btns.find(b => b.textContent.includes('拒绝'));
       const allowBtn = btns.find(b => b.textContent.includes('允许一次'));
+      const cmdRect = cmdBox?.getBoundingClientRect();
+      const cardRect = card?.getBoundingClientRect();
+      const maxOverflow = cardRect ? Math.max(0, ...pills.map(p => p.getBoundingClientRect().right - cardRect.right)) : 999;
       return {
         role: sheet?.getAttribute('role') || '',
         ariaModal: sheet?.getAttribute('aria-modal') || '',
+        cmdHeight: cmdRect ? Math.round(cmdRect.height) : 0,
+        maxOverflow: Math.round(maxOverflow),
         denyClasses: denyBtn ? [...denyBtn.classList] : [],
         allowClasses: allowBtn ? [...allowBtn.classList] : [],
       };
     })()`);
     assert.equal(approvalAudit.role, 'dialog', 'Expected role="dialog" on #agentApprovalDialog');
     assert.equal(approvalAudit.ariaModal, 'true', 'Expected aria-modal="true" on #agentApprovalDialog');
+    assert.ok(approvalAudit.cmdHeight >= 72, 'Expected #agentApprovalCommand never crushed by audit segments, got ' + JSON.stringify(approvalAudit));
+    assert.ok(approvalAudit.maxOverflow <= 1, 'Expected zero horizontal pill overflow in approval audit card, got ' + JSON.stringify(approvalAudit));
     assert.equal(approvalAudit.denyClasses.includes('btn-danger'), false, 'Expected neutral .btn (not .btn-danger) on 拒绝 button, got ' + JSON.stringify(approvalAudit));
     assert.equal(approvalAudit.allowClasses.includes('btn-danger-solid'), true, 'Expected .btn-danger-solid on high-risk 允许一次 button, got ' + JSON.stringify(approvalAudit));
     await sleep(160);

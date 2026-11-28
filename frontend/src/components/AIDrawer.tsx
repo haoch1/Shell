@@ -480,7 +480,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
 
               {msg.content && (
                 <React.Suspense fallback={null}>
-                  <AIReplyMarkdown text={msg.content} hasActiveSession={hasActiveSession}
+                  <AIReplyMarkdown text={msg.content} hasActiveSession={hasActiveSession && !msg.running && !msg.error}
                     onInsertCommand={onInsertCommand} onToast={onToast} />
                 </React.Suspense>
               )}

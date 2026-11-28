@@ -81,7 +81,7 @@ $standaloneExe = Join-Path $releaseDir "Shell-Windows-x64.exe"
 $zipFile = Join-Path $releaseDir "Shell-Windows-x64.zip"
 Copy-Item -LiteralPath $app -Destination $standaloneExe -Force
 if (Test-Path $zipFile) { Remove-Item -LiteralPath $zipFile -Force }
-Compress-Archive -Path "$package/*" -DestinationPath $zipFile -CompressionLevel Optimal
+[IO.Compression.ZipFile]::CreateFromDirectory($package, $zipFile, [IO.Compression.CompressionLevel]::SmallestSize, $false)
 
 $exeHash = (Get-FileHash -LiteralPath $standaloneExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $zipHash = (Get-FileHash -LiteralPath $zipFile -Algorithm SHA256).Hash.ToLowerInvariant()

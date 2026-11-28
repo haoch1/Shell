@@ -5039,12 +5039,66 @@ input[type="checkbox"]:focus-visible {
   line-height: 1.56;
   color: var(--ink-primary);
   user-select: text;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .ai-md-p {
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.ai-md :is(h1, h2, h3, h4, h5, h6, ol, ul, blockquote, hr) {
+  margin: 0;
+}
+
+.ai-md :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1.08em;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.ai-md :is(h1, h2) {
+  font-size: 1.23em;
+}
+
+.ai-md :is(ol, ul) {
+  padding-inline-start: 20px;
+}
+
+.ai-md blockquote {
+  padding-inline-start: 9px;
+  border-inline-start: 2px solid var(--border-control);
+  color: var(--ink-secondary);
+}
+
+.ai-md hr {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.ai-md a {
+  color: var(--accent);
+  text-underline-offset: 2px;
+}
+
+.ai-md table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.ai-md :is(th, td) {
+  padding: 4px 8px;
+  border: 1px solid var(--border-card);
+}
+
+.ai-md th {
+  background: var(--bg-surface-subtle);
 }
 
 .ai-inline-code {

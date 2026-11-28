@@ -2709,6 +2709,8 @@ async function verifyFrontendUI() {
     await verifySplitWorkspace({ call, evaluate, until, click });
     const exportRect = await verifyHostExport({ call, evaluate, until, click, shot });
     await verifyEmptyHostExport({ call, evaluate, until, click, expectedRect: exportRect });
+    const { verifyAIMarkdown } = await import('./ai-markdown.mjs');
+    await verifyAIMarkdown({ call, evaluate, until, click });
 
     assert.deepEqual(exceptions, [], 'Expected zero uncaught runtime exceptions');
     assert.deepEqual(consoleErrors, [], 'Expected zero console.error messages');

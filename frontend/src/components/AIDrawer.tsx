@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle, ArrowUp, Check, ChevronRight, Copy, Loader2, Play,
+  AlertCircle, ArrowUp, Check, ChevronRight, Loader2,
   RotateCcw, Settings, Shield, Sparkles, Square, Terminal, X,
 } from 'lucide-react';
 import type { AgentStatusView, AgentStepEvent, AgentTurn, AIConfigView, PermissionMode } from '../types/shell';
-import { copyToClipboard, errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
+import { errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
 import { AI_CLI_PRESETS, AI_PRESETS } from '../lib/aiPresets';
 import { getCachedAIModels, loadAIModelsCache, normalizeModelCacheKey, writeCachedAIModels, writeCachedSelectedAIModel } from '../lib/aiModelCache';
 import { Select, type SelectOption } from './ui/Select';
@@ -119,81 +119,9 @@ function formatToolStepBody(tool: string, output?: string, error?: string): stri
   return output;
 }
 
-function renderLightMarkdown(
-  text: string,
-  hasActiveSession: boolean,
-  onCopy: (code: string) => void,
-  onRun: (code: string) => void,
-): React.ReactNode {
-  const nodes: React.ReactNode[] = [];
-  const fenceRe = /```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g;
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-  let k = 0;
-
-  const renderCode = (s: string) =>
-    s.split(/(`[^`\n]+`)/g).map((tok, i) =>
-      tok.startsWith('`') && tok.endsWith('`') && tok.length > 2 ? (
-        <code key={i} className="ai-inline-code">{tok.slice(1, -1)}</code>
-      ) : (
-        <React.Fragment key={i}>{tok}</React.Fragment>
-      ),
-    );
-
-  const renderInline = (s: string) =>
-    s.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).map((tok, i) => {
-      if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-        return <code key={i} className="ai-inline-code">{tok.slice(1, -1)}</code>;
-      }
-      if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-        return <strong key={i}>{renderCode(tok.slice(2, -2))}</strong>;
-      }
-      return <React.Fragment key={i}>{tok}</React.Fragment>;
-    });
-
-  const pushProse = (prose: string) => {
-    for (const block of prose.split(/\n{2,}/)) {
-      const trimmed = block.trim();
-      if (trimmed) nodes.push(<p key={`p-${k++}`} className="ai-md-p">{renderInline(trimmed)}</p>);
-    }
-  };
-
-  while ((match = fenceRe.exec(text)) !== null) {
-    if (match.index > lastIdx) pushProse(text.slice(lastIdx, match.index));
-    const lang = match[1]?.trim() || 'shell';
-    const code = match[2].replace(/\r?\n$/, '');
-    nodes.push(
-      <div key={`c-${k++}`} className="ai-code-block">
-        <div className="ai-code-head">
-          <span className="mono">{lang}</span>
-          <div className="ai-code-actions">
-            <button type="button" className="ai-code-btn" onClick={() => onCopy(code)}>
-              <Copy size={11} />
-              复制
-            </button>
-            {hasActiveSession && code.trim() && (
-              <button type="button" className="ai-code-btn is-run" onClick={() => onRun(code.trim())}>
-                <Play size={10.5} />
-                运行
-              </button>
-            )}
-          </div>
-        </div>
-        <pre className="ai-code-pre"><code>{code}</code></pre>
-      </div>,
-    );
-    lastIdx = fenceRe.lastIndex;
-  }
-  if (lastIdx < text.length) pushProse(text.slice(lastIdx));
-  return <div className="ai-md">{nodes}</div>;
-}
-
-const AssistantContent = React.memo(function AssistantContent({
-  text, hasActiveSession, onInsertCommand, onToast,
-}: Pick<AIDrawerProps, 'hasActiveSession' | 'onInsertCommand' | 'onToast'> & { text: string }) {
-  return renderLightMarkdown(text, hasActiveSession,
-    (code) => { void copyToClipboard(code); onToast('已复制代码'); },
-    (code) => onInsertCommand(code, true));
+const AIReplyMarkdown = React.lazy(async () => {
+  const { AIReplyMarkdown } = await import('./AIReplyMarkdown');
+  return { default: AIReplyMarkdown };
 });
 
 export const AIDrawer: React.FC<AIDrawerProps> = ({
@@ -551,8 +479,10 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
               )}
 
               {msg.content && (
-                <AssistantContent text={msg.content} hasActiveSession={hasActiveSession}
-                  onInsertCommand={onInsertCommand} onToast={onToast} />
+                <React.Suspense fallback={null}>
+                  <AIReplyMarkdown text={msg.content} hasActiveSession={hasActiveSession}
+                    onInsertCommand={onInsertCommand} onToast={onToast} />
+                </React.Suspense>
               )}
 
               {msg.running && (

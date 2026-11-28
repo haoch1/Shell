@@ -89,7 +89,7 @@ func buildAgentSystemPrompt(hostLabel string) string {
 		"如果用户问的是纯知识问答或与主机无关的问题，无需调用工具，直接简洁回答。" +
 		"所有工具输出都已自动脱敏（[REDACTED:...]），切勿尝试绕过安全策略；修改或高危操作会自动弹出确认，变更前请明确最小影响范围。" +
 		"当目标是本机 Windows 终端时，请严格使用对应本机 Shell 语法（PowerShell/CMD/Git Bash/WSL）执行。" +
-		"最终总结简洁直击重点（中文，必要时仅给简短关键数据或代码块，不要长篇大论）。"
+		"最终回复使用简洁的中文 Markdown，按需使用标题、列表、表格和标注语言的代码块。"
 	if hostLabel != "" {
 		sysPrompt += "\n当前活动目标：" + hostLabel
 	} else {

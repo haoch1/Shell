@@ -1339,7 +1339,7 @@ async function verifyFrontendUI() {
     await sleep(250);
     await shot('05-Terminal-Tunnels');
 
-    // AI Drawer (direct-execution conversational flow: zero mode tabs, target bar, quick chips, Enter-to-run collapsible step + summary)
+    // AI Drawer starts with an empty thread and keeps the target and composer available.
     await click('#aiOpen');
     await until(() => evaluate("!!document.querySelector('#aiDrawer')"), 'AI drawer');
     const aiEmptyAudit = await evaluate(`(() => {
@@ -1348,14 +1348,14 @@ async function verifyFrontendUI() {
         segmentedCount: document.querySelectorAll('#aiDrawer .segmented').length,
         hasLegacyModeTabs: drawerText.includes('写命令') || drawerText.includes('查报错') || drawerText.includes('自动运维'),
         targetText: document.querySelector('#aiDrawer .ai-target-bar')?.textContent?.trim() || '',
-        quickChipCount: document.querySelectorAll('#aiDrawer .ai-quick-chip').length,
+        threadEmpty: document.querySelector('#aiDrawer .ai-thread')?.childNodes.length === 0,
         hasPromptInput: Boolean(document.querySelector('#aiPromptInput')),
       };
     })()`);
     assert.equal(aiEmptyAudit.segmentedCount, 0, 'Expected legacy 3-mode .segmented tabs completely removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
     assert.equal(aiEmptyAudit.hasLegacyModeTabs, false, 'Expected legacy 写命令/查报错/自动运维 tabs completely removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
     assert.ok(aiEmptyAudit.targetText.includes('Tokyo Production'), 'Expected .ai-target-bar showing active session Tokyo Production, got ' + JSON.stringify(aiEmptyAudit));
-    assert.equal(aiEmptyAudit.quickChipCount, 4, 'Expected 4 contextual quick chips in AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
+    assert.equal(aiEmptyAudit.threadEmpty, true, 'Expected a blank AI thread before the first message');
     assert.equal(aiEmptyAudit.hasPromptInput, true, 'Expected #aiPromptInput composer textarea');
     await click('#aiPromptInput');
     await evaluate(`(() => {

@@ -50,20 +50,6 @@ interface ChatMessage {
 
 const MAX_SELECTION_CHARS = 6000;
 
-const SSH_QUICK_CHIPS = [
-  '巡检当前服务器的 CPU、内存与磁盘占用',
-  '查看所有监听端口及对应服务进程',
-  '检查异常失败的 systemd 服务和最近报错日志',
-  '查看运行中的 Docker 容器及资源占用',
-];
-
-const LOCAL_QUICK_CHIPS = [
-  '查看当前占用 CPU 和内存最高的 5 个进程',
-  '检查本机所有监听端口及对应程序',
-  '查看各磁盘分区剩余空间与网络 IP 配置',
-  '读取最近终端输出并排查异常报错',
-];
-
 const countLines = (s: string) => (s.trim() ? s.trim().split(/\r?\n/).length : 0);
 const truncateSelection = (raw: string) => {
   const s = raw.trim();
@@ -401,7 +387,6 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
   const targetText = hasActiveSession
     ? (isLocalSession ? `当前目标 · ${activeSessionName || '本机终端'} · 本机` : `当前目标 · ${activeSessionName || 'SSH 会话'}`)
     : '未连接会话 · 可直接提问或指定已保存主机';
-  const quickChips = isLocalSession ? LOCAL_QUICK_CHIPS : SSH_QUICK_CHIPS;
   const attachedLines = countLines(attachedSelection);
   const canSend = Boolean(prompt.trim() || attachedSelection.trim());
 
@@ -452,19 +437,8 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
       )}
 
       <div ref={threadRef} className="ai-thread">
-        {visibleMessages.length === 0 ? (
-          <div className="ai-empty-state">
-            <p className="ai-empty-hint">发送需求即自动在当前终端排查与执行，危险操作会先征得确认。</p>
-            <div className="ai-quick-chips">
-              {quickChips.map((chip) => (
-                <button key={chip} type="button" className="ai-quick-chip" disabled={!configLoaded || running} onClick={() => void sendMessage(chip)}>
-                  {chip}
-                </button>
-              ))}
-            </div>
-          </div>
-        ) : (
-          visibleMessages.map((msg) => msg.role === 'user' ? (
+        {visibleMessages.map((msg) => (
+          msg.role === 'user' ? (
             <div key={msg.id} className="ai-msg-user">
               {msg.selectionLines ? (
                 <span className="ai-msg-sel-tag"><Terminal size={11} />终端选区 · {msg.selectionLines} 行</span>
@@ -521,8 +495,8 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
                 </div>
               )}
             </div>
-          ))
-        )}
+          )
+        ))}
       </div>
 
       <div className="ai-composer">

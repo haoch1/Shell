@@ -4880,52 +4880,6 @@ input[type="checkbox"]:focus-visible {
   gap: 12px;
 }
 
-.ai-empty-state {
-  margin: auto 0;
-  padding: 6px 2px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.ai-empty-hint {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--ink-tertiary);
-  padding: 0 2px;
-}
-
-.ai-quick-chips {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ai-quick-chip {
-  text-align: left;
-  padding: 8px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-card);
-  background: var(--bg-surface-subtle);
-  color: var(--ink-primary);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 1.4;
-  cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.ai-quick-chip:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-control);
-}
-
-.ai-quick-chip:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
 .ai-msg-user {
   display: flex;
   flex-direction: column;

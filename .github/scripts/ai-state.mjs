@@ -64,9 +64,10 @@ export async function verifyAIState({ call, evaluate, until, click }) {
   await click('.host-row[data-profile-id="p1"]');
   await wait('first fixture session', () => document.querySelector('.xterm-screen') && !document.querySelector('#sftpBtn').disabled);
   await click('#aiOpen');
-  await wait('ready AI on first session', () => document.querySelector('.ai-target-text')?.textContent.includes('Tokyo Production') &&
-    document.querySelector('.ai-quick-chip')?.disabled === false);
+  await wait('AI on first session', () => document.querySelector('.ai-target-text')?.textContent.includes('Tokyo Production') &&
+    !!document.querySelector('#aiPromptInput'));
   await fill('#aiPromptInput', 'first private fixture question');
+  await wait('first fixture question enabled', () => document.querySelector('#aiSubmitBtn')?.disabled === false);
   await click('#aiSubmitBtn');
   await wait('pending first fixture question', () => !!window.aiStateFixture.finishFirst);
   await fill('#aiPromptInput', 'unsent first draft');

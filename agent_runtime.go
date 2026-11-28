@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/haoch1/Shell/internal/agentbridge"
@@ -511,8 +513,11 @@ func (a *App) ListTools() []agentbridge.ToolSpec {
 	}
 }
 
-func (a *App) mirrorToTerminal(sessionID, text string) {
-	if sessionID == "" || text == "" {
+func (a *App) mirrorToTerminal(sessionID string, entry *liveSession, text string) {
+	a.mu.Lock()
+	current := a.live[sessionID]
+	a.mu.Unlock()
+	if entry == nil || current != entry || text == "" {
 		return
 	}
 	data := []byte(text)
@@ -535,10 +540,82 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:n]
 }
 
-func formatMirrorLines(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\n", "\r\n")
-	return s
+// Consume CSI and terminal control strings (OSC, DCS, SOS, PM, APC), including C1 forms.
+var mirrorEscapes = regexp.MustCompile(`(?:\x1b\[|\x{009b})[0-?]*[ -/]*[@-~]|(?:\x1b[P\]X^_]|[\x{0090}\x{0098}\x{009d}-\x{009f}])[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c}|$)|\x1b[ -/]*[0-~]`)
+
+func mirrorPlainText(text string) string {
+	if mirrorEscapes.MatchString(text) {
+		text = mirrorEscapes.ReplaceAllString(text, "")
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n':
+			return r
+		case r == '\t':
+			return ' '
+		case unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r):
+			return -1
+		default:
+			return r
+		}
+	}, text)
+}
+
+func agentMirrorLabel(source, clientName, execMode string, isGUI bool) string {
+	if !isGUI {
+		return ""
+	}
+	if source == "builtin-ai" {
+		return "AI"
+	}
+	if execMode != "visible" {
+		return ""
+	}
+	name := strings.Join(strings.Fields(mirrorPlainText(clientName)), " ")
+	return "MCP · " + truncateUTF8(name, 128)
+}
+
+func mirrorCommandLine(label, command string, cfg security.RedactionConfig) string {
+	label = security.Redact(label, cfg).Text
+	command = security.Redact(mirrorPlainText(command), cfg).Text
+	return fmt.Sprintf("\r\n\x1b[38;5;75m[%s]\x1b[0m \x1b[1m$ %s\x1b[0m\r\n", label, strings.ReplaceAll(command, "\n", "\r\n"))
+}
+
+func mirrorCommandResult(stdout, stderr string, exitCode int, durationMs int64, execErr error, cfg security.RedactionConfig) string {
+	var b strings.Builder
+	writePreview := func(redacted, color string, limit int) {
+		redacted = strings.ReplaceAll(redacted, "\r\n", "\n")
+		text := mirrorPlainText(redacted)
+		if text != redacted {
+			// Removing control sequences can join fragments of a secret.
+			text = security.Redact(text, cfg).Text
+		}
+		text = strings.TrimRight(text, "\n")
+		if text == "" {
+			return
+		}
+		if len(text) > limit {
+			text = truncateUTF8(text, limit) + "\n…(已截断显示)"
+		}
+		b.WriteString(color)
+		b.WriteString(strings.ReplaceAll(text, "\n", "\r\n"))
+		b.WriteString("\r\n")
+		if color != "" {
+			b.WriteString("\x1b[0m")
+		}
+	}
+	if execErr != nil {
+		if stderr == "" {
+			stderr = security.Redact(mirrorPlainText(execErr.Error()), cfg).Text
+		}
+		if exitCode == 0 {
+			exitCode = -1 // A transport failure may return a zero-value result without an exit status.
+		}
+	}
+	writePreview(stdout, "", 8192)
+	writePreview(stderr, "\x1b[31m", 4096)
+	fmt.Fprintf(&b, "\x1b[90m[exit %d · %dms]\x1b[0m\r\n", exitCode, durationMs)
+	return b.String()
 }
 
 const defaultJumpIdleTimeout = 10 * time.Minute
@@ -1693,6 +1770,10 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 				if timeoutSec < 3 || timeoutSec > 120 {
 					timeoutSec = 30
 				}
+				mirrorLocal := source == "builtin-ai"
+				if mirrorLocal {
+					a.mirrorToTerminal(reqSID, localEntry, mirrorCommandLine("AI", cmd, cfg.Redaction))
+				}
 				execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 				defer cancel()
 				remoteStart := time.Now()
@@ -1707,6 +1788,9 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 				audit.Phases.RemoteMs = elapsedMs(remoteStart)
 				rOut := security.Redact(stdout, cfg.Redaction)
 				rErr := security.Redact(stderr, cfg.Redaction)
+				if mirrorLocal {
+					a.mirrorToTerminal(reqSID, localEntry, mirrorCommandResult(rOut.Text, rErr.Text, exitCode, durMs, execErr, cfg.Redaction))
+				}
 				totalRedacted := rOut.Count + rErr.Count
 				if execErr != nil && exitCode < 0 {
 					return finish(agentbridge.ToolCallOutcome{Text: execErr.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
@@ -1752,9 +1836,9 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		if timeoutSec < 3 || timeoutSec > 120 {
 			timeoutSec = 30
 		}
-		mirrorVisible := cfg.ExecMode == "visible" && isGUI
-		if mirrorVisible {
-			a.mirrorToTerminal(sid, fmt.Sprintf("\r\n\x1b[38;5;75m[MCP · %s]\x1b[0m \x1b[1m$ %s\x1b[0m\r\n", clientName, formatMirrorLines(cmd)))
+		label := agentMirrorLabel(source, clientName, cfg.ExecMode, isGUI)
+		if label != "" {
+			a.mirrorToTerminal(sid, entry, mirrorCommandLine(label, cmd, cfg.Redaction))
 		}
 		execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 		defer cancel()
@@ -1763,28 +1847,12 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		audit.Phases.RemoteMs = elapsedMs(remoteStart)
 		rOut := security.Redact(res.Stdout, cfg.Redaction)
 		rErr := security.Redact(res.Stderr, cfg.Redaction)
-		if mirrorVisible {
-			var mirrorBuf strings.Builder
-			if outPreview := strings.TrimRight(res.Stdout, "\r\n"); outPreview != "" {
-				if len(outPreview) > 8192 {
-					outPreview = truncateUTF8(outPreview, 8192) + "\n…(已截断显示)"
-				}
-				mirrorBuf.WriteString(formatMirrorLines(outPreview))
-				mirrorBuf.WriteString("\r\n")
+		if label != "" {
+			duration := res.DurationMs
+			if execErr != nil && duration == 0 {
+				duration = *audit.Phases.RemoteMs
 			}
-			if errPreview := strings.TrimRight(res.Stderr, "\r\n"); errPreview != "" {
-				if len(errPreview) > 4096 {
-					errPreview = truncateUTF8(errPreview, 4096) + "\n…(已截断显示)"
-				}
-				mirrorBuf.WriteString("\x1b[31m")
-				mirrorBuf.WriteString(formatMirrorLines(errPreview))
-				mirrorBuf.WriteString("\r\n\x1b[0m")
-			}
-			mirrorBuf.WriteString(fmt.Sprintf("\x1b[90m[exit %d · %dms]\x1b[0m\r\n", res.ExitCode, res.DurationMs))
-			a.mirrorToTerminal(sid, mirrorBuf.String())
-			if entry.session.IsPromptIdle() {
-				_ = entry.session.Write([]byte("\r"))
-			}
+			a.mirrorToTerminal(sid, entry, mirrorCommandResult(rOut.Text, rErr.Text, res.ExitCode, duration, execErr, cfg.Redaction))
 		}
 		totalRedacted := rOut.Count + rErr.Count
 		payload := map[string]any{

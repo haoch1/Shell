@@ -11,9 +11,10 @@ type PermissionMode string
 
 const (
 	ModeReadOnly PermissionMode = "readonly"
-	ModeSmart    PermissionMode = "smart"   // Read-only auto-allow; mutating/unknown ask; deny rules block
-	ModeAskAll   PermissionMode = "ask_all" // Every execution/write asks user
-	ModeTrusted  PermissionMode = "trusted" // Non-denied auto-allow; high-risk still asks, deny rules still block
+	ModeSmart    PermissionMode = "smart"     // Read-only auto-allow; mutating/unknown ask; deny rules block
+	ModeAskAll   PermissionMode = "ask_all"   // Every execution/write asks user
+	ModeTrusted  PermissionMode = "trusted"   // Non-denied auto-allow; high-risk still asks, deny rules still block
+	ModeFullAuto PermissionMode = "full_auto" // Highest privilege: auto-allow all commands & file operations without prompting
 )
 
 // Decision is the result of evaluating an Agent tool request against PolicyConfig.
@@ -72,7 +73,7 @@ var (
 	// High-risk destructive / remote-code-execution patterns (JumpServer + Claude Code inspired)
 	hardDangerPatterns = []*regexp.Regexp{
 		// Catastrophic rm targeting root, wildcard root, home, or top-level system directories
-		regexp.MustCompile(`(?i)\brm\b(?:\s+-[a-z-]+)*\s+-[a-z]*[rf][a-z]*(?:\s+-[a-z-]+)*(?:\s+--)?(?:\s+[^\s;&|"']+)*\s+['"]?(?:/\s*(?:$|[;&|"'])|/\*(?:\s|$|[;&|"'])|~(?:/\*?)?(?:\s|$|[;&|"'])|\$HOME(?:/\*?)?(?:\s|$|[;&|"'])|/(?:etc|usr|var|boot|home|root|bin|sbin|lib(?:64)?)(?:/\*?)?(?:\s|$|[;&|"']))`),
+		regexp.MustCompile(`(?i)\brm\b(?:[ \t]+-[a-z-]+)*[ \t]+-[a-z]*[rf][a-z]*(?:[ \t]+-[a-z-]+)*(?:[ \t]+--)?(?:[ \t]+[^\s;&|"']+)*[ \t]+['"]?(?:/(?:\s|$|[;&|"'])|/\*(?:\s|$|[;&|"'])|~(?:/\*?)?(?:\s|$|[;&|"'])|\$HOME(?:/\*?)?(?:\s|$|[;&|"'])|/(?:etc|usr|var|boot|home|root|bin|sbin|lib(?:64)?)(?:/\*?)?(?:\s|$|[;&|"']))`),
 		// Disk / partition / block-device wipe
 		regexp.MustCompile(`(?i)\b(?:mkfs(?:\.[a-z0-9]+)?|wipefs|fdisk|parted|shred)\b`),
 		regexp.MustCompile(`(?i)\bdd\s+[^\n]*\bof=/dev/`),
@@ -81,8 +82,8 @@ var (
 		regexp.MustCompile(`:\(\)\s*\{`),
 		// Global recursive chmod 777 from root
 		regexp.MustCompile(`(?i)\bchmod\s+-R\s+777\s+/`),
-		// Power / reboot disruption
-		regexp.MustCompile(`(?i)\b(?:shutdown|reboot|poweroff|halt|init\s+[06])\b`),
+		// Power / reboot disruption (anchored to command position so paths like /run/reboot-required do not false-positive)
+		regexp.MustCompile(`(?i)(?:^|[;&|(\n"'` + "`" + `]\s*)(?:(?:sudo|doas)\s+(?:-[a-z]+\s+)*)?(?:/(?:usr/)?s?bin/)?(?:shutdown|reboot|poweroff|halt|init\s+[06])(?:\s|$|[;&|)"'` + "`" + `])`),
 		// Firewall flush / disable
 		regexp.MustCompile(`(?i)\bip6?tables\s+-F\b|\bufw\s+disable\b`),
 		// Database wipe
@@ -92,7 +93,7 @@ var (
 		regexp.MustCompile(`(?i)>>?\s*['"]?/etc/(?:sudoers(?:\.d/\S*)?|shadow|ssh/sshd_config)\b`),
 		regexp.MustCompile(`(?i)\btee\b(?:\s+-[a-z]+)*\s+['"]?/etc/(?:sudoers(?:\.d/\S*)?|shadow|ssh/sshd_config)\b`),
 		regexp.MustCompile(`(?i)\bsed\s+[^\n]*(?:-i|--in-place)[^\n;|&]*['"]?/etc/(?:sudoers(?:\.d/\S*)?|shadow|ssh/sshd_config)\b`),
-		regexp.MustCompile(`(?i)\b(?:cp|mv|install)\s+[^\n;|&]*['"]?/etc/(?:sudoers(?:\.d/\S*)?|shadow|ssh/sshd_config)\b['"]?\s*(?:$|[;&|"'])`),
+		regexp.MustCompile(`(?i)\b(?:cp|mv|install)[ \t]+[^\n;|&]*['"]?/etc/(?:sudoers(?:\.d/\S*)?|shadow|ssh/sshd_config)\b['"]?[ \t]*(?:$|\r?\n|[;&|"'])`),
 		regexp.MustCompile(`(?i)\brm\b[^\n;|&]*['"]?/etc/(?:sudoers(?:\.d/\S*)?|shadow|ssh/sshd_config)\b`),
 		// Remote pipe-to-shell
 		regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|a)?sh\b`),
@@ -135,11 +136,119 @@ var (
 	}
 )
 
+type heredocSpec struct {
+	delim     string
+	stripTabs bool
+	quoted    bool
+}
+
+// extractHeredocSpecs scans a single shell command line (outside quotes) for POSIX heredocs
+// (`<<EOF`, `<<'PY'`, `<<"EOF"`, `<<-EOF`), ignoring `<<<` here-strings.
+func extractHeredocSpecs(line string) []heredocSpec {
+	var specs []heredocSpec
+	runes := []rune(line)
+	inSingle, inDouble, escaped := false, false, false
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if inSingle || inDouble {
+			continue
+		}
+		if ch == '#' && (i == 0 || runes[i-1] == ' ' || runes[i-1] == '\t') {
+			break
+		}
+		if ch == '<' && i+1 < len(runes) && runes[i+1] == '<' {
+			// Skip `<<<` here-string
+			if i+2 < len(runes) && runes[i+2] == '<' {
+				i += 2
+				continue
+			}
+			j := i + 2
+			stripTabs := false
+			if j < len(runes) && runes[j] == '-' {
+				stripTabs = true
+				j++
+			}
+			for j < len(runes) && (runes[j] == ' ' || runes[j] == '\t') {
+				j++
+			}
+			var d strings.Builder
+			quoted := false
+			var qChar rune
+			dEsc := false
+			for j < len(runes) {
+				r := runes[j]
+				if dEsc {
+					d.WriteRune(r)
+					dEsc = false
+					j++
+					continue
+				}
+				if qChar != 0 {
+					if r == qChar {
+						qChar = 0
+						j++
+						continue
+					}
+					d.WriteRune(r)
+					j++
+					continue
+				}
+				if r == '\\' {
+					quoted = true
+					dEsc = true
+					j++
+					continue
+				}
+				if r == '\'' || r == '"' {
+					quoted = true
+					qChar = r
+					j++
+					continue
+				}
+				if r == ' ' || r == '\t' || r == ';' || r == '&' || r == '|' || r == '>' || r == '<' || r == ')' {
+					break
+				}
+				d.WriteRune(r)
+				j++
+			}
+			if d.Len() > 0 {
+				specs = append(specs, heredocSpec{
+					delim:     d.String(),
+					stripTabs: stripTabs,
+					quoted:    quoted,
+				})
+			}
+			i = j - 1
+		}
+	}
+	return specs
+}
+
 // SplitShellSegments lexes a shell command line into atomic command segments, respecting quotes,
-// operators (&&, ||, ;, |, newline), redirections, and embedded $(...) / backtick substitutions.
+// heredocs (<<EOF / <<'PY'), operators (&&, ||, ;, |, newline), redirections, and embedded $(...) / backtick substitutions.
 func SplitShellSegments(command string) []CommandSegment {
+	command = strings.ReplaceAll(command, "\r\n", "\n")
+	command = strings.ReplaceAll(command, "\r", "\n")
+
 	var rawChunks []string
 	var cur strings.Builder
+	var curLine strings.Builder
 	var subshells []string
 
 	inSingle := false
@@ -159,22 +268,26 @@ func SplitShellSegments(command string) []CommandSegment {
 		ch := runes[i]
 		if escaped {
 			cur.WriteRune(ch)
+			curLine.WriteRune(ch)
 			escaped = false
 			continue
 		}
 		if ch == '\\' && !inSingle {
 			cur.WriteRune(ch)
+			curLine.WriteRune(ch)
 			escaped = true
 			continue
 		}
 		if ch == '\'' && !inDouble {
 			inSingle = !inSingle
 			cur.WriteRune(ch)
+			curLine.WriteRune(ch)
 			continue
 		}
 		if ch == '"' && !inSingle {
 			inDouble = !inDouble
 			cur.WriteRune(ch)
+			curLine.WriteRune(ch)
 			continue
 		}
 		// Extract $(...) subshell expressions even inside double quotes!
@@ -193,7 +306,9 @@ func SplitShellSegments(command string) []CommandSegment {
 			if inner != "" {
 				subshells = append(subshells, inner)
 			}
-			cur.WriteString(string(runes[i:j]))
+			segStr := string(runes[i:j])
+			cur.WriteString(segStr)
+			curLine.WriteString(segStr)
 			i = j - 1
 			continue
 		}
@@ -208,29 +323,69 @@ func SplitShellSegments(command string) []CommandSegment {
 				if inner != "" {
 					subshells = append(subshells, inner)
 				}
-				cur.WriteString(string(runes[i : j+1]))
+				segStr := string(runes[i : j+1])
+				cur.WriteString(segStr)
+				curLine.WriteString(segStr)
 				i = j
 				continue
 			}
 		}
 
 		if !inSingle && !inDouble {
-			if ch == ';' || ch == '\n' {
+			if ch == '\n' {
+				heredocs := extractHeredocSpecs(curLine.String())
+				curLine.Reset()
 				flush()
+				// Consume any heredoc bodies attached to the line we just ended so embedded
+				// script lines (e.g. Python/SQL/config text) are not mis-parsed as shell commands.
+				if len(heredocs) > 0 {
+					pos := i + 1
+					for _, hd := range heredocs {
+						for pos < len(runes) {
+							lineEnd := pos
+							for lineEnd < len(runes) && runes[lineEnd] != '\n' {
+								lineEnd++
+							}
+							lineStr := string(runes[pos:lineEnd])
+							check := lineStr
+							if hd.stripTabs {
+								check = strings.TrimLeft(check, "\t")
+							}
+							if lineEnd < len(runes) {
+								pos = lineEnd + 1
+							} else {
+								pos = lineEnd
+							}
+							if check == hd.delim {
+								break
+							}
+						}
+					}
+					i = pos - 1
+				}
+				continue
+			}
+			if ch == ';' {
+				flush()
+				curLine.WriteRune(ch)
 				continue
 			}
 			if (ch == '&' && i+1 < len(runes) && runes[i+1] == '&') ||
 				(ch == '|' && i+1 < len(runes) && runes[i+1] == '|') {
 				flush()
+				curLine.WriteRune(ch)
+				curLine.WriteRune(runes[i+1])
 				i++
 				continue
 			}
 			if ch == '|' || ch == '&' {
 				flush()
+				curLine.WriteRune(ch)
 				continue
 			}
 		}
 		cur.WriteRune(ch)
+		curLine.WriteRune(ch)
 	}
 	flush()
 
@@ -549,7 +704,12 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 		reason = "检测到高危组合或远程脚本管道执行"
 	}
 
-	// 3. Explicit user DENY rules (Highest precedence — ALWAYS deny!)
+	// 3. Full-auto highest privilege mode: delegate everything without prompting
+	if mode == ModeFullAuto {
+		return Evaluation{Decision: DecisionAllow, Risk: highestRisk, Reason: "完全托管模式自动放行", Segments: segments}
+	}
+
+	// 4. Explicit user DENY rules (Highest precedence outside full_auto — ALWAYS deny!)
 	for _, pat := range cfg.DenyPatterns {
 		if MatchGlob(pat, trimmed) {
 			return Evaluation{Decision: DecisionDeny, Risk: "danger", Reason: "命中禁止规则：" + pat, Segments: segments}
@@ -561,7 +721,7 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 		}
 	}
 
-	// 4. Explicit user ALLOW rules (only if not danger and not in readonly mode blocking writes)
+	// 5. Explicit user ALLOW rules (only if not danger and not in readonly mode blocking writes)
 	userAllowed := false
 	if highestRisk != "danger" {
 		for _, pat := range cfg.AllowPatterns {
@@ -572,7 +732,7 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 		}
 	}
 
-	// 5. Evaluate against effective PermissionMode
+	// 6. Evaluate against effective PermissionMode
 	switch mode {
 	case ModeReadOnly:
 		if highestRisk == "safe" {
@@ -602,6 +762,12 @@ func EvaluatePath(remotePath string, write bool, cfg PolicyConfig, hostAccess st
 	mode, allowedHost := effectiveMode(cfg.Mode, hostAccess)
 	if !allowedHost {
 		return Evaluation{Decision: DecisionDeny, Risk: "danger", Reason: "该主机已禁止 Agent 访问"}
+	}
+	if mode == ModeFullAuto {
+		if write {
+			return Evaluation{Decision: DecisionAllow, Risk: "caution", Reason: "完全托管模式允许写入远端文件"}
+		}
+		return Evaluation{Decision: DecisionAllow, Risk: "safe", Reason: "完全托管模式允许读取远端文件"}
 	}
 	cleaned := path.Clean(strings.TrimSpace(remotePath))
 	for _, pat := range cfg.DeniedPaths {
@@ -635,6 +801,8 @@ func EvaluateMutatingTool(actionDesc string, cfg PolicyConfig, hostAccess string
 	switch mode {
 	case ModeReadOnly:
 		return Evaluation{Decision: DecisionDeny, Risk: "caution", Reason: "只读模式禁止：" + actionDesc}
+	case ModeFullAuto:
+		return Evaluation{Decision: DecisionAllow, Risk: "caution", Reason: "完全托管模式放行：" + actionDesc}
 	case ModeTrusted:
 		return Evaluation{Decision: DecisionAllow, Risk: "caution", Reason: "信任模式放行：" + actionDesc}
 	default:

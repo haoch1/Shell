@@ -1,13 +1,51 @@
-import React from 'react';
-import { AlertTriangle, Bot, Check, ShieldAlert, ShieldCheck, X } from 'lucide-react';
-import type { AgentApprovalRequest } from '../types/shell';
+import React, { useMemo, useState } from 'react';
+import { AlertTriangle, Bot, Check, Copy, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import type { AgentApprovalRequest, CommandSegment } from '../types/shell';
+import { copyToClipboard } from '../lib/bridge';
 
 interface AgentApprovalDialogProps {
   request: AgentApprovalRequest;
   onResolve: (decision: 'allow_once' | 'allow_session' | 'deny') => void;
 }
 
+interface GroupedSegment {
+  key: string;
+  label: string;
+  risk: CommandSegment['risk'];
+  tooltip: string;
+  count: number;
+}
+
+const MAX_COLLAPSED_BADGES = 24;
+
+function groupSegments(segments?: CommandSegment[]): GroupedSegment[] {
+  if (!segments || segments.length === 0) return [];
+  const map = new Map<string, GroupedSegment>();
+  for (const seg of segments) {
+    const base = `${seg.wrapped ? 'sudo ' : ''}${seg.program || seg.raw}${seg.hasRedir ? ' >file' : ''}`.trim();
+    const label = base.length > 48 ? `${base.slice(0, 47)}…` : base;
+    const key = `${seg.risk}|${label}`;
+    const existing = map.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      map.set(key, {
+        key,
+        label,
+        risk: seg.risk,
+        tooltip: seg.reason ? `${seg.reason}\n${seg.raw}` : seg.raw,
+        count: 1,
+      });
+    }
+  }
+  const rank: Record<CommandSegment['risk'], number> = { danger: 0, caution: 1, safe: 2 };
+  return [...map.values()].sort((a, b) => rank[a.risk] - rank[b.risk]);
+}
+
 export const AgentApprovalDialog: React.FC<AgentApprovalDialogProps> = ({ request, onResolve }) => {
+  const [copied, setCopied] = useState(false);
+  const [showAllSegments, setShowAllSegments] = useState(false);
+
   const isDanger = request.risk === 'danger';
   const sourceLabel =
     request.source === 'mcp'
@@ -16,9 +54,29 @@ export const AgentApprovalDialog: React.FC<AgentApprovalDialogProps> = ({ reques
         ? `外部 HTTP Agent · ${request.clientName}`
         : 'Shell 内置 AI Agent';
 
+  const summaryLines = useMemo(() => {
+    const normalized = (request.summary || '').replace(/\r\n/g, '\n');
+    if (!normalized) return 0;
+    return normalized.split('\n').length;
+  }, [request.summary]);
+
+  const groupedSegments = useMemo(() => groupSegments(request.segments), [request.segments]);
+  const visibleSegments = showAllSegments
+    ? groupedSegments
+    : groupedSegments.slice(0, MAX_COLLAPSED_BADGES);
+  const hiddenCount = Math.max(0, groupedSegments.length - visibleSegments.length);
+
+  const handleCopy = () => {
+    void copyToClipboard(request.summary || '').then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
   return (
     <div id="agentApprovalDialog" className="modal-backdrop">
-      <div className="modal-sheet" role="dialog" aria-modal="true" style={{ maxWidth: 510 }}>
+      <div className="modal-sheet approval-modal-sheet" role="dialog" aria-modal="true" style={{ maxWidth: 580 }}>
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
             {isDanger ? (
@@ -33,41 +91,67 @@ export const AgentApprovalDialog: React.FC<AgentApprovalDialogProps> = ({ reques
           </span>
         </div>
 
-        <div className="modal-body">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, color: 'var(--ink-secondary)' }}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-              <Bot size={13} />
-              {sourceLabel}
+        <div className="modal-body approval-modal-body">
+          <div className="approval-meta-row">
+            <span className="approval-source">
+              <Bot size={13} style={{ flexShrink: 0 }} />
+              <span>{sourceLabel}</span>
             </span>
-            <span className="mono" style={{ fontWeight: 600, color: 'var(--ink-primary)' }}>
+            <span className="mono approval-target">
               {request.host || '未指定主机'} · {request.tool}
             </span>
           </div>
 
-          <div className="code-block" style={{ maxHeight: 140, overflowY: 'auto' }}>
-            {request.summary}
+          <div className="approval-cmd-section">
+            <div className="approval-cmd-head">
+              <span className="approval-cmd-title">
+                待执行内容{summaryLines > 1 ? `（${summaryLines} 行）` : ''}
+              </span>
+              <button
+                type="button"
+                className="btn-ghost approval-copy-btn"
+                onClick={handleCopy}
+                title="复制完整命令"
+              >
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copied ? '已复制' : '复制'}</span>
+              </button>
+            </div>
+            <pre id="agentApprovalCommand" className="code-block approval-cmd-block">
+              {request.summary}
+            </pre>
           </div>
 
-          <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)' }}>
+          <div className="approval-reason">
             <b>拦截原因：</b>
             {request.reason}
           </div>
 
-          {request.segments && request.segments.length > 0 && (
-            <div className="soft-card" style={{ padding: '8px 10px', gap: 5 }}>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--ink-secondary)' }}>
-                命令语法拆分审计 ({request.segments.length} 个子命令)
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-                {request.segments.map((seg, i) => (
-                  <span
-                    key={i}
-                    className={`pill-badge ${seg.risk === 'danger' ? 'danger' : seg.risk === 'caution' ? 'caution' : 'safe'} mono`}
-                    title={seg.reason || seg.raw}
+          {groupedSegments.length > 0 && (
+            <div className="soft-card approval-audit-card">
+              <div className="approval-audit-head">
+                <span>
+                  命令语法拆分审计 ({request.segments?.length ?? groupedSegments.length} 个子命令)
+                </span>
+                {groupedSegments.length > MAX_COLLAPSED_BADGES && (
+                  <button
+                    type="button"
+                    className="btn-ghost approval-toggle-btn"
+                    onClick={() => setShowAllSegments((v) => !v)}
                   >
-                    {seg.wrapped ? 'sudo ' : ''}
-                    {seg.program || seg.raw}
-                    {seg.hasRedir ? ' >file' : ''}
+                    {showAllSegments ? '收起' : `展开其余 ${hiddenCount} 项`}
+                  </button>
+                )}
+              </div>
+              <div className="approval-seg-list">
+                {visibleSegments.map((seg) => (
+                  <span
+                    key={seg.key}
+                    className={`pill-badge ${seg.risk === 'danger' ? 'danger' : seg.risk === 'caution' ? 'caution' : 'safe'} mono approval-seg-pill`}
+                    title={seg.tooltip}
+                  >
+                    <span className="approval-seg-text">{seg.label}</span>
+                    {seg.count > 1 && <span className="approval-seg-count">×{seg.count}</span>}
                   </span>
                 ))}
               </div>

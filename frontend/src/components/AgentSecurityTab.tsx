@@ -408,18 +408,20 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
         <>
           <div className="pref-group-pad">
             <div style={{ fontWeight: 600, fontSize: 13 }}>命令执行权限</div>
-            <div className="segmented" style={{ width: '100%' }}>
+            <div id="agentPolicyModeBar" className="segmented" style={{ width: '100%' }}>
               {(
                 [
                   { id: 'readonly', label: '只读' },
                   { id: 'smart', label: '智能确认' },
                   { id: 'ask_all', label: '每次确认' },
                   { id: 'trusted', label: '自动放行' },
+                  { id: 'full_auto', label: '完全托管' },
                 ] as { id: PermissionMode; label: string }[]
               ).map((m) => (
                 <button
                   key={m.id}
                   type="button"
+                  data-policy-mode={m.id}
                   className={status.policy.mode === m.id ? 'active' : ''}
                   onClick={() =>
                     void saveConfig(
@@ -431,6 +433,20 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                   {m.label}
                 </button>
               ))}
+            </div>
+            <div
+              className="policy-mode-hint"
+              style={{
+                fontSize: 11.5,
+                lineHeight: 1.45,
+                color: status.policy.mode === 'full_auto' ? 'var(--orange)' : 'var(--ink-tertiary)',
+              }}
+            >
+              {status.policy.mode === 'readonly' && '仅允许只读排查命令与文件读取，拒绝所有修改操作'}
+              {status.policy.mode === 'smart' && '只读命令自动放行，修改与高危操作先弹窗确认'}
+              {status.policy.mode === 'ask_all' && '所有命令执行与文件写入均需人工逐次确认'}
+              {status.policy.mode === 'trusted' && '常规运维自动放行，仅高危破坏性命令需人工确认'}
+              {status.policy.mode === 'full_auto' && '最高权限：无需任何人工确认，全部命令与文件操作全权交给 AI / Agent 执行'}
             </div>
           </div>
 

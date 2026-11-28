@@ -301,7 +301,7 @@ func TestAgentConfigLifecycle(t *testing.T) {
 	}
 
 	// 3. Explicit save/reload preserves every mode cleanly and writes no policyVersion field.
-	for _, explicitMode := range []security.PermissionMode{security.ModeTrusted, security.ModeSmart, security.ModeReadOnly, security.ModeAskAll} {
+	for _, explicitMode := range []security.PermissionMode{security.ModeTrusted, security.ModeSmart, security.ModeReadOnly, security.ModeAskAll, security.ModeFullAuto} {
 		toSave := loadedSmart
 		toSave.Policy.Mode = explicitMode
 		saved, err := SaveAgentConfig(toSave)

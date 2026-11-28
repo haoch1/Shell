@@ -44,7 +44,7 @@ func NormalizeAgentConfig(c AgentConfig) AgentConfig {
 		c.ExecMode = d.ExecMode
 	}
 	switch c.Policy.Mode {
-	case security.ModeReadOnly, security.ModeSmart, security.ModeAskAll, security.ModeTrusted:
+	case security.ModeReadOnly, security.ModeSmart, security.ModeAskAll, security.ModeTrusted, security.ModeFullAuto:
 	default:
 		c.Policy.Mode = d.Policy.Mode
 	}

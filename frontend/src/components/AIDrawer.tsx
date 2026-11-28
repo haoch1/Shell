@@ -127,6 +127,7 @@ function formatPermissionLabel(mode?: PermissionMode): string {
   if (mode === 'readonly') return '只读模式';
   if (mode === 'smart') return '智能确认';
   if (mode === 'ask_all') return '逐次确认';
+  if (mode === 'full_auto') return '完全托管';
   return mode === 'trusted' ? '自动放行' : '未获取执行策略';
 }
 

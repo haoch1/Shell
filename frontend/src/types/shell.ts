@@ -41,7 +41,7 @@ export interface SystemProxyInfo {
   source?: string;
   summary?: string;
 }
-export type PermissionMode = 'readonly' | 'smart' | 'ask_all' | 'trusted';
+export type PermissionMode = 'readonly' | 'smart' | 'ask_all' | 'trusted' | 'full_auto';
 
 export interface TunnelRule {
   id: string;

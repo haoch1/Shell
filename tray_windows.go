@@ -1,10 +1,12 @@
 package main
 
 import (
+	"os"
 	goruntime "runtime"
 	"sort"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/haoch1/Shell/internal/local"
@@ -17,31 +19,63 @@ var (
 	modShell32  = windows.NewLazySystemDLL("shell32.dll")
 	modKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procRegisterClassExW       = modUser32.NewProc("RegisterClassExW")
-	procUnregisterClassW       = modUser32.NewProc("UnregisterClassW")
-	procCreateWindowExW        = modUser32.NewProc("CreateWindowExW")
-	procDestroyWindow          = modUser32.NewProc("DestroyWindow")
-	procDefWindowProcW         = modUser32.NewProc("DefWindowProcW")
-	procGetMessageW            = modUser32.NewProc("GetMessageW")
-	procTranslateMessage       = modUser32.NewProc("TranslateMessage")
-	procDispatchMessageW       = modUser32.NewProc("DispatchMessageW")
-	procPostMessageW           = modUser32.NewProc("PostMessageW")
-	procPostQuitMessage        = modUser32.NewProc("PostQuitMessage")
-	procLoadImageW             = modUser32.NewProc("LoadImageW")
-	procLoadIconW              = modUser32.NewProc("LoadIconW")
-	procDestroyIcon            = modUser32.NewProc("DestroyIcon")
-	procGetSystemMetrics       = modUser32.NewProc("GetSystemMetrics")
-	procCreatePopupMenu        = modUser32.NewProc("CreatePopupMenu")
-	procAppendMenuW            = modUser32.NewProc("AppendMenuW")
-	procSetMenuDefaultItem     = modUser32.NewProc("SetMenuDefaultItem")
-	procTrackPopupMenuEx       = modUser32.NewProc("TrackPopupMenuEx")
-	procDestroyMenu            = modUser32.NewProc("DestroyMenu")
-	procGetCursorPos           = modUser32.NewProc("GetCursorPos")
-	procSetForegroundWindow    = modUser32.NewProc("SetForegroundWindow")
-	procFindWindowW            = modUser32.NewProc("FindWindowW")
-	procRegisterWindowMessageW = modUser32.NewProc("RegisterWindowMessageW")
-	procShellNotifyIconW       = modShell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW       = modKernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW         = modUser32.NewProc("RegisterClassExW")
+	procUnregisterClassW         = modUser32.NewProc("UnregisterClassW")
+	procCreateWindowExW          = modUser32.NewProc("CreateWindowExW")
+	procDestroyWindow            = modUser32.NewProc("DestroyWindow")
+	procDefWindowProcW           = modUser32.NewProc("DefWindowProcW")
+	procGetMessageW              = modUser32.NewProc("GetMessageW")
+	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
+	procDispatchMessageW         = modUser32.NewProc("DispatchMessageW")
+	procPostMessageW             = modUser32.NewProc("PostMessageW")
+	procPostQuitMessage          = modUser32.NewProc("PostQuitMessage")
+	procLoadImageW               = modUser32.NewProc("LoadImageW")
+	procLoadIconW                = modUser32.NewProc("LoadIconW")
+	procDestroyIcon              = modUser32.NewProc("DestroyIcon")
+	procGetSystemMetrics         = modUser32.NewProc("GetSystemMetrics")
+	procCreatePopupMenu          = modUser32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = modUser32.NewProc("AppendMenuW")
+	procSetMenuDefaultItem       = modUser32.NewProc("SetMenuDefaultItem")
+	procTrackPopupMenuEx         = modUser32.NewProc("TrackPopupMenuEx")
+	procDestroyMenu              = modUser32.NewProc("DestroyMenu")
+	procGetCursorPos             = modUser32.NewProc("GetCursorPos")
+	procSetForegroundWindow      = modUser32.NewProc("SetForegroundWindow")
+	procGetForegroundWindow      = modUser32.NewProc("GetForegroundWindow")
+	procBringWindowToTop         = modUser32.NewProc("BringWindowToTop")
+	procSetActiveWindow          = modUser32.NewProc("SetActiveWindow")
+	procShowWindow               = modUser32.NewProc("ShowWindow")
+	procSetWindowPos             = modUser32.NewProc("SetWindowPos")
+	procIsIconic                 = modUser32.NewProc("IsIconic")
+	procIsWindow                 = modUser32.NewProc("IsWindow")
+	procIsWindowVisible          = modUser32.NewProc("IsWindowVisible")
+	procEnumWindows              = modUser32.NewProc("EnumWindows")
+	procGetWindowThreadProcessId = modUser32.NewProc("GetWindowThreadProcessId")
+	procGetWindowTextW           = modUser32.NewProc("GetWindowTextW")
+	procGetWindow                = modUser32.NewProc("GetWindow")
+	procGetWindowLongPtrW        = modUser32.NewProc("GetWindowLongPtrW")
+	procAllowSetForegroundWindow = modUser32.NewProc("AllowSetForegroundWindow")
+	procAttachThreadInput        = modUser32.NewProc("AttachThreadInput")
+	procRegisterWindowMessageW   = modUser32.NewProc("RegisterWindowMessageW")
+	procShellNotifyIconW         = modShell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW         = modKernel32.NewProc("GetModuleHandleW")
+	procGetCurrentThreadId       = modKernel32.NewProc("GetCurrentThreadId")
+)
+
+const (
+	swShow        = 5
+	swRestore     = 9
+	gwOwner       = 4
+	gwlStyle      = ^uintptr(15) // -16
+	gwlExStyle    = ^uintptr(19) // -20
+	wsChild       = 0x40000000
+	wsExToolWin   = 0x00000080
+	wsExTopMost   = 0x00000008
+	hwndTopMost   = ^uintptr(0) // HWND_TOPMOST (-1)
+	hwndNoTopMost = ^uintptr(1) // HWND_NOTOPMOST (-2)
+	swpNoSize     = 0x0001
+	swpNoMove     = 0x0002
+	swpShowWindow = 0x0040
+	asfwAny       = ^uintptr(0) // ASFW_ANY (0xFFFFFFFF)
 )
 
 const (
@@ -153,6 +187,30 @@ type systemTray struct {
 	stopOnce      sync.Once
 	done          chan struct{}
 	quickHostIDs  []string
+	lastRestoreAt time.Time
+}
+
+func (t *systemTray) windowHandle() uintptr {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.hwnd
+}
+
+func (t *systemTray) shouldTriggerRestore() bool {
+	if t == nil {
+		return false
+	}
+	now := time.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if now.Sub(t.lastRestoreAt) < 180*time.Millisecond {
+		return false
+	}
+	t.lastRestoreAt = now
+	return true
 }
 
 var (
@@ -332,7 +390,10 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		ev := uint32(lParam & 0xFFFF)
 		switch ev {
 		case wmLButtonUp, wmLButtonDblClk:
-			if t != nil {
+			if t != nil && t.shouldTriggerRestore() {
+				// Grant foreground activation rights synchronously while Windows is
+				// still dispatching the tray click input event.
+				_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
 				go t.app.ShowMainWindow()
 			}
 		case wmRButtonUp, wmContextMenu:
@@ -440,10 +501,168 @@ func (t *systemTray) handleCommand(cmd int) {
 	}
 }
 
-func focusShellWindow() {
-	title, _ := windows.UTF16PtrFromString("Shell")
-	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(title)))
-	if hwnd != 0 {
-		_, _, _ = procSetForegroundWindow.Call(hwnd)
+func isWindowValid(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsWindow.Call(hwnd)
+	return r != 0
+}
+
+func isWindowVisible(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsWindowVisible.Call(hwnd)
+	return r != 0
+}
+
+func isWindowIconic(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procIsIconic.Call(hwnd)
+	return r != 0
+}
+
+func windowText(hwnd uintptr) string {
+	var buf [128]uint16
+	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n == 0 {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:n])
+}
+
+// findOwnMainWindow locates this process's top-level main application window by PID,
+// excluding the hidden tray helper window and any owned/tool/child windows.
+func findOwnMainWindow(excludeHWND uintptr, preferredTitle string) uintptr {
+	selfPID := uint32(os.Getpid())
+	var exactMatch uintptr
+	var fallbackMatch uintptr
+
+	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		if hwnd == 0 || hwnd == excludeHWND {
+			return 1
+		}
+		var pid uint32
+		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		if pid != selfPID {
+			return 1
+		}
+		owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
+		if owner != 0 {
+			return 1
+		}
+		style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
+		if style&wsChild != 0 {
+			return 1
+		}
+		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+		if exStyle&wsExToolWin != 0 {
+			return 1
+		}
+		title := windowText(hwnd)
+		if preferredTitle != "" && title == preferredTitle {
+			exactMatch = hwnd
+			return 0
+		}
+		if fallbackMatch == 0 && title != "" {
+			fallbackMatch = hwnd
+		}
+		return 1
+	})
+	_, _, _ = procEnumWindows.Call(cb, 0)
+	if exactMatch != 0 {
+		return exactMatch
+	}
+	return fallbackMatch
+}
+
+// raiseWindowToFront reliably shows, raises Z-order, and activates hwnd on Windows 10/11
+// even when another process owns the foreground lock or the Win11 tray overflow flyout is closing.
+func raiseWindowToFront(hwnd uintptr) bool {
+	if !isWindowValid(hwnd) {
+		return false
+	}
+	if isWindowIconic(hwnd) {
+		_, _, _ = procShowWindow.Call(hwnd, swRestore)
+	} else if !isWindowVisible(hwnd) {
+		_, _, _ = procShowWindow.Call(hwnd, swShow)
+	}
+
+	_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
+
+	fg, _, _ := procGetForegroundWindow.Call()
+	curTid, _, _ := procGetCurrentThreadId.Call()
+	var fgTid uintptr
+	if fg != 0 {
+		fgTid, _, _ = procGetWindowThreadProcessId.Call(fg, 0)
+	}
+	targetTid, _, _ := procGetWindowThreadProcessId.Call(hwnd, 0)
+
+	attachedFg := false
+	if fgTid != 0 && fgTid != curTid {
+		if r, _, _ := procAttachThreadInput.Call(curTid, fgTid, 1); r != 0 {
+			attachedFg = true
+			defer procAttachThreadInput.Call(curTid, fgTid, 0)
+		}
+	}
+	attachedTarget := false
+	if targetTid != 0 && targetTid != curTid && targetTid != fgTid {
+		if r, _, _ := procAttachThreadInput.Call(curTid, targetTid, 1); r != 0 {
+			attachedTarget = true
+			defer procAttachThreadInput.Call(curTid, targetTid, 0)
+		}
+	}
+	_ = attachedFg
+	_ = attachedTarget
+
+	// Briefly promote to TOPMOST and immediately restore to NOTOPMOST to force Z-order
+	// above any normal foreground window without leaving Shell permanently always-on-top.
+	exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+	wasTopMost := exStyle&wsExTopMost != 0
+	if !wasTopMost {
+		_, _, _ = procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+		_, _, _ = procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
+	}
+	_, _, _ = procBringWindowToTop.Call(hwnd)
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
+	_, _, _ = procSetActiveWindow.Call(hwnd)
+
+	afterFg, _, _ := procGetForegroundWindow.Call()
+	return afterFg == hwnd
+}
+
+func focusShellWindow(excludeHWND uintptr) {
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+
+	hwnd := findOwnMainWindow(excludeHWND, "Shell")
+	if hwnd == 0 {
+		return
+	}
+
+	// Wait briefly for Wails's async runtime.WindowShow Invoke callback to apply
+	// first-show state (e.g. StartHidden + WindowStartState) before elevating Z-order.
+	deadline := time.Now().Add(180 * time.Millisecond)
+	for !isWindowVisible(hwnd) && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	raiseWindowToFront(hwnd)
+
+	// Guard against Windows 11 tray overflow (^) flyout dismissing ~30-100ms after the click
+	// and briefly handing foreground back to Explorer or the previous application.
+	for _, delay := range []time.Duration{70 * time.Millisecond, 110 * time.Millisecond} {
+		time.Sleep(delay)
+		if !isWindowValid(hwnd) || !isWindowVisible(hwnd) || isWindowIconic(hwnd) {
+			return
+		}
+		fg, _, _ := procGetForegroundWindow.Call()
+		if fg == hwnd {
+			return
+		}
+		raiseWindowToFront(hwnd)
 	}
 }

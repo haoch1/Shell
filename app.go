@@ -184,9 +184,15 @@ func (a *App) ShowMainWindow() {
 	if a.ctx == nil {
 		return
 	}
-	runtime.WindowUnminimise(a.ctx)
+	if runtime.WindowIsMinimised(a.ctx) {
+		runtime.WindowUnminimise(a.ctx)
+	}
 	runtime.WindowShow(a.ctx)
-	focusShellWindow()
+	var trayHWND uintptr
+	if a.tray != nil {
+		trayHWND = a.tray.windowHandle()
+	}
+	focusShellWindow(trayHWND)
 }
 
 func (a *App) QuitApp() {

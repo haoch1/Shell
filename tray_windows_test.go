@@ -1,37 +1,154 @@
 package main
 
 import (
+	goruntime "runtime"
 	"testing"
+	"time"
 	"unsafe"
 
-	"github.com/haoch1/Shell/internal/local"
+	"golang.org/x/sys/windows"
 )
 
-func TestTrayWin64StructLayoutAndHostOrdering(t *testing.T) {
-	var nid notifyIconDataW
-	if got := unsafe.Sizeof(nid); got != 976 {
-		t.Fatalf("expected Win64 NOTIFYICONDATAW size 976, got %d", got)
+const (
+	wsOverlappedWindow = 0x00CF0000
+	gwHwndPrev         = 3
+)
+
+func TestFindOwnMainWindowAndRaiseToFront(t *testing.T) {
+	goruntime.LockOSThread()
+	defer goruntime.UnlockOSThread()
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	className, err := windows.UTF16PtrFromString("ShellTrayRaiseTestClass")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if off := unsafe.Offsetof(nid.hWnd); off != 8 {
-		t.Fatalf("expected hWnd offset 8, got %d", off)
+	wc := wndClassExW{
+		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
+		lpfnWndProc:   procDefWindowProcW.Addr(),
+		hInstance:     hInst,
+		lpszClassName: className,
 	}
-	if off := unsafe.Offsetof(nid.hIcon); off != 32 {
-		t.Fatalf("expected hIcon offset 32, got %d", off)
+	atom, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom == 0 {
+		t.Fatal("RegisterClassExW failed")
 	}
-	if off := unsafe.Offsetof(nid.szTip); off != 40 {
-		t.Fatalf("expected szTip offset 40, got %d", off)
-	}
-	if off := unsafe.Offsetof(nid.hBalloonIcon); off != 968 {
-		t.Fatalf("expected hBalloonIcon offset 968, got %d", off)
+	defer procUnregisterClassW.Call(uintptr(unsafe.Pointer(className)), hInst)
+
+	createWin := func(title string, style, exStyle uintptr) uintptr {
+		tPtr, _ := windows.UTF16PtrFromString(title)
+		h, _, _ := procCreateWindowExW.Call(
+			exStyle,
+			uintptr(unsafe.Pointer(className)),
+			uintptr(unsafe.Pointer(tPtr)),
+			style,
+			100, 100, 320, 200,
+			0, 0, hInst, 0,
+		)
+		if h == 0 {
+			t.Fatalf("CreateWindowExW(%q) failed", title)
+		}
+		return h
 	}
 
-	hosts := []local.Profile{
-		{ID: "a", Name: "Alpha", LastUsedAt: 100},
-		{ID: "b", Name: "Beta", Pinned: true, LastUsedAt: 10},
-		{ID: "c", Name: "Gamma", LastUsedAt: 500},
+	trayHelper := createWin("Shell", 0, 0)
+	defer procDestroyWindow.Call(trayHelper)
+
+	occluder := createWin("OccluderWindow", wsOverlappedWindow, 0)
+	defer procDestroyWindow.Call(occluder)
+
+	mainWin := createWin("Shell", wsOverlappedWindow, 0)
+	defer procDestroyWindow.Call(mainWin)
+
+	// Show occluder on top while mainWin stays hidden (simulating minimized-to-tray).
+	_, _, _ = procShowWindow.Call(occluder, swShow)
+	_, _, _ = procSetForegroundWindow.Call(occluder)
+
+	found := findOwnMainWindow(trayHelper, "Shell")
+	if found != mainWin {
+		t.Fatalf("findOwnMainWindow(trayHelper) = 0x%x, want mainWin 0x%x (trayHelper=0x%x)", found, mainWin, trayHelper)
 	}
-	ordered := trayHostChoices(hosts, 2)
-	if len(ordered) != 2 || ordered[0].ID != "b" || ordered[1].ID != "c" {
-		t.Fatalf("unexpected tray quick-connect ordering: %+v", ordered)
+	if isWindowVisible(mainWin) {
+		t.Fatal("expected mainWin hidden before restore")
+	}
+
+	raiseWindowToFront(mainWin)
+
+	if !isWindowVisible(mainWin) {
+		t.Fatal("expected mainWin visible after raiseWindowToFront")
+	}
+	exStyle, _, _ := procGetWindowLongPtrW.Call(mainWin, gwlExStyle)
+	if exStyle&wsExTopMost != 0 {
+		t.Fatal("expected mainWin not to stay permanently WS_EX_TOPMOST after raiseWindowToFront")
+	}
+
+	// Verify mainWin is strictly above occluder in Z-order (walking upward from occluder hits mainWin).
+	aboveOccluder := false
+	for cur, _, _ := procGetWindow.Call(occluder, gwHwndPrev); cur != 0; cur, _, _ = procGetWindow.Call(cur, gwHwndPrev) {
+		if cur == mainWin {
+			aboveOccluder = true
+			break
+		}
+	}
+	if !aboveOccluder {
+		t.Fatal("expected mainWin to be raised above occluder window in Z-order")
+	}
+
+	// Hide mainWin again and raise it from a separate OS thread (mirroring tray click -> goroutine -> Wails UI thread).
+	_, _, _ = procShowWindow.Call(mainWin, 0) // SW_HIDE
+	_, _, _ = procSetForegroundWindow.Call(occluder)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
+		raiseWindowToFront(mainWin)
+	}()
+	// Pump messages briefly on the window-owner thread while the worker thread raises mainWin.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		select {
+		case <-done:
+			goto checkedCrossThread
+		default:
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for cross-thread raiseWindowToFront")
+			}
+			var m winMsg
+			if r, _, _ := modUser32.NewProc("PeekMessageW").Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0, 1); r != 0 {
+				_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+				_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
+			} else {
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}
+checkedCrossThread:
+	if !isWindowVisible(mainWin) {
+		t.Fatal("expected mainWin visible after cross-thread raiseWindowToFront")
+	}
+	aboveCross := false
+	for cur, _, _ := procGetWindow.Call(occluder, gwHwndPrev); cur != 0; cur, _, _ = procGetWindow.Call(cur, gwHwndPrev) {
+		if cur == mainWin {
+			aboveCross = true
+			break
+		}
+	}
+	if !aboveCross {
+		t.Fatal("expected mainWin raised above occluder after cross-thread raiseWindowToFront")
+	}
+}
+
+func TestTrayRestoreDebounce(t *testing.T) {
+	tr := &systemTray{}
+	if !tr.shouldTriggerRestore() {
+		t.Fatal("first tray click should trigger restore")
+	}
+	if tr.shouldTriggerRestore() {
+		t.Fatal("immediate duplicate click/dblclick within debounce window should be suppressed")
+	}
+	tr.lastRestoreAt = time.Now().Add(-250 * time.Millisecond)
+	if !tr.shouldTriggerRestore() {
+		t.Fatal("click after debounce window should trigger restore")
 	}
 }

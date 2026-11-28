@@ -125,6 +125,7 @@ interface GoAppBindings {
   AIConfig(): Promise<AIConfigView>;
   DetectAICLIs(): Promise<DetectedAICLI[]>;
   SaveAIConfig(cfg: AIConfigInput): Promise<void>;
+  SetAIModel(mode: AIConfigInput['mode'], target: string, model: string): Promise<AIConfigView>;
   TestAIConfig(cfg: AIConfigInput): Promise<void>;
   FetchAIModels?(cfg: AIConfigInput): Promise<string[]>;
   ConfigureAI(endpoint: string, model: string, key: string, keep: boolean): Promise<void>;
@@ -137,6 +138,7 @@ interface GoAppBindings {
 
   GetAgentStatus(): Promise<AgentStatusView>;
   SaveAgentConfig(cfg: AgentConfig): Promise<AgentStatusView>;
+  SetAgentPermissionMode(mode: AgentConfig['policy']['mode']): Promise<AgentStatusView>;
   RotateAgentToken(): Promise<string>;
   TestRedaction(sample: string, cfg: RedactionConfig): Promise<RedactResult>;
   TestCommandPolicy(command: string, cfg: PolicyConfig, hostAccess: string): Promise<PolicyEvaluation>;

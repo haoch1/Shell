@@ -1,7 +1,6 @@
 package local
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -57,30 +56,59 @@ func NormalizeAgentConfig(c AgentConfig) AgentConfig {
 func LoadAgentConfig() (AgentConfig, error) {
 	cfg := DefaultAgentConfig()
 	err := withStore(func(dir string) error {
-		data, err := readLimited(configPath(dir, "agent.json"), 512<<10)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !json.Valid(data) || json.NewDecoder(bytes.NewReader(data)).Decode(&cfg) != nil {
-			return errors.New("Agent 配置文件格式无效")
-		}
-		cfg = NormalizeAgentConfig(cfg)
-		return nil
+		return readAgentConfig(dir, &cfg)
 	})
 	return cfg, err
+}
+
+func readAgentConfig(dir string, cfg *AgentConfig) error {
+	data, err := readLimited(configPath(dir, "agent.json"), 512<<10)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, cfg); err != nil {
+		return errors.New("Agent 配置文件格式无效")
+	}
+	*cfg = NormalizeAgentConfig(*cfg)
+	return nil
+}
+
+func writeAgentConfig(dir string, cfg AgentConfig) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(configPath(dir, "agent.json"), data)
 }
 
 func SaveAgentConfig(cfg AgentConfig) (AgentConfig, error) {
 	cfg = NormalizeAgentConfig(cfg)
 	err := withStore(func(dir string) error {
-		data, err := json.MarshalIndent(cfg, "", "  ")
-		if err != nil {
+		return writeAgentConfig(dir, cfg)
+	})
+	return cfg, err
+}
+
+// SetAgentPermissionMode changes only the desktop assistant's constrained mode selection.
+func SetAgentPermissionMode(mode security.PermissionMode) (AgentConfig, error) {
+	switch mode {
+	case security.ModeReadOnly, security.ModeAskAll, security.ModeSmart, security.ModeTrusted:
+	default:
+		return AgentConfig{}, errors.New("AI 助手不支持此权限选项")
+	}
+	cfg := DefaultAgentConfig()
+	err := withStore(func(dir string) error {
+		if err := readAgentConfig(dir, &cfg); err != nil {
 			return err
 		}
-		return writeAtomic(configPath(dir, "agent.json"), data)
+		if cfg.Policy.Mode == mode {
+			return nil
+		}
+		cfg.Policy.Mode = mode
+		return writeAgentConfig(dir, cfg)
 	})
 	return cfg, err
 }

@@ -5197,9 +5197,9 @@ input[type="checkbox"]:focus-visible {
 
 .ai-composer-input {
   width: 100%;
-  min-height: 36px;
-  max-height: 112px;
-  padding: 7px 10px;
+  min-height: 60px;
+  max-height: min(170px, 34vh);
+  padding: 9px 10px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-control);
   background: var(--bg-input);
@@ -5207,6 +5207,7 @@ input[type="checkbox"]:focus-visible {
   font-family: inherit;
   font-size: 12.5px;
   line-height: 1.45;
+  overflow-y: auto;
   resize: none;
   outline: none;
   caret-color: var(--accent);
@@ -5230,7 +5231,7 @@ input[type="checkbox"]:focus-visible {
   gap: 6px;
 }
 
-.ai-meta-pills {
+.ai-composer-selects {
   flex: 1;
   min-width: 0;
   display: flex;
@@ -5238,27 +5239,28 @@ input[type="checkbox"]:focus-visible {
   gap: 5px;
 }
 
-.ai-meta-pill {
-  max-width: 165px;
-  height: 22px;
-  padding: 0 7px;
+.ai-composer .ui-select-trigger.ai-composer-select {
+  width: auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px 0 9px;
+  gap: 5px;
   border-radius: var(--radius-full);
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface-subtle);
   color: var(--ink-secondary);
-  font-size: 10.5px;
-  line-height: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  cursor: pointer;
-  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  font-size: 11.5px;
 }
 
-.ai-meta-pill:hover {
+.ai-composer .ui-select-trigger.ai-composer-select:hover:not(:disabled),
+.ai-composer .ui-select-trigger.ai-composer-select[data-state="open"] {
   background: var(--bg-hover);
   border-color: var(--border-control);
   color: var(--ink-primary);
+}
+
+.ai-model-select {
+  max-width: 70%;
 }
 
 .ai-send-btn {

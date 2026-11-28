@@ -1679,6 +1679,10 @@ type AIConfigInput struct {
 
 func (a *App) AIConfig() (AIView, error) {
 	s, err := local.LoadAI()
+	return aiConfigView(s), err
+}
+
+func aiConfigView(s local.AISettings) AIView {
 	mode := "api"
 	if s.IsCLI() {
 		mode = "cli"
@@ -1692,15 +1696,44 @@ func (a *App) AIConfig() (AIView, error) {
 		CLIArgs:    s.CLIArgs,
 		CLIModel:   s.CLIModel,
 		Ready:      s.Ready(),
-	}, err
+	}
+}
+
+func (a *App) SetAIModel(mode, target, model string) (AIView, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	target, model = strings.TrimSpace(target), strings.TrimSpace(model)
+	if mode == "api" {
+		target = aiEndpointKey(target)
+	}
+	if target == "" || (mode != "api" && mode != "cli") {
+		return AIView{}, errors.New("请先在 AI 设置中选择服务或本地 CLI")
+	}
+	s, err := local.UpdateAI(func(current *local.AISettings) error {
+		if mode == "cli" && current.IsCLI() && strings.EqualFold(strings.TrimSpace(current.CLICommand), target) {
+			current.CLIModel = model // Empty selects the CLI's own default.
+			return nil
+		}
+		if mode == "api" && !current.IsCLI() && aiEndpointKey(current.Endpoint) == target {
+			current.Model = model
+			return nil
+		}
+		return errors.New("AI 服务已变更，请重新打开模型列表")
+	})
+	if err != nil {
+		return AIView{}, err
+	}
+	return aiConfigView(s), nil
+}
+
+func aiEndpointKey(endpoint string) string {
+	return strings.TrimRight(strings.TrimSpace(endpoint), "/")
 }
 
 func (a *App) DetectAICLIs() []local.DetectedAICLI {
 	return local.DetectAICLIs()
 }
 
-func resolveAISettingsInput(in AIConfigInput) (local.AISettings, error) {
-	old, loadErr := local.LoadAI()
+func applyAISettingsInput(in AIConfigInput, old local.AISettings) local.AISettings {
 	if strings.EqualFold(strings.TrimSpace(in.Mode), "cli") {
 		// Preserve existing API config fields so switching back to API never loses them.
 		out := old
@@ -1708,42 +1741,37 @@ func resolveAISettingsInput(in AIConfigInput) (local.AISettings, error) {
 		out.CLICommand = strings.TrimSpace(in.CLICommand)
 		out.CLIArgs = strings.TrimSpace(in.CLIArgs)
 		out.CLIModel = strings.TrimSpace(in.CLIModel)
-		return out, nil
+		return out
 	}
-	key := in.APIKey
-	if in.KeepKey && key == "" {
-		if loadErr != nil {
-			return local.AISettings{}, loadErr
-		}
-		if strings.TrimRight(strings.TrimSpace(in.Endpoint), "/") == strings.TrimRight(strings.TrimSpace(old.Endpoint), "/") {
-			key = old.APIKey
-		}
+	key := strings.TrimSpace(in.APIKey)
+	if in.KeepKey && key == "" && aiEndpointKey(in.Endpoint) == aiEndpointKey(old.Endpoint) {
+		key = old.APIKey
 	}
 	return local.AISettings{
 		Mode:       "api",
-		Endpoint:   in.Endpoint,
-		Model:      in.Model,
+		Endpoint:   strings.TrimSpace(in.Endpoint),
+		Model:      strings.TrimSpace(in.Model),
 		APIKey:     key,
 		CLICommand: old.CLICommand,
 		CLIArgs:    old.CLIArgs,
 		CLIModel:   old.CLIModel,
-	}, nil
+	}
 }
 
 func (a *App) SaveAIConfig(in AIConfigInput) error {
-	s, err := resolveAISettingsInput(in)
-	if err != nil {
-		return err
-	}
-	return local.SaveAI(s)
+	_, err := local.UpdateAI(func(s *local.AISettings) error {
+		*s = applyAISettingsInput(in, *s)
+		return nil
+	})
+	return err
 }
 
 func (a *App) TestAIConfig(in AIConfigInput) error {
-	s, err := resolveAISettingsInput(in)
-	if err != nil {
+	old, err := local.LoadAI()
+	if err != nil && !strings.EqualFold(strings.TrimSpace(in.Mode), "cli") && in.KeepKey && strings.TrimSpace(in.APIKey) == "" {
 		return err
 	}
-	return local.TestAI(a.ctx, s)
+	return local.TestAI(a.baseContext(), applyAISettingsInput(in, old))
 }
 
 func (a *App) ConfigureAI(endpoint, model, key string, keep bool) error {

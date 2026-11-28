@@ -143,6 +143,20 @@ func (a *App) agentStatusView(cfg local.AgentConfig, token string) AgentStatusVi
 	}
 }
 
+func (a *App) SetAgentPermissionMode(mode string) (AgentStatusView, error) {
+	a.agentLifecycleMu.Lock()
+	defer a.agentLifecycleMu.Unlock()
+	if a.agentStopped {
+		return AgentStatusView{}, errors.New("Shell 正在退出")
+	}
+	cfg, err := local.SetAgentPermissionMode(security.PermissionMode(mode))
+	if err != nil {
+		return AgentStatusView{}, err
+	}
+	a.setCachedAgentConfig(cfg)
+	return a.agentStatusView(cfg, ""), nil
+}
+
 func (a *App) SaveAgentConfig(cfg local.AgentConfig) (AgentStatusView, error) {
 	a.agentLifecycleMu.Lock()
 	defer a.agentLifecycleMu.Unlock()

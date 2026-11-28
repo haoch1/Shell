@@ -21,6 +21,9 @@ export interface SelectProps {
   style?: React.CSSProperties;
   disabled?: boolean;
   ariaLabel?: string;
+  title?: string;
+  side?: 'top' | 'bottom';
+  onOpenChange?: (open: boolean) => void;
 }
 
 export const Select: React.FC<SelectProps> = ({
@@ -34,6 +37,9 @@ export const Select: React.FC<SelectProps> = ({
   style,
   disabled = false,
   ariaLabel,
+  title,
+  side,
+  onOpenChange,
 }) => {
   const hasEmptyOption = options.some((o) => o.value === '');
   const radixValue = value === '' ? (hasEmptyOption ? EMPTY_SENTINEL : undefined) : value;
@@ -43,12 +49,14 @@ export const Select: React.FC<SelectProps> = ({
       value={radixValue}
       onValueChange={(next) => onValueChange(next === EMPTY_SENTINEL ? '' : next)}
       disabled={disabled}
+      onOpenChange={onOpenChange}
     >
       <SelectPrimitive.Trigger
         id={id}
         className={`ui-select-trigger ${size === 'sm' ? 'ui-select-sm' : ''} ${className}`.trim()}
         style={style}
         aria-label={ariaLabel}
+        title={title}
       >
         <span className="ui-select-value">
           <SelectPrimitive.Value placeholder={placeholder} />
@@ -62,6 +70,7 @@ export const Select: React.FC<SelectProps> = ({
         <SelectPrimitive.Content
           className="ui-select-content"
           position="popper"
+          side={side}
           sideOffset={5}
           collisionPadding={8}
           onEscapeKeyDown={(e) => e.stopPropagation()}

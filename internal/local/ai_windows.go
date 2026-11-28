@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -53,13 +52,17 @@ type AIResult struct {
 func LoadAI() (AISettings, error) {
 	var result AISettings
 	err := withStore(func(dir string) error {
-		err := readProtected(filepath.Join(dir, "security", "ai.dpapi"), &result)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+		return readAI(dir, &result)
 	})
 	return result, err
+}
+
+func readAI(dir string, result *AISettings) error {
+	err := readProtected(securityPath(dir, "ai.dpapi"), result)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func completionURL(s AISettings) (string, error) {
@@ -130,22 +133,40 @@ func SaveAI(s AISettings) error {
 	s.Mode = strings.ToLower(strings.TrimSpace(s.Mode))
 	s.Endpoint, s.Model, s.APIKey = strings.TrimSpace(s.Endpoint), strings.TrimSpace(s.Model), strings.TrimSpace(s.APIKey)
 	s.CLICommand, s.CLIArgs, s.CLIModel = strings.TrimSpace(s.CLICommand), strings.TrimSpace(s.CLIArgs), strings.TrimSpace(s.CLIModel)
-	if s.IsCLI() {
-		if err := validateCLISettings(s); err != nil {
-			return err
-		}
-	} else {
-		if _, err := completionURL(s); err != nil {
-			return err
-		}
-	}
-	return withStore(func(dir string) error {
-		p := filepath.Join(dir, "security", "ai.dpapi")
-		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-			return err
-		}
-		return writeProtected(p, s)
+	_, err := UpdateAI(func(current *AISettings) error {
+		*current = s
+		return nil
 	})
+	return err
+}
+
+// UpdateAI checks and edits the protected settings under a single cross-process store lock.
+func UpdateAI(edit func(*AISettings) error) (AISettings, error) {
+	var s AISettings
+	err := withStore(func(dir string) error {
+		if err := readAI(dir, &s); err != nil {
+			return err
+		}
+		before := s
+		if err := edit(&s); err != nil {
+			return err
+		}
+		if s.IsCLI() {
+			if err := validateCLISettings(s); err != nil {
+				return err
+			}
+		} else if _, err := completionURL(s); err != nil {
+			return err
+		}
+		if s == before {
+			return nil
+		}
+		return writeProtected(securityPath(dir, "ai.dpapi"), s)
+	})
+	if err != nil {
+		return AISettings{}, err
+	}
+	return s, nil
 }
 
 var aiTransport = http.DefaultTransport.(*http.Transport).Clone()

@@ -1,10 +1,13 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle, ArrowUp, Check, ChevronRight, Copy, Loader2, Play,
   RotateCcw, Settings, Shield, Sparkles, Square, Terminal, X,
 } from 'lucide-react';
-import type { AgentStepEvent, AgentTurn, AIConfigView, PermissionMode } from '../types/shell';
+import type { AgentStatusView, AgentStepEvent, AgentTurn, AIConfigView, PermissionMode } from '../types/shell';
 import { copyToClipboard, errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
+import { AI_CLI_PRESETS, AI_PRESETS } from '../lib/aiPresets';
+import { getCachedAIModels, loadAIModelsCache, normalizeModelCacheKey, writeCachedAIModels, writeCachedSelectedAIModel } from '../lib/aiModelCache';
+import { Select, type SelectOption } from './ui/Select';
 
 interface AIDrawerProps {
   configVersion?: number;
@@ -13,6 +16,7 @@ interface AIDrawerProps {
   isLocalSession?: boolean;
   hasActiveSession: boolean;
   permissionMode?: PermissionMode;
+  onAgentStatusChanged: (status: AgentStatusView) => void;
   osHint?: string;
   initialExplainText?: string;
   onClearInitialExplain: () => void;
@@ -49,6 +53,12 @@ interface ChatMessage {
 }
 
 const MAX_SELECTION_CHARS = 6000;
+const PERMISSION_OPTIONS = [
+  { value: 'readonly', label: '只读' },
+  { value: 'smart', label: '智能确认' },
+  { value: 'ask_all', label: '每次确认' },
+  { value: 'trusted', label: '自动放行' },
+] as const;
 
 const countLines = (s: string) => (s.trim() ? s.trim().split(/\r?\n/).length : 0);
 const truncateSelection = (raw: string) => {
@@ -107,14 +117,6 @@ function formatToolStepBody(tool: string, output?: string, error?: string): stri
     }
   }
   return output;
-}
-
-function formatPermissionLabel(mode?: PermissionMode): string {
-  if (mode === 'readonly') return '只读模式';
-  if (mode === 'smart') return '智能确认';
-  if (mode === 'ask_all') return '逐次确认';
-  if (mode === 'full_auto') return '完全托管';
-  return mode === 'trusted' ? '自动放行' : '未获取执行策略';
 }
 
 function renderLightMarkdown(
@@ -201,6 +203,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
   isLocalSession = false,
   hasActiveSession,
   permissionMode,
+  onAgentStatusChanged,
   initialExplainText,
   onClearInitialExplain,
   onClose,
@@ -211,6 +214,10 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
 }) => {
   const [config, setConfig] = useState<AIConfigView | null>(null);
   const [configLoaded, setConfigLoaded] = useState(false);
+  const [modelCache, setModelCache] = useState(() => loadAIModelsCache());
+  const [loadingModelKey, setLoadingModelKey] = useState('');
+  const [savingPreference, setSavingPreference] = useState(false);
+  const modelRequests = useRef(new Set<string>());
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const sessionId = activeSessionId || '';
   const [drafts, setDrafts] = useState<Record<string, { prompt: string; selection: string }>>({});
@@ -235,6 +242,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
   useEffect(() => {
     let alive = true;
     setConfigLoaded(false);
+    setModelCache(loadAIModelsCache());
     void getApi().AIConfig()
       .then((c) => { if (alive) { setConfig(c); setConfigLoaded(true); } })
       .catch(() => { if (alive) { setConfig(null); setConfigLoaded(true); } });
@@ -291,17 +299,92 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
     if (el) el.scrollTop = el.scrollHeight;
   }, [visibleMessages]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = `${Math.min(112, Math.max(36, ta.scrollHeight))}px`;
+    ta.style.height = '0px';
+    ta.style.height = `${ta.scrollHeight + ta.offsetHeight - ta.clientHeight}px`;
   }, [prompt]);
 
   const aiReady = Boolean(config?.ready);
-  const aiDisplayLabel = config?.mode === 'cli'
-    ? `CLI · ${config.cliCommand || '未设置'}${config.cliModel ? ` (${config.cliModel})` : ''}`
-    : config?.model || '未配置模型';
+  const modelMode = config?.mode ?? 'api';
+  const modelTarget = modelMode === 'cli' ? config?.cliCommand ?? '' : config?.endpoint ?? '';
+  const currentModel = modelMode === 'cli' ? config?.cliModel ?? '' : config?.model ?? '';
+  const modelCacheKey = normalizeModelCacheKey(modelMode, modelTarget);
+  const modelRequestKey = `${modelMode}:${modelCacheKey}`;
+  const modelOptions = useMemo<SelectOption[]>(() => {
+    const preset = modelMode === 'cli'
+      ? AI_CLI_PRESETS.find((p) => p.command === modelCacheKey)
+      : AI_PRESETS.find((p) => p.endpoint === modelCacheKey);
+    const listed = getCachedAIModels(modelCache, modelMode, modelCacheKey) ?? preset?.models ?? [];
+    const options: SelectOption[] = Array.from(new Set([currentModel, ...listed].filter(Boolean)))
+      .map((value) => ({ value, label: value }));
+    if (modelMode === 'cli') {
+      options.unshift({ value: '', label: 'CLI 默认模型' });
+    } else if (!currentModel) {
+      options.unshift({ value: '', label: '选择模型', disabled: true });
+    }
+    if (loadingModelKey === modelRequestKey) {
+      options.push({ value: '· loading ·', label: '正在读取模型…', disabled: true });
+    }
+    return options;
+  }, [currentModel, loadingModelKey, modelCache, modelCacheKey, modelMode, modelRequestKey]);
+
+  const permissionOptions: SelectOption[] = permissionMode === 'full_auto'
+    ? [...PERMISSION_OPTIONS, { value: 'full_auto', label: '完全托管', disabled: true }]
+    : [...PERMISSION_OPTIONS];
+
+  async function loadModels(open: boolean) {
+    if (!open || !config || !modelCacheKey || modelRequests.current.has(modelRequestKey)) return;
+    const fetchModels = getApi().FetchAIModels;
+    if (!fetchModels) return;
+    modelRequests.current.add(modelRequestKey);
+    setLoadingModelKey(modelRequestKey);
+    try {
+      const models = await fetchModels({
+        mode: modelMode,
+        endpoint: config.endpoint,
+        model: config.model,
+        apiKey: '',
+        keepKey: config.hasKey,
+        cliCommand: config.cliCommand ?? '',
+        cliArgs: config.cliArgs ?? '',
+        cliModel: config.cliModel ?? '',
+      });
+      setModelCache(writeCachedAIModels(loadAIModelsCache(), modelMode, modelCacheKey, models));
+    } catch (err) {
+      modelRequests.current.delete(modelRequestKey);
+      onToast(errorMessage(err));
+    } finally {
+      setLoadingModelKey((key) => key === modelRequestKey ? '' : key);
+    }
+  }
+
+  async function changeModel(model: string) {
+    if (!configLoaded || !modelCacheKey || model === currentModel || running || savingPreference) return;
+    setSavingPreference(true);
+    try {
+      setConfig(await getApi().SetAIModel(modelMode, modelTarget, model));
+      setModelCache(writeCachedSelectedAIModel(loadAIModelsCache(), modelMode, modelCacheKey, model));
+    } catch (err) {
+      onToast(errorMessage(err));
+    } finally {
+      setSavingPreference(false);
+    }
+  }
+
+  async function changePermission(value: string) {
+    const option = PERMISSION_OPTIONS.find(({ value: mode }) => mode === value);
+    if (!option || option.value === permissionMode || running || savingPreference) return;
+    setSavingPreference(true);
+    try {
+      onAgentStatusChanged(await getApi().SetAgentPermissionMode(option.value));
+    } catch (err) {
+      onToast(errorMessage(err));
+    } finally {
+      setSavingPreference(false);
+    }
+  }
 
   const executeAgentTurn = useCallback(async (assistantId: string, goal: string, history: AgentTurn[]) => {
     if (activeAssistantIdRef.current) return;
@@ -333,7 +416,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
   }, [sessionId]);
 
   const sendMessage = useCallback(async (rawText: string, rawSelection?: string) => {
-    if (!configLoaded || activeAssistantIdRef.current) return;
+    if (!configLoaded || savingPreference || activeAssistantIdRef.current) return;
     const selection = truncateSelection(rawSelection ?? attachedSelection);
     const userText = rawText.trim();
     if (!userText && !selection) return;
@@ -359,7 +442,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
     ]);
     updateDraft(sessionId, { prompt: '', selection: '' });
     await executeAgentTurn(assistantId, goal, history);
-  }, [aiReady, attachedSelection, configLoaded, executeAgentTurn, onOpenAISettings, sessionId, updateDraft]);
+  }, [aiReady, attachedSelection, configLoaded, executeAgentTurn, onOpenAISettings, savingPreference, sessionId, updateDraft]);
 
   useEffect(() => {
     if (!initialExplainText) {
@@ -370,13 +453,13 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
       explainTarget.current = { text: initialExplainText, sessionId, handled: false };
     }
     const selection = explainTarget.current;
-    if (!configLoaded || selection.handled) return;
+    if (!configLoaded || savingPreference || selection.handled) return;
     selection.handled = true;
     const truncated = truncateSelection(initialExplainText);
     onClearInitialExplain();
     if (selection.sessionId === sessionId && aiReady && !running) void sendMessage('分析并排查这段终端输出的问题', truncated);
     else updateDraft(selection.sessionId, { selection: truncated });
-  }, [aiReady, configLoaded, initialExplainText, onClearInitialExplain, running, sendMessage, sessionId, updateDraft]);
+  }, [aiReady, configLoaded, initialExplainText, onClearInitialExplain, running, savingPreference, sendMessage, sessionId, updateDraft]);
 
   const toggleStep = (msgId: string, stepId: string) => {
     setMessages((prev) => prev.map((m) => m.id === msgId
@@ -482,7 +565,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
-                    disabled={running || !configLoaded}
+                    disabled={running || !configLoaded || savingPreference}
                     onClick={() => {
                       if (activeAssistantIdRef.current || !msg.retryGoal) return;
                       if (!aiReady) { onOpenAISettings(); return; }
@@ -513,7 +596,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
           ref={textareaRef}
           id="aiPromptInput"
           className="ai-composer-input"
-          rows={1}
+          rows={2}
           placeholder="输入需求按 Enter 直接执行（Shift+Enter 换行）"
           value={prompt}
           onChange={(e) => updateDraft(sessionId, { prompt: e.target.value })}
@@ -525,19 +608,39 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
           }}
         />
         <div className="ai-composer-bar">
-          <div className="ai-meta-pills">
-            <button type="button" className="ai-meta-pill mono" title={`当前模型：${aiDisplayLabel}（点击切换）`} onClick={onOpenAISettings}>
-              {aiDisplayLabel}
-            </button>
-            <button type="button" className="ai-meta-pill" title="安全执行策略（点击设置）" onClick={onOpenAgentSecurity}>
-              {formatPermissionLabel(permissionMode)}
-            </button>
+          <div className="ai-composer-selects">
+            <Select
+              id="aiModelSelect"
+              size="sm"
+              side="top"
+              className="ai-composer-select ai-model-select"
+              ariaLabel="AI 模型"
+              title={modelMode === 'cli' ? `CLI · ${modelTarget} · ${currentModel || '默认模型'}` : currentModel || 'AI 模型'}
+              value={currentModel}
+              options={modelOptions}
+              disabled={!configLoaded || !modelCacheKey || running || savingPreference}
+              onOpenChange={(open) => void loadModels(open)}
+              onValueChange={(value) => void changeModel(value)}
+            />
+            <Select
+              id="aiPermissionSelect"
+              size="sm"
+              side="top"
+              className="ai-composer-select"
+              ariaLabel="全局执行权限"
+              title="全局执行权限"
+              placeholder="执行权限"
+              value={permissionMode ?? ''}
+              options={permissionOptions}
+              disabled={running || savingPreference}
+              onValueChange={(value) => void changePermission(value)}
+            />
           </div>
           <button
             id="aiSubmitBtn"
             type="button"
             className={`btn btn-sm ai-send-btn ${runningHere ? 'btn-danger-solid' : 'btn-primary'}`}
-            disabled={!runningHere && (!configLoaded || running || !canSend)}
+            disabled={!runningHere && (!configLoaded || running || savingPreference || !canSend)}
             title={runningHere ? '停止执行' : running ? '其他会话正在执行' : '发送并执行 (Enter)'}
             aria-label={runningHere ? '停止执行' : '发送并执行'}
             onClick={() => (runningHere ? void getApi().CancelAI().catch(() => {}) : void sendMessage(prompt))}

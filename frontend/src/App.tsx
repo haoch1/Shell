@@ -1984,6 +1984,9 @@ export const App: React.FC = () => {
                 isLocalSession={activeSession?.state === 'connected' && activeSession.kind === 'local'}
                 hasActiveSession={activeSession?.state === 'connected'}
                 permissionMode={agentStatus?.policy?.mode}
+                onAgentStatusChanged={(status) => setAgentStatus((current) => (
+                  current ? { ...current, policy: status.policy } : status
+                ))}
                 osHint={activeOsHint}
                 initialExplainText={explainText}
                 onClearInitialExplain={() => setExplainText('')}

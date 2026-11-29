@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Radio, X } from 'lucide-react';
 import type {
   AgentApprovalRequest,
@@ -54,6 +54,8 @@ import { AgentApprovalDialog } from './components/AgentApprovalDialog';
 import { DEFAULT_TERMINAL_FONT } from './lib/terminalFont';
 import { TooltipProvider } from './components/ui/Tooltip';
 import { detectOSIconFromText } from './components/HostIcon';
+
+type DrawerPhase = 'closed' | 'opening' | 'open' | 'closing';
 
 interface SplitTarget {
   tabId: string;
@@ -153,7 +155,13 @@ export const App: React.FC = () => {
   const [sessions, setSessions] = useState<Record<string, SessionRecord>>({});
   const [drawer, setDrawer] = useState<DrawerMode>('none');
   const [renderedDrawer, setRenderedDrawer] = useState<DrawerMode>('none');
+  const [drawerPhase, setDrawerPhase] = useState<DrawerPhase>('closed');
+  const drawerPhaseRef = useRef<DrawerPhase>('closed');
+  drawerPhaseRef.current = drawerPhase;
+  const drawerTimerRef = useRef<number | null>(null);
+  const sidebarTimerRef = useRef<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchFocusNonce, setSearchFocusNonce] = useState(0);
 
   // Modals
   const [hostModal, updateHostModal] = useState<{ open: boolean; profile: Profile | null; split?: SplitTarget }>({
@@ -1123,12 +1131,15 @@ export const App: React.FC = () => {
     return profiles.find((p) => p.id === jid)?.name;
   }, [profiles, activeSession?.profile.jumpHostId]);
 
-  // Automatically close SSH-only drawers when switching to a local terminal session.
+  // Automatically reset SSH-only drawers when switching to a local terminal or disconnected session.
   useEffect(() => {
-    if (activeSession?.kind === 'local' && (drawer === 'sftp' || drawer === 'tunnels')) {
+    if (
+      (drawer === 'sftp' || drawer === 'tunnels') &&
+      (!activeSession || activeSession.kind === 'local' || activeSession.state !== 'connected')
+    ) {
       setDrawer('none');
     }
-  }, [activeSession?.id, activeSession?.kind, drawer]);
+  }, [activeSession?.id, activeSession?.kind, activeSession?.state, drawer]);
 
   const visibleDrawer: DrawerMode =
     drawer === 'sftp'
@@ -1143,14 +1154,78 @@ export const App: React.FC = () => {
           ? 'snippets'
           : 'none';
 
+  const clearDrawerTimer = useCallback(() => {
+    if (drawerTimerRef.current !== null) {
+      window.clearTimeout(drawerTimerRef.current);
+      drawerTimerRef.current = null;
+    }
+  }, []);
+
+  const settleOpenDrawer = useCallback(() => {
+    clearDrawerTimer();
+    if (drawerPhaseRef.current === 'opening') {
+      setDrawerPhase('open');
+    }
+  }, [clearDrawerTimer]);
+
+  const finishCloseDrawer = useCallback(() => {
+    clearDrawerTimer();
+    if (drawerPhaseRef.current === 'closing') {
+      setDrawerPhase('closed');
+      setRenderedDrawer('none');
+    }
+  }, [clearDrawerTimer]);
+
   useEffect(() => {
     if (visibleDrawer !== 'none') {
+      clearDrawerTimer();
       setRenderedDrawer(visibleDrawer);
-      return;
+      const cur = drawerPhaseRef.current;
+      if (cur === 'closed' || cur === 'closing') {
+        terminalBus.beginLayoutTransition('drawer');
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+        if (reduced) {
+          setDrawerPhase('open');
+        } else {
+          setDrawerPhase('opening');
+          drawerTimerRef.current = window.setTimeout(settleOpenDrawer, 240);
+        }
+      }
+    } else {
+      clearDrawerTimer();
+      const cur = drawerPhaseRef.current;
+      if (cur === 'opening' || cur === 'open') {
+        terminalBus.beginLayoutTransition('drawer');
+        const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+        if (reduced) {
+          setDrawerPhase('closed');
+          setRenderedDrawer('none');
+        } else {
+          setDrawerPhase('closing');
+          drawerTimerRef.current = window.setTimeout(finishCloseDrawer, 230);
+        }
+      } else if (cur === 'closed') {
+        setRenderedDrawer('none');
+      }
     }
-    const timer = window.setTimeout(() => setRenderedDrawer('none'), 230);
-    return () => window.clearTimeout(timer);
-  }, [visibleDrawer]);
+    return clearDrawerTimer;
+  }, [visibleDrawer, clearDrawerTimer, settleOpenDrawer, finishCloseDrawer]);
+
+  useLayoutEffect(() => {
+    if (drawerPhase === 'open' || drawerPhase === 'closing' || drawerPhase === 'closed') {
+      terminalBus.endLayoutTransition('drawer', { animateSettle: true });
+    }
+  }, [drawerPhase]);
+
+  useEffect(() => {
+    return () => {
+      if (sidebarTimerRef.current !== null) {
+        window.clearTimeout(sidebarTimerRef.current);
+      }
+      terminalBus.endLayoutTransition('drawer');
+      terminalBus.endLayoutTransition('sidebar');
+    };
+  }, []);
 
   // Non-overlapping, zero-sleep live server telemetry polling + automatic OS distro icon detection
   useEffect(() => {
@@ -1221,10 +1296,42 @@ export const App: React.FC = () => {
     };
   }, [activeSession?.id, activeSession?.kind, activeSession?.state, settings.showTelemetry]);
 
+  const finishSidebarTransition = useCallback(() => {
+    if (sidebarTimerRef.current !== null) {
+      window.clearTimeout(sidebarTimerRef.current);
+      sidebarTimerRef.current = null;
+    }
+    terminalBus.endLayoutTransition('sidebar', { animateSettle: true });
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    terminalBus.beginLayoutTransition('sidebar');
+    if (sidebarTimerRef.current !== null) {
+      window.clearTimeout(sidebarTimerRef.current);
+    }
+    sidebarTimerRef.current = window.setTimeout(finishSidebarTransition, 220);
+    setSidebarOpen((v) => !v);
+  }, [finishSidebarTransition]);
+
   useEffect(() => {
-    const t = window.setTimeout(() => terminalBus.fitAll(), 210);
-    return () => window.clearTimeout(t);
-  }, [sidebarOpen, drawer, activeTabId]);
+    const frame = requestAnimationFrame(() => terminalBus.fitAll());
+    return () => cancelAnimationFrame(frame);
+  }, [activeTabId]);
+
+  const openTerminalSearch = useCallback(() => {
+    setSearchOpen(true);
+    setSearchFocusNonce((n) => n + 1);
+  }, []);
+
+  const activateTab = useCallback((tab: WorkspaceTab) => {
+    setActiveTabId(tab.id);
+    setSearchOpen(false);
+    requestAnimationFrame(() => {
+      const leaves = collectLeaves(tab.root);
+      const leaf = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
+      if (leaf) terminalBus.get(leaf.sessionId)?.focus();
+    });
+  }, []);
 
   const handleQuickConnect = useCallback((target: { user: string; host: string; port: number }, split?: SplitTarget) => {
     setHostModal({
@@ -1333,23 +1440,23 @@ export const App: React.FC = () => {
 
   const handleCloseTab = useCallback(
     (tabId: string) => {
-      const tab = tabsRef.current.find((t) => t.id === tabId);
-      if (!tab) return;
+      const curTabs = tabsRef.current;
+      const idx = curTabs.findIndex((t) => t.id === tabId);
+      if (idx < 0) return;
+      const tab = curTabs[idx];
       for (const leaf of collectLeaves(tab.root)) {
         closeSessionBackend(leaf.sessionId);
       }
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.id === tabId);
-        const next = prev.filter((t) => t.id !== tabId);
-        if (activeTabId === tabId) {
-          const fallback = next[Math.min(idx, next.length - 1)]?.id ?? null;
-          setActiveTabId(fallback);
-          if (!fallback && (drawer === 'sftp' || drawer === 'tunnels')) {
-            setDrawer('none');
-          }
+      const next = curTabs.filter((t) => t.id !== tabId);
+      setTabs(next);
+      if (activeTabId === tabId) {
+        const fallback = next[Math.min(idx, next.length - 1)]?.id ?? null;
+        setActiveTabId(fallback);
+        setSearchOpen(false);
+        if (!fallback && (drawer === 'sftp' || drawer === 'tunnels')) {
+          setDrawer('none');
         }
-        return next;
-      });
+      }
     },
     [activeTabId, closeSessionBackend, drawer],
   );
@@ -1613,21 +1720,25 @@ export const App: React.FC = () => {
     [settings, toast, updateSettings],
   );
 
-  // Global keyboard shortcuts (including Ctrl+1..9 & Ctrl+Tab & Ctrl+W)
+  // Global keyboard shortcuts (including Ctrl+1..9 & Ctrl+Tab)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
       if (!mod) return;
+      if (document.querySelector('.modal-backdrop, dialog[open]')) return;
       const key = e.key.toLowerCase();
       if (!e.shiftKey && key === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if (!e.shiftKey && key === 'n') {
+        return;
+      }
+      if (document.querySelector('.spotlight-backdrop')) return;
+      if (!e.shiftKey && key === 'n') {
         e.preventDefault();
         setHostModal({ open: true, profile: null });
       } else if (!e.shiftKey && key === 'b') {
         e.preventDefault();
-        setSidebarOpen((v) => !v);
+        toggleSidebar();
       } else if (e.key === ',') {
         e.preventDefault();
         setSettingsModal({ open: true, tab: 'appearance' });
@@ -1636,24 +1747,24 @@ export const App: React.FC = () => {
         openLocalTerminal();
       } else if (e.shiftKey && key === 'f' && activeSession) {
         e.preventDefault();
-        setSearchOpen(true);
+        openTerminalSearch();
       } else if (!e.shiftKey && e.key >= '1' && e.key <= '9') {
         const idx = Number(e.key) - 1;
         if (tabsRef.current[idx]) {
           e.preventDefault();
-          setActiveTabId(tabsRef.current[idx].id);
+          activateTab(tabsRef.current[idx]);
         }
       } else if (e.key === 'Tab' && tabsRef.current.length > 1) {
         e.preventDefault();
         const list = tabsRef.current;
         const curIdx = list.findIndex((t) => t.id === activeTabId);
         const nextIdx = (curIdx + (e.shiftKey ? -1 : 1) + list.length) % list.length;
-        setActiveTabId(list[nextIdx].id);
+        activateTab(list[nextIdx]);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeSession, activeTabId, openLocalTerminal]);
+  }, [activeSession, activeTabId, activateTab, openLocalTerminal, openTerminalSearch, setHostModal, toggleSidebar]);
 
   useEffect(() => {
     if (!confirmDelete) return;
@@ -1768,7 +1879,7 @@ export const App: React.FC = () => {
       <Titlebar
         paneDrag={paneDrag}
         sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        onToggleSidebar={toggleSidebar}
         profiles={profiles}
         tabs={tabs}
         activeTabId={activeTabId}
@@ -1776,8 +1887,12 @@ export const App: React.FC = () => {
         drawer={drawer}
         hideHostIp={Boolean(settings.hideHostIp)}
         onSelectTab={(id) => {
-          setActiveTabId(id);
-          setSearchOpen(false);
+          const target = tabsRef.current.find((t) => t.id === id);
+          if (target) activateTab(target);
+          else {
+            setActiveTabId(id);
+            setSearchOpen(false);
+          }
         }}
         onCloseTab={handleCloseTab}
         onCloseOtherTabs={handleCloseOtherTabs}
@@ -1793,7 +1908,7 @@ export const App: React.FC = () => {
           activeTab &&
           setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, broadcast: !t.broadcast } : t)))
         }
-        onOpenSearch={() => setSearchOpen(true)}
+        onOpenSearch={openTerminalSearch}
         onToggleDrawer={toggleDrawer}
         onOpenPalette={() => setPaletteOpen(true)}
       />
@@ -1801,6 +1916,7 @@ export const App: React.FC = () => {
       <div className="app-body">
         <Sidebar
           open={sidebarOpen}
+          onWidthTransitionEnd={finishSidebarTransition}
           tabs={tabs}
           activeTabId={activeTabId}
           onDragPane={paneDrag.start}
@@ -1861,7 +1977,9 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div className={`stage-wrap ${visibleDrawer !== 'none' ? 'has-drawer-open' : ''}`}>
+          <div
+            className={`stage-wrap drawer-phase-${drawerPhase} ${drawerPhase === 'opening' || drawerPhase === 'open' ? 'has-drawer-open' : ''} ${drawerPhase === 'opening' || drawerPhase === 'closing' ? 'is-drawer-transitioning' : ''}`.trim()}
+          >
             <div className="terminal-stage">
               {tabs.length === 0 ? (
                 <WelcomeView
@@ -1902,7 +2020,7 @@ export const App: React.FC = () => {
                   onClosePane={handleClosePane}
                   onDetachPane={handleDetachPane}
                   onSplitPane={handleSplitPane}
-                  onOpenSearch={() => setSearchOpen(true)}
+                  onOpenSearch={openTerminalSearch}
                   onOpenSFTP={() => setDrawer('sftp')}
                   onExportLog={async (sess, content) => {
                     try {
@@ -1916,18 +2034,27 @@ export const App: React.FC = () => {
                   onToast={toast}
                 />
               )}
-
-              {searchOpen && activeSession && (
-                <TerminalSearchBar sessionId={activeSession.id} onClose={() => setSearchOpen(false)} />
-              )}
             </div>
 
+            {searchOpen && activeSession && (
+              <TerminalSearchBar
+                sessionId={activeSession.id}
+                focusNonce={searchFocusNonce}
+                onClose={() => setSearchOpen(false)}
+              />
+            )}
+
             <aside
-              className={`right-drawer-shell ${visibleDrawer !== 'none' ? 'is-open' : ''}`}
-              aria-hidden={visibleDrawer === 'none' || undefined}
+              className={`right-drawer-shell phase-${drawerPhase} ${drawerPhase === 'opening' || drawerPhase === 'open' ? 'is-open' : ''}`.trim()}
+              aria-hidden={drawerPhase === 'closed' || drawerPhase === 'closing' || undefined}
+              onAnimationEnd={(e) => {
+                if (e.target !== e.currentTarget) return;
+                if (e.animationName === 'rightDrawerSlideIn') settleOpenDrawer();
+                else if (e.animationName === 'rightDrawerSlideOut') finishCloseDrawer();
+              }}
             >
               {renderedDrawer !== 'none' && (
-                <div className="right-drawer-inner">
+                <div key={renderedDrawer} className="right-drawer-inner">
                   {renderedDrawer === 'sftp' && activeSession && activeSession.kind !== 'local' && (
                     <SftpDrawer
                       key={activeSession.id}
@@ -1990,7 +2117,7 @@ export const App: React.FC = () => {
             hideHostIp={Boolean(settings.hideHostIp)}
             activeTunnelsCount={activeSession ? tunnelsCountBySession[activeSession.id] ?? 0 : 0}
             agentStatus={agentStatus}
-            onOpenTunnels={() => setDrawer('tunnels')}
+            onOpenTunnels={() => toggleDrawer('tunnels')}
             onOpenAgentSettings={() => setSettingsModal({ open: true, tab: 'agent' })}
           />
         </main>

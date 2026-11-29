@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
@@ -28,7 +29,8 @@ import { getTerminalTheme } from '../lib/themes';
 import { resolveTerminalFontFamily } from '../lib/terminalFont';
 import { formatConnectError } from '../lib/connectError';
 import { TerminalHighlighter } from '../lib/terminalHighlight';
-import { terminalBus } from '../lib/terminalBus';
+import { useClampedMenuPos } from '../lib/menuPosition';
+import { terminalBus, type FitOptions } from '../lib/terminalBus';
 import { copyToClipboard, openExternalURL, readFromClipboard } from '../lib/bridge';
 import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
 import { formatHostDisplay } from '../lib/utils';
@@ -165,6 +167,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
   stateRef.current = session.state;
 
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; selection: string } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const ctxMenuPos = useClampedMenuPos(ctxMenu, ctxMenuRef);
   const [connectElapsedMs, setConnectElapsedMs] = useState(0);
   const [copiedErr, setCopiedErr] = useState(false);
   const [pendingPaste, setPendingPaste] = useState<string | null>(null);
@@ -257,15 +261,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     }
 
     let resizeTimer: number | null = null;
+    let settleAnim: Animation | null = null;
     let lastCols = 0;
     let lastRows = 0;
-    const doFit = () => {
+    const doFit = (options?: FitOptions) => {
       if (container.clientWidth < 40 || container.clientHeight < 30) return;
       try {
+        const prevCols = term.cols;
+        const prevRows = term.rows;
         const wasAtBottom = term.buffer.active.viewportY >= term.buffer.active.baseY;
         fit.fit();
         if (wasAtBottom) {
           term.scrollToBottom();
+        }
+        if (
+          options?.animateSettle &&
+          (term.cols !== prevCols || term.rows !== prevRows) &&
+          !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        ) {
+          const xtermEl = container.querySelector('.xterm') as HTMLElement | null;
+          if (xtermEl && typeof xtermEl.animate === 'function') {
+            settleAnim?.cancel();
+            settleAnim = xtermEl.animate([{ opacity: 0.78 }, { opacity: 1 }], {
+              duration: 150,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            });
+            settleAnim.onfinish = () => {
+              settleAnim = null;
+            };
+          }
         }
       } catch {
         // Ignore transient layout measurements while hidden
@@ -273,11 +297,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     };
 
     const debouncedFit = () => {
+      if (terminalBus.isLayoutTransitioning()) {
+        if (resizeTimer !== null) {
+          window.clearTimeout(resizeTimer);
+          resizeTimer = null;
+        }
+        return;
+      }
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         resizeTimer = null;
-        doFit();
-      }, 80);
+        if (!terminalBus.isLayoutTransitioning()) {
+          doFit();
+        }
+      }, 50);
     };
 
     const observer = new ResizeObserver(debouncedFit);
@@ -438,6 +471,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
 
     return () => {
       cancelAnimationFrame(initialFrame);
+      settleAnim?.cancel();
       container.removeEventListener('paste', onCapturePaste, true);
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       observer.disconnect();
@@ -558,6 +592,19 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     settings.terminalTheme,
     isAppDark,
   ]);
+
+  useEffect(() => {
+    if (pendingPaste === null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingPaste(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pendingPaste]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -815,20 +862,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         </div>
       )}
 
-      {pendingPaste !== null && (
+      {pendingPaste !== null && createPortal(
         <div className="modal-backdrop" onClick={() => setPendingPaste(null)}>
           <form
             id="multilinePasteDialog"
             className="modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认粘贴多行文本"
             style={{ maxWidth: 460 }}
             onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                setPendingPaste(null);
-              }
-            }}
             onSubmit={(e) => {
               e.preventDefault();
               const text = pendingPaste;
@@ -855,10 +898,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               </button>
             </div>
           </form>
-        </div>
+        </div>,
+        document.body,
       )}
 
-      {ctxMenu && (
+      {ctxMenu && createPortal(
         <>
           <div
             style={{ position: 'fixed', inset: 0, zIndex: 139 }}
@@ -869,14 +913,18 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             }}
           />
           <div
+            ref={ctxMenuRef}
             className="context-menu"
+            role="menu"
             style={{
-              left: Math.min(ctxMenu.x, window.innerWidth - 200),
-              top: Math.min(ctxMenu.y, window.innerHeight - 310),
+              left: ctxMenuPos?.left ?? ctxMenu.x,
+              top: ctxMenuPos?.top ?? ctxMenu.y,
+              visibility: ctxMenuPos ? 'visible' : 'hidden',
             }}
           >
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               disabled={!ctxMenu.selection}
               onClick={() => {
@@ -891,6 +939,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               disabled={session.state !== 'connected'}
               onClick={() => {
@@ -906,6 +955,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             <div className="context-menu-sep" />
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onOpenSearch();
@@ -917,6 +967,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 terminalBus.get(session.id)?.clear();
@@ -928,6 +979,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 const text = terminalBus.get(session.id)?.getTranscript() ?? '';
@@ -941,6 +993,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             <div className="context-menu-sep" />
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onSplit('horizontal');
@@ -952,6 +1005,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onSplit('vertical');
@@ -964,6 +1018,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             {multiPane && onDetachPane && (
               <button
                 type="button"
+                role="menuitem"
                 className="context-menu-item"
                 onClick={() => {
                   onDetachPane();
@@ -977,6 +1032,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
             {!isLocal && session.state === 'connected' && (
               <button
                 type="button"
+                role="menuitem"
                 className="context-menu-item"
                 onClick={() => {
                   onOpenSFTP();
@@ -988,7 +1044,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               </button>
             )}
           </div>
-        </>
+        </>,
+        document.body,
       )}
     </div>
   );

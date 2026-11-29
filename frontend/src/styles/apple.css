@@ -1294,6 +1294,15 @@ html, body, #root {
   overflow: hidden;
 }
 
+.sidebar-inner {
+  width: 256px;
+  height: 100%;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
 .sidebar.collapsed {
   width: 0;
   border-right-color: transparent;
@@ -1520,7 +1529,7 @@ html, body, #root {
   align-items: center;
 }
 
-.search-box svg {
+.search-box > svg {
   position: absolute;
   left: 9px;
   color: var(--ink-tertiary);
@@ -1539,6 +1548,31 @@ html, body, #root {
   height: var(--ctrl-sm);
   padding-left: 28px;
   padding-right: 10px;
+}
+
+.search-box.has-clear .input {
+  padding-right: 28px;
+}
+
+.search-clear-btn {
+  position: absolute;
+  right: 5px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--ink-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.search-clear-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink-primary);
 }
 
 .kbd-hint {
@@ -2091,7 +2125,7 @@ html, body, #root {
 }
 
 .stage-wrap {
-  --right-drawer-width: min(clamp(320px, calc(240px + 8.75vw), 384px), calc(100% - 48px));
+  --right-drawer-width: min(clamp(320px, calc(240px + 8.75vw), 400px), max(280px, calc(100% - 280px)));
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -2646,6 +2680,7 @@ html, body, #root {
   position: absolute;
   top: 12px;
   right: 16px;
+  max-width: calc(100% - 32px);
   z-index: 20;
   display: flex;
   align-items: center;
@@ -2656,22 +2691,48 @@ html, body, #root {
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-md);
   backdrop-filter: blur(20px);
-  transition: right 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.stage-wrap.is-drawer-transitioning .term-search-pill {
+  transition: right 200ms cubic-bezier(0.22, 1, 0.36, 1), max-width 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .stage-wrap.has-drawer-open .term-search-pill {
-  right: calc(var(--right-drawer-width) + 16px);
-  max-width: calc(100% - var(--right-drawer-width) - 32px);
+  right: calc(var(--right-drawer-width) + 12px);
+  max-width: calc(100% - var(--right-drawer-width) - 24px);
+}
+
+.term-search-pill.is-invalid {
+  border-color: var(--red);
 }
 
 .term-search-pill input {
   width: 180px;
   min-width: 0;
+  flex: 1;
   border: none;
   background: transparent;
   color: var(--ink-primary);
   font-size: 12.5px;
   outline: none;
+}
+
+.stage-wrap.drawer-phase-opening .welcome-canvas {
+  animation: welcomeOpenShift 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.stage-wrap.drawer-phase-closing .welcome-canvas {
+  animation: welcomeCloseShift 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes welcomeOpenShift {
+  from { padding-right: 32px; }
+  to { padding-right: calc(32px + var(--right-drawer-width)); }
+}
+
+@keyframes welcomeCloseShift {
+  from { padding-right: calc(32px + var(--right-drawer-width)); }
+  to { padding-right: 32px; }
 }
 
 /* ==========================================================================
@@ -2919,6 +2980,10 @@ html, body, #root {
 }
 
 .status-host-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: min(260px, 34vw);
   transition: opacity 150ms ease;
 }
 
@@ -2972,6 +3037,7 @@ html, body, #root {
    Bottom Status Bar & Server Telemetry Strip
    ========================================================================== */
 .statusbar {
+  position: relative;
   height: var(--statusbar-h);
   flex-shrink: 0;
   display: flex;
@@ -2992,6 +3058,19 @@ html, body, #root {
   gap: 10px;
   min-width: 0;
   height: 100%;
+}
+
+.statusbar-left {
+  overflow: hidden;
+}
+
+.statusbar-left > .status-chip {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.statusbar-right {
+  flex-shrink: 0;
 }
 
 .status-chip {
@@ -3037,6 +3116,8 @@ html, body, #root {
   font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -3281,44 +3362,92 @@ html, body, #root {
 .metric-bar-fill.high { background: var(--red); }
 
 /* ==========================================================================
-   Right Contextual Drawers
+   Right Contextual Drawers (Four-Phase Docked Adaptive Transitions)
    ========================================================================== */
+@keyframes rightDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(100%, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes rightDrawerSlideOut {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
+@keyframes rightDrawerContentIn {
+  from {
+    opacity: 0;
+    transform: translate3d(6px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .right-drawer-shell {
+  width: var(--right-drawer-width);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-card);
+}
+
+.right-drawer-shell.phase-closed {
+  display: none;
+}
+
+.right-drawer-shell.phase-opening {
   position: absolute;
   top: 0;
   right: 0;
   bottom: 0;
-  width: var(--right-drawer-width);
   z-index: 26;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--bg-surface);
-  border-left: 1px solid var(--border-card);
-  box-shadow: -10px 0 28px rgba(15, 23, 42, 0.11), -2px 0 8px rgba(15, 23, 42, 0.05);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transform: translate3d(100%, 0, 0);
-  transition:
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease,
-    visibility 0s linear 220ms;
-}
-
-[data-theme="dark"] .right-drawer-shell {
-  box-shadow: -14px 0 38px rgba(0, 0, 0, 0.44), -1px 0 0 rgba(255, 255, 255, 0.04);
-}
-
-.right-drawer-shell.is-open {
-  opacity: 1;
-  visibility: visible;
   pointer-events: auto;
+  box-shadow: -10px 0 28px rgba(15, 23, 42, 0.11), -2px 0 8px rgba(15, 23, 42, 0.05);
+  animation: rightDrawerSlideIn 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.right-drawer-shell.phase-open {
+  position: relative;
+  flex: 0 0 var(--right-drawer-width);
+  z-index: 2;
+  opacity: 1;
   transform: none;
-  transition:
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 160ms ease,
-    visibility 0s linear 0s;
+  pointer-events: auto;
+  border-left: 1px solid var(--border-hairline);
+  box-shadow: none;
+}
+
+.right-drawer-shell.phase-closing {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 26;
+  pointer-events: none;
+  box-shadow: -10px 0 28px rgba(15, 23, 42, 0.11), -2px 0 8px rgba(15, 23, 42, 0.05);
+  animation: rightDrawerSlideOut 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+[data-theme="dark"] .right-drawer-shell.phase-opening,
+[data-theme="dark"] .right-drawer-shell.phase-closing {
+  box-shadow: -14px 0 38px rgba(0, 0, 0, 0.44), -1px 0 0 rgba(255, 255, 255, 0.04);
 }
 
 .right-drawer-inner {
@@ -3328,6 +3457,7 @@ html, body, #root {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+  animation: rightDrawerContentIn 130ms ease-out;
 }
 
 .right-drawer {
@@ -4344,9 +4474,16 @@ html, body, #root {
   cursor: pointer;
 }
 
-.context-menu-item:hover:not(:disabled) {
+.context-menu-item:hover:not(:disabled),
+.context-menu-item:focus-visible:not(:disabled) {
   background: var(--accent);
   color: #ffffff;
+  outline: none;
+}
+
+.context-menu-item:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .context-menu-item.active-row {
@@ -5084,11 +5221,26 @@ input[type="checkbox"]:focus-visible {
 
 /* Smooth Responsive Window Resize Adaptation */
 @media (max-width: 1040px) {
-  .sidebar {
+  .sidebar,
+  .sidebar-inner {
     width: 244px;
   }
   .recent-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar,
+  .term-search-pill {
+    transition: none;
+  }
+  .right-drawer-shell.phase-opening,
+  .right-drawer-shell.phase-closing,
+  .right-drawer-inner,
+  .stage-wrap.drawer-phase-opening .welcome-canvas,
+  .stage-wrap.drawer-phase-closing .welcome-canvas {
+    animation-duration: 0.01ms !important;
   }
 }
 

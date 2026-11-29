@@ -1,10 +1,14 @@
 import type { SearchAddon } from '@xterm/addon-search';
 import type { Terminal } from '@xterm/xterm';
 
+export interface FitOptions {
+  animateSettle?: boolean;
+}
+
 export interface TerminalController {
   term: Terminal;
   search: SearchAddon;
-  fit: () => void;
+  fit: (options?: FitOptions) => void;
   focus: () => void;
   writeData: (bytes: Uint8Array) => void;
   writeln: (text: string) => void;
@@ -16,6 +20,7 @@ export interface TerminalController {
 class TerminalBus {
   private controllers = new Map<string, TerminalController>();
   private pendingOutput = new Map<string, Uint8Array[]>();
+  private activeTransitions = new Set<string>();
 
   register(sessionId: string, ctrl: TerminalController): void {
     this.controllers.set(sessionId, ctrl);
@@ -60,9 +65,28 @@ class TerminalBus {
     }
   }
 
-  fitAll(): void {
+  beginLayoutTransition(key: string): void {
+    this.activeTransitions.add(key);
+  }
+
+  endLayoutTransition(key: string, options?: FitOptions): void {
+    const existed = this.activeTransitions.delete(key);
+    if (existed && this.activeTransitions.size === 0) {
+      this.fitAll(options);
+    }
+  }
+
+  isLayoutTransitioning(): boolean {
+    return this.activeTransitions.size > 0;
+  }
+
+  fitSession(sessionId: string, options?: FitOptions): void {
+    this.controllers.get(sessionId)?.fit(options);
+  }
+
+  fitAll(options?: FitOptions): void {
     for (const ctrl of this.controllers.values()) {
-      ctrl.fit();
+      ctrl.fit(options);
     }
   }
 }

@@ -39,6 +39,12 @@
   color: var(--ink-primary);
 }
 
+.sftp-header-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sftp-header-title svg {
   color: var(--accent);
   flex-shrink: 0;
@@ -763,6 +769,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--ink-tertiary);
 }
@@ -772,14 +780,26 @@
   align-items: center;
   gap: 7px;
   min-width: 0;
+  overflow: hidden;
+}
+
+.sftp-footer-left > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sftp-footer-pill {
+  flex-shrink: 0;
   padding: 1px 6px;
   border-radius: var(--radius-full, 9999px);
   background: var(--bg-accent-soft);
   color: var(--accent);
   font-weight: 500;
+}
+
+.sftp-footer > span {
+  flex-shrink: 0;
 }
 
 /* Pro Modals inside SFTP Drawer */

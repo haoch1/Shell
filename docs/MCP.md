@@ -1,9 +1,6 @@
 # MCP 协议与外部 Agent 接入文档
 
-Shell 提供两套统一受控的 AI 协作方式，共享同一套结构化命令权限引擎、自动脱敏流水线、桌面审批弹窗与审计日志：
-
-1. **外部 AI Agent 调用 Shell**：通过标准 **Model Context Protocol (MCP `2025-03-26`)**（支持 Streamable HTTP 与 stdio 两种传输）或本地 REST API，接入 Antigravity、Claude Code、Codex CLI、Gemini CLI、Cursor、Windsurf 或自定义脚本。
-2. **内置 AI 助手**：在 **偏好设置 → AI 模型** 中支持配置自定义 OpenAI 兼容 API（DeepSeek、OpenAI、Ollama、OpenRouter 等）或直接调用本机 AI CLI（`claude`、`codex`、`gemini` 或自定义命令），提供「写命令 / 查报错 / 自动运维」三种模式。
+Shell 通过标准 **Model Context Protocol (MCP `2025-03-26`)**（支持 Streamable HTTP 与 `Shell.exe --mcp` stdio 两种传输）及本地 REST API，接入 Antigravity、Claude Code、Codex CLI、Cursor、Windsurf 或自定义脚本，并统一纳入结构化命令权限引擎、自动脱敏流水线、桌面审批弹窗与审计日志管控。
 
 ---
 
@@ -11,7 +8,7 @@ Shell 提供两套统一受控的 AI 协作方式，共享同一套结构化命�
 
 1. 打开 **偏好设置 → Agent 与安全 → 外部接入 (MCP)**。
 2. 开启 **允许外部 AI 工具连接 Shell**。
-3. 在「客户端接入」卡片中切换 **JSON 配置 / Claude Code / Codex / Gemini CLI**，点击一键复制对应配置或命令行。
+3. 在「客户端接入」卡片中切换 **JSON 配置 / Claude Code / Codex / Antigravity**，点击一键复制对应配置或命令行。
 
 ### 方式 A：主流 AI CLI 一键注册
 
@@ -101,6 +98,7 @@ curl -X POST http://127.0.0.1:17822/api/v1/call \
 | **智能确认 (`smart`)** | 只读查询与白名单规则自动放行；涉及修改、重定向、未知或高危操作时弹出审批对话框 |
 | **每次确认 (`ask_all`)** | 所有命令执行与文件操作均须人工点击确认 |
 | **自动放行 (`trusted`)** | 非禁止规则内的常规操作自动放行；高危破坏性命令（如 `rm -rf`、`mkfs`、关机）仍需人工审批 |
+| **完全托管 (`full_auto`)** | 最高权限：无需任何人工确认，全部命令与文件操作全权交给外部 Agent 执行（显式禁止规则与敏感路径保护仍生效） |
 
 - **单主机权限覆盖**：在 **编辑主机 → 高级 → Agent 访问权限** 中可按主机单独设置为「跟随全局 / 仅只读 / 允许 / 禁止」；设为禁止的主机对 Agent 完全不可见。
 - **SFTP 敏感路径保护**：默认拦截 `/etc/shadow`、`*/.ssh/id_*`、`/proc/*/environ`、`*/.aws/credentials`、`*/.kube/config` 等路径，可在「高级规则与测试」中自定义。

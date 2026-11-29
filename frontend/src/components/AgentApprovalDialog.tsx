@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Bot, Check, Copy, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import type { AgentApprovalRequest, CommandSegment } from '../types/shell';
 import { copyToClipboard } from '../lib/bridge';
@@ -45,6 +45,18 @@ function groupSegments(segments?: CommandSegment[]): GroupedSegment[] {
 export const AgentApprovalDialog: React.FC<AgentApprovalDialogProps> = ({ request, onResolve }) => {
   const [copied, setCopied] = useState(false);
   const [showAllSegments, setShowAllSegments] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onResolve('deny');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onResolve]);
 
   const isDanger = request.risk === 'danger';
   const sourceLabel =

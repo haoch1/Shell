@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, Copy, Plus, Trash2, X } from 'lucide-react';
 import type { Profile, SessionRecord, TunnelMode, TunnelRule, TunnelStatus } from '../types/shell';
 import { copyToClipboard, errorMessage, getApi } from '../lib/bridge';
@@ -43,21 +43,30 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
     autoStart: false,
   });
 
-  const refresh = async () => {
+  const onTunnelsChangedRef = useRef(onTunnelsChanged);
+  onTunnelsChangedRef.current = onTunnelsChanged;
+
+  const refresh = useCallback(async (isCanceled?: () => boolean) => {
     try {
       const list = await getApi().ListTunnels(session.id);
+      if (isCanceled?.()) return;
       setLive(list || []);
-      onTunnelsChanged((list || []).filter((t) => t.active).length);
+      onTunnelsChangedRef.current((list || []).filter((t) => t.active).length);
     } catch {
-      setLive([]);
+      if (!isCanceled?.()) setLive([]);
     }
-  };
+  }, [session.id]);
 
   useEffect(() => {
-    void refresh();
-    const id = window.setInterval(() => void refresh(), 2500);
-    return () => window.clearInterval(id);
-  }, [session.id]);
+    let canceled = false;
+    const isCanceled = () => canceled;
+    void refresh(isCanceled);
+    const id = window.setInterval(() => void refresh(isCanceled), 2500);
+    return () => {
+      canceled = true;
+      window.clearInterval(id);
+    };
+  }, [refresh]);
 
   const savedRules = profile?.tunnels ?? [];
   const mergedIds = new Set<string>([...savedRules.map((r) => r.id), ...live.map((l) => l.id)]);
@@ -128,14 +137,15 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
     }
   };
 
-  const removeRule = async (id: string) => {
-    await getApi().StopTunnel(session.id, id).catch(() => {});
+  const removeRule = async (rule: TunnelRule) => {
+    await getApi().StopTunnel(session.id, rule.id).catch(() => {});
     if (profile?.id) {
       await onSaveProfileTunnels(
         profile,
-        savedRules.filter((r) => r.id !== id),
+        savedRules.filter((r) => r.id !== rule.id),
       );
     }
+    onToast(`已删除转发「${rule.name}」`);
     await refresh();
   };
 
@@ -147,10 +157,17 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
           <span>端口转发隧道</span>
         </div>
         <div style={{ display: 'flex', gap: 2 }}>
-          <button type="button" className="icon-btn" title="新建转发规则" onClick={() => setAdding((v) => !v)}>
+          <button
+            type="button"
+            className={`icon-btn ${adding ? 'active' : ''}`}
+            title="新建转发规则"
+            aria-label="新建转发规则"
+            aria-expanded={adding}
+            onClick={() => setAdding((v) => !v)}
+          >
             <Plus size={15} />
           </button>
-          <button type="button" className="icon-btn" title="关闭" onClick={onClose}>
+          <button type="button" className="icon-btn" title="关闭" aria-label="关闭" onClick={onClose}>
             <X size={14} />
           </button>
         </div>
@@ -161,7 +178,17 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
           {err && <p className="error-text">{err}</p>}
 
           {adding && (
-            <form className="soft-card" onSubmit={createRule}>
+            <form
+              className="soft-card"
+              onSubmit={createRule}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAdding(false);
+                }
+              }}
+            >
               <div className="segmented">
                 {(['local', 'remote', 'dynamic'] as TunnelMode[]).map((m) => (
                   <button
@@ -300,6 +327,7 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
                         type="button"
                         className="host-action-btn"
                         title="复制监听地址"
+                        aria-label="复制监听地址"
                         onClick={() => {
                           void copyToClipboard(endpoint);
                           onToast(`已复制 ${endpoint}`);
@@ -311,8 +339,9 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
                         type="button"
                         className="host-action-btn"
                         title="删除规则"
+                        aria-label="删除规则"
                         style={{ color: 'var(--red)' }}
-                        onClick={() => void removeRule(rule.id)}
+                        onClick={() => void removeRule(rule)}
                       >
                         <Trash2 size={12} />
                       </button>
@@ -325,8 +354,9 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
                       type="button"
                       className="host-action-btn"
                       title="删除规则"
+                      aria-label="删除规则"
                       style={{ color: 'var(--red)' }}
-                      onClick={() => void removeRule(rule.id)}
+                      onClick={() => void removeRule(rule)}
                     >
                       <Trash2 size={12} />
                     </button>

@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import type { Profile, SessionRecord, WorkspaceTab } from '../types/shell';
 import { connectedProfilePanes, type PaneSource } from '../lib/paneLayout';
+import { useClampedMenuPos } from '../lib/menuPosition';
 import { copyToClipboard } from '../lib/bridge';
 import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
 import { formatHostDisplay, parseQuickConnect } from '../lib/utils';
@@ -56,6 +57,7 @@ function loadSortMode(): HostSortMode {
 
 interface SidebarProps {
   open: boolean;
+  onWidthTransitionEnd?: () => void;
   profiles: Profile[];
   groupOrder?: string[];
   onReorderGroups?: (next: string[]) => void;
@@ -87,6 +89,7 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = React.memo(({
   open,
+  onWidthTransitionEnd,
   profiles,
   groupOrder = [],
   onReorderGroups,
@@ -121,6 +124,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const [addMenuPos, setAddMenuPos] = useState<{ left: number; top: number; width: number } | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; profile: Profile } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const ctxMenuPos = useClampedMenuPos(ctxMenu, ctxMenuRef);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [deletingBatch, setDeletingBatch] = useState(false);
@@ -367,7 +372,16 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   };
 
   return (
-    <aside className={`sidebar ${open ? '' : 'collapsed'} ${selectMode ? 'is-select-mode' : ''}`.trim()} aria-label="主机侧栏">
+    <aside
+      className={`sidebar ${open ? '' : 'collapsed'} ${selectMode ? 'is-select-mode' : ''}`.trim()}
+      aria-label="主机侧栏"
+      onTransitionEnd={(e) => {
+        if (e.target === e.currentTarget && e.propertyName === 'width') {
+          onWidthTransitionEnd?.();
+        }
+      }}
+    >
+      <div className="sidebar-inner">
       <div className="sidebar-top">
         <div className="search-box">
           <Search size={13} strokeWidth={1.8} />
@@ -803,6 +817,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           </div>
         </div>
       )}
+      </div>
 
       {groupMenuPos && (
         <>
@@ -972,14 +987,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             }}
           />
           <div
+            ref={ctxMenuRef}
             className="context-menu"
+            role="menu"
             style={{
-              left: Math.min(ctxMenu.x, window.innerWidth - 190),
-              top: Math.min(ctxMenu.y, window.innerHeight - 260),
+              left: ctxMenuPos?.left ?? ctxMenu.x,
+              top: ctxMenuPos?.top ?? ctxMenu.y,
+              visibility: ctxMenuPos ? 'visible' : 'hidden',
             }}
           >
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onConnect(ctxMenu.profile);
@@ -992,6 +1011,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             {livePanes.has(ctxMenu.profile.id) && onConnectNewSession && (
               <button
                 type="button"
+                role="menuitem"
                 className="context-menu-item"
                 onClick={() => {
                   onConnectNewSession(ctxMenu.profile);
@@ -1004,6 +1024,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             )}
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onEditHost(ctxMenu.profile);
@@ -1015,6 +1036,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onTogglePin(ctxMenu.profile);
@@ -1026,6 +1048,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 void copyToClipboard(ctxMenu.profile.host);
@@ -1038,6 +1061,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onDuplicateHost(ctxMenu.profile);
@@ -1049,6 +1073,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 setSelectMode(true);
@@ -1062,6 +1087,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <div className="context-menu-sep" />
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item danger"
               onClick={() => {
                 onDeleteHost(ctxMenu.profile);

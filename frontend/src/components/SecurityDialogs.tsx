@@ -9,9 +9,20 @@ interface VerifyDialogProps {
 
 export const VerifyHostDialog: React.FC<VerifyDialogProps> = ({ request, onDecision }) => {
   const isChanged = Boolean(request.changed);
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onDecision(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onDecision]);
   return (
     <div id="trustDialog" className="modal-backdrop">
-      <div className="modal-sheet" style={{ maxWidth: 460 }}>
+      <div className="modal-sheet" role="dialog" aria-modal="true" aria-label={isChanged ? '主机指纹已变更' : '验证主机指纹'} style={{ maxWidth: 460 }}>
         <div className="modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <ShieldAlert size={18} style={{ color: isChanged ? 'var(--red)' : 'var(--orange)' }} />
@@ -74,10 +85,25 @@ export const ChallengeDialog: React.FC<ChallengeDialogProps> = ({ request, onSub
     setAnswers(request.questions.map(() => ''));
   }, [request]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onSubmit([], false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onSubmit]);
+
   return (
     <div id="challengeDialog" className="modal-backdrop">
       <form
         className="modal-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="交互式身份验证"
         style={{ maxWidth: 440 }}
         autoComplete="off"
         onSubmit={(e) => {

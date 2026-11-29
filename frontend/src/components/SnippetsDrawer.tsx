@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Code2, CornerDownLeft, Pencil, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import type { Snippet } from '../types/shell';
@@ -31,6 +31,20 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
     execute: boolean;
   } | null>(null);
 
+  useEffect(() => {
+    if (!editing && !varPrompt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (varPrompt) setVarPrompt(null);
+        else setEditing(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [editing, varPrompt]);
+
   const categories = useMemo(() => {
     const set = new Set<string>(['全部']);
     for (const s of snippets) set.add(s.category || '通用');
@@ -40,7 +54,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return snippets
-      .filter((s) => (cat === '全部' || s.category === cat) && (!q || `${s.name} ${s.command} ${s.description ?? ''}`.toLowerCase().includes(q)))
+      .filter((s) => (cat === '全部' || (s.category || '通用') === cat) && (!q || `${s.name} ${s.command} ${s.description ?? ''}`.toLowerCase().includes(q)))
       .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   }, [snippets, cat, query]);
 
@@ -74,27 +88,47 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
             type="button"
             className="icon-btn"
             title="新建片段"
+            aria-label="新建片段"
             onClick={() =>
               setEditing({ id: '', name: '', category: '通用', command: '', description: '', pinned: false })
             }
           >
             <Plus size={15} />
           </button>
-          <button type="button" className="icon-btn" title="关闭" onClick={onClose}>
+          <button type="button" className="icon-btn" title="关闭" aria-label="关闭" onClick={onClose}>
             <X size={14} />
           </button>
         </div>
       </div>
 
       <div className="sftp-toolbar">
-        <div className="search-box search-box-sm">
+        <div className={`search-box search-box-sm ${query ? 'has-clear' : ''}`.trim()}>
           <Search size={12} />
           <input
             className="input input-sm"
             placeholder="搜索命令片段…"
+            aria-label="搜索命令片段"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && query) {
+                e.preventDefault();
+                e.stopPropagation();
+                setQuery('');
+              }
+            }}
           />
+          {query && (
+            <button
+              type="button"
+              className="search-clear-btn"
+              title="清空搜索"
+              aria-label="清空搜索"
+              onClick={() => setQuery('')}
+            >
+              <X size={11.5} />
+            </button>
+          )}
         </div>
         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
           {categories.map((c) => (
@@ -113,66 +147,74 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
 
       <div className="drawer-body">
         <div className="card-list">
-          {filtered.map((s) => (
-            <div key={s.id} className="soft-card">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                <div style={{ fontWeight: 600, fontSize: 12.5 }}>{s.name}</div>
-                <span className="pill-badge neutral">{s.category}</span>
-              </div>
-              {s.description && (
-                <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>{s.description}</div>
-              )}
-              <div className="code-block">{s.command}</div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!hasActiveSession}
-                    title="填入终端但不回车"
-                    onClick={() => triggerSnippet(s, false)}
-                  >
-                    <CornerDownLeft size={12} />
-                    插入
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={!hasActiveSession}
-                    title="直接发送到终端执行"
-                    onClick={() => triggerSnippet(s, true)}
-                  >
-                    <Play size={11} />
-                    执行
-                  </button>
-                </div>
-                <div style={{ display: 'flex', gap: 2 }}>
-                  <button
-                    type="button"
-                    className="host-action-btn"
-                    title="编辑"
-                    onClick={() => setEditing(s)}
-                  >
-                    <Pencil size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="host-action-btn"
-                    title="删除"
-                    style={{ color: 'var(--red)' }}
-                    onClick={() => void onDeleteSnippet(s.id)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              </div>
+          {filtered.length === 0 ? (
+            <div className="snippets-empty" style={{ padding: '28px 12px', textAlign: 'center', color: 'var(--ink-tertiary)', fontSize: 12.5 }}>
+              {snippets.length === 0 ? '暂无命令片段' : '未找到匹配的命令片段'}
             </div>
-          ))}
+          ) : (
+            filtered.map((s) => (
+              <div key={s.id} className="soft-card">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                  <div style={{ fontWeight: 600, fontSize: 12.5 }}>{s.name}</div>
+                  <span className="pill-badge neutral">{s.category || '通用'}</span>
+                </div>
+                {s.description && (
+                  <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>{s.description}</div>
+                )}
+                <div className="code-block">{s.command}</div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!hasActiveSession}
+                      title="填入终端但不回车"
+                      onClick={() => triggerSnippet(s, false)}
+                    >
+                      <CornerDownLeft size={12} />
+                      插入
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={!hasActiveSession}
+                      title="直接发送到终端执行"
+                      onClick={() => triggerSnippet(s, true)}
+                    >
+                      <Play size={11} />
+                      执行
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: 2 }}>
+                    <button
+                      type="button"
+                      className="host-action-btn"
+                      title="编辑"
+                      aria-label={`编辑片段 ${s.name}`}
+                      onClick={() => setEditing(s)}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="host-action-btn"
+                      title="删除"
+                      aria-label={`删除片段 ${s.name}`}
+                      style={{ color: 'var(--red)' }}
+                      onClick={() => void onDeleteSnippet(s.id)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
 
       {editing && createPortal(
-        <div className="modal-backdrop" onClick={() => setEditing(null)}>
+        <div id="snippetEditDialog" className="modal-backdrop" onClick={() => setEditing(null)}>
           <form className="modal-sheet" role="dialog" aria-modal="true" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()} onSubmit={handleSave}>
             <div className="modal-header">
               <h2>{editing.id ? '编辑命令片段' : '新建命令片段'}</h2>
@@ -187,6 +229,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                   <input
                     className="input"
                     required
+                    autoFocus
                     value={editing.name}
                     onChange={(e) => setEditing({ ...editing, name: e.target.value })}
                     placeholder="例如 查看 Nginx 错误日志"

@@ -87,10 +87,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const resultsRef = useRef<HTMLDivElement | null>(null);
+  const pointerMovedRef = useRef(false);
 
   useEffect(() => {
     inputRef.current?.focus();
-  }, []);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [onClose]);
 
   const sortedProfiles = useMemo(() => {
     return [...profiles].sort((a, b) => {
@@ -346,13 +356,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') onClose();
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+              }
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
+                pointerMovedRef.current = false;
                 setSelectedIdx((i) => (items.length === 0 ? 0 : Math.min(items.length - 1, i + 1)));
               }
               if (e.key === 'ArrowUp') {
                 e.preventDefault();
+                pointerMovedRef.current = false;
                 setSelectedIdx((i) => Math.max(0, i - 1));
               }
               if (e.key === 'Enter') {
@@ -364,7 +380,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <span className="pill-badge neutral mono">ESC</span>
         </div>
 
-        <div ref={resultsRef} className="spotlight-results">
+        <div
+          ref={resultsRef}
+          className="spotlight-results"
+          onMouseMove={() => {
+            pointerMovedRef.current = true;
+          }}
+        >
           {items.length === 0 ? (
             <div style={{ padding: 24, textAlign: 'center', color: 'var(--ink-tertiary)', fontSize: 12.5 }}>
               无匹配项
@@ -379,7 +401,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     data-action-id={item.id}
                     data-palette-idx={idx}
                     className={`spotlight-item ${idx === selectedIdx ? 'selected' : ''}`}
-                    onMouseEnter={() => setSelectedIdx(idx)}
+                    onMouseEnter={() => {
+                      if (pointerMovedRef.current) setSelectedIdx(idx);
+                    }}
                     onClick={() => execute(item)}
                   >
                     <span style={{ display: 'inline-flex', width: 24, justifyContent: 'center', flexShrink: 0 }}>

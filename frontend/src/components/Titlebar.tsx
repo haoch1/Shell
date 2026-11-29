@@ -21,6 +21,7 @@ import {
 import type { DrawerMode, Profile, SessionRecord, WorkspaceTab } from '../types/shell';
 import { collectLeaves, formatHostDisplay } from '../lib/utils';
 import { getRuntime } from '../lib/bridge';
+import { useClampedMenuPos } from '../lib/menuPosition';
 import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
 import { HostIcon } from './HostIcon';
 import { Tooltip } from './ui/Tooltip';
@@ -85,6 +86,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   onOpenPalette,
 }) => {
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabMenuPos = useClampedMenuPos(tabMenu, tabMenuRef);
   const [allTabsMenu, setAllTabsMenu] = useState<{ left: number; top: number } | null>(null);
   const [tabFilter, setTabFilter] = useState('');
   const [maximised, setMaximised] = useState(false);
@@ -754,7 +757,6 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       {tabMenu && (() => {
         const menuTab = tabs.find((t) => t.id === tabMenu.tabId);
         const menuLeaves = menuTab ? collectLeaves(menuTab.root) : [];
-        const estHeight = 200 + (menuLeaves.length > 1 ? menuLeaves.length * 32 + 12 : 0);
         return (
         <>
           <div
@@ -766,14 +768,18 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             }}
           />
           <div
+            ref={tabMenuRef}
             className="context-menu"
+            role="menu"
             style={{
-              left: Math.min(tabMenu.x, window.innerWidth - 210),
-              top: Math.max(8, Math.min(tabMenu.y, window.innerHeight - estHeight)),
+              left: tabMenuPos?.left ?? tabMenu.x,
+              top: tabMenuPos?.top ?? tabMenu.y,
+              visibility: tabMenuPos ? 'visible' : 'hidden',
             }}
           >
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onCloneTab(tabMenu.tabId);
@@ -785,6 +791,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onSplit('horizontal', tabMenu.tabId);
@@ -796,6 +803,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             </button>
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onSplit('vertical', tabMenu.tabId);
@@ -818,6 +826,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                     <button
                       key={leaf.paneId}
                       type="button"
+                      role="menuitem"
                       className="context-menu-item"
                       onClick={() => {
                         onDetachPane(tabMenu.tabId, leaf.paneId);
@@ -836,6 +845,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             <div className="context-menu-sep" />
             <button
               type="button"
+              role="menuitem"
               className="context-menu-item"
               onClick={() => {
                 onCloseTab(tabMenu.tabId);
@@ -849,6 +859,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
               <>
                 <button
                   type="button"
+                  role="menuitem"
                   className="context-menu-item"
                   onClick={() => {
                     onCloseOtherTabs(tabMenu.tabId);
@@ -860,6 +871,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   className="context-menu-item danger"
                   onClick={() => {
                     onCloseAllTabs();

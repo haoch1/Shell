@@ -512,64 +512,6 @@ const BRIDGE_MOCK_SCRIPT = `
     GenerateSSHKey: async () => ({}),
     ExportBackup: async () => '',
     ImportBackup: async () => ({ profiles: 0, snippets: 0, secrets: 0 }),
-    AIConfig: async () => ({ mode: 'api', endpoint: 'https://api.anthropic.com/v1', model: 'claude-sonnet-5-5', hasKey: false, cliCommand: 'agy', ready: true }),
-    FetchAIModels: async (cfg) => {
-      if (cfg && cfg.mode === 'cli') {
-        const cmd = String(cfg.cliCommand || '').trim().toLowerCase();
-        if (cmd.includes('codex')) return ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6.1-sol'];
-        if (cmd.includes('agy')) return ['gemini-4-neon-high', 'gemini-4-neon-medium', 'claude-sonnet-5-5-high', 'claude-opus-5-5-high'];
-        if (cmd.includes('claude')) return ['claude-sonnet-5-5', 'sonnet', 'opus', 'haiku'];
-        return ['custom-local-model'];
-      }
-      return ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5'];
-    },
-    DetectAICLIs: async () => [
-      { id: 'claude', name: 'Claude Code', command: 'claude', installed: true, path: 'C:\\\\Users\\\\haochi\\\\AppData\\\\Roaming\\\\npm\\\\claude.cmd' },
-      { id: 'codex', name: 'Codex CLI', command: 'codex', installed: true, path: 'C:\\\\Users\\\\haochi\\\\AppData\\\\Roaming\\\\npm\\\\codex.cmd' },
-      { id: 'agy', name: 'Antigravity CLI', command: 'agy', installed: true, path: 'C:\\\\Users\\\\haochi\\\\AppData\\\\Local\\\\agy\\\\bin\\\\agy.exe' }
-    ],
-    SaveAIConfig: async () => {},
-    TestAIConfig: async () => {},
-    ConfigureAI: async () => {},
-    TestAI: async () => {},
-    CancelAI: async () => {},
-    Suggest: async () => 'df -h',
-    SuggestCommand: async () => ({ command: 'ss -tulpn | grep :8080', explanation: '查看占用 8080 端口的监听进程及 PID。', risk: 'safe' }),
-    ExplainTerminal: async () => '分析完成。',
-    RunAIAgent: async (sessionId, goal, history) => {
-      window.__lastAiAgentCall = { sessionId, goal, history };
-      emit('ai:agent_step', {
-        step: 1,
-        kind: 'tool_call',
-        tool: 'shell_exec',
-        arguments: JSON.stringify({ command: 'ss -tlnp | grep 8080' }),
-      });
-      await new Promise(r => setTimeout(r, 45));
-      emit('ai:agent_step', {
-        step: 1,
-        kind: 'tool_result',
-        tool: 'shell_exec',
-        output: JSON.stringify({
-          exitCode: 0,
-          stdout: 'LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:(("nginx",pid=1842,fd=6))',
-          stderr: '',
-          durationMs: 18,
-        }),
-        risk: 'safe',
-        decision: 'auto-allow',
-        redactedCount: 1,
-      });
-      const summary = [
-        '已定位到占用 \`8080\` 端口的进程为 **\`nginx\`**（PID \`1842\`，监听 \`0.0.0.0:8080\`），已自动脱敏 1 处敏感输出。',
-        '',
-        '如需校验配置并平滑重载服务可执行：',
-        '\`\`\`bash',
-        'sudo nginx -t && sudo systemctl reload nginx',
-        '\`\`\`',
-      ].join('\\n');
-      emit('ai:agent_step', { step: 2, kind: 'final', output: summary });
-      return summary;
-    },
     GetAgentStatus: async () => ({
       enabled: true, running: true, port: 17822, execMode: 'silent', token: 'sh_demo_token_9f8e7d6c5b4a32109876543210abcdef',
       exePath: 'C:\\\\Tools\\\\Shell.exe',
@@ -1186,9 +1128,9 @@ async function verifyFrontendUI() {
     await until(() => evaluate("!!document.querySelector('.xterm-screen') && !document.querySelector('#sftpBtn').disabled && !document.querySelector('.pane-connect-trace')"), 'active terminal session');
     const tabCountAfterDbl = await evaluate(`document.querySelectorAll('.tab-item').length`);
     assert.equal(tabCountAfterDbl, 1, 'Expected double-clicking a host to open strictly 1 tab');
-    // Verify uniform icon-only right titlebar toolbar & removal of statusbar cols x rows readout
+    // Verify uniform icon-only right titlebar toolbar, removal of #aiOpen and statusbar cols x rows readout
     const chromeAudit = await evaluate(`(() => {
-      const ids = ['#sftpBtn', '#tunnelsBtn', '#snippetsBtn', '#aiOpen', '#paletteBtn'];
+      const ids = ['#sftpBtn', '#tunnelsBtn', '#snippetsBtn', '#paletteBtn'];
       const buttons = ids.map(sel => {
         const el = document.querySelector(sel);
         const r = el?.getBoundingClientRect();
@@ -1197,8 +1139,9 @@ async function verifyFrontendUI() {
       const statusLeft = document.querySelector('.statusbar-left')?.textContent || '';
       const statusRight = document.querySelector('.statusbar-right')?.textContent || '';
       const legacyOverlay = document.querySelectorAll('.pane-connecting-center, .pane-loading-track').length;
-      return { buttons, statusLeft, statusHasDuration: /\\b\\d{2}:\\d{2}\\b/.test(statusLeft), statusHasGridSize: /\\d+×\\d+/.test(statusRight), legacyOverlay };
+      return { buttons, hasAiBtn: Boolean(document.querySelector('#aiOpen')), statusLeft, statusHasDuration: /\\b\\d{2}:\\d{2}\\b/.test(statusLeft), statusHasGridSize: /\\d+×\\d+/.test(statusRight), legacyOverlay };
     })()`);
+    assert.equal(chromeAudit.hasAiBtn, false, 'Expected #aiOpen button completely removed from titlebar');
     assert.ok(
       chromeAudit.buttons.every(b => b.text === '' && Math.abs(b.w - 28) <= 1 && Math.abs(b.h - 28) <= 1),
       'Expected uniform 28x28 icon-only titlebar buttons, got ' + JSON.stringify(chromeAudit.buttons),
@@ -1266,21 +1209,30 @@ async function verifyFrontendUI() {
     await evaluate("document.querySelector('.telemetry-popover')?.previousElementSibling?.click()");
     await until(() => evaluate("!document.querySelector('.telemetry-popover')"), 'closed telemetry popover');
 
+    const termWidthBefore = await evaluate("Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0)");
     await click('#sftpBtn');
-    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4 && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'SFTP drawer files and settled width');
-    const sftpProCheck = await evaluate(`(() => ({
-      hasResizeHandle: !!document.querySelector('.right-drawer-shell .right-drawer-resize-handle'),
-      hasBookmarksBtn: !!document.querySelector('#filesPane button[aria-label="目录书签"]'),
-      hasSortSelect: !!document.querySelector('#filesPane button[aria-label="排序方式"]'),
-      hasFooter: !!document.querySelector('#filesPane .sftp-footer'),
-      drawerWidth: Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0),
-    }))()`);
+    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4 && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none' && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'SFTP floating overlay drawer settled');
+    const sftpProCheck = await evaluate(`(() => {
+      const shell = document.querySelector('.right-drawer-shell');
+      const term = document.querySelector('.terminal-stage');
+      return {
+        hasResizeHandle: !!document.querySelector('.right-drawer-resize-handle'),
+        hasBookmarksBtn: !!document.querySelector('#filesPane button[aria-label="目录书签"]'),
+        hasSortSelect: !!document.querySelector('#filesPane button[aria-label="排序方式"]'),
+        hasFooter: !!document.querySelector('#filesPane .sftp-footer'),
+        drawerPos: shell ? getComputedStyle(shell).position : '',
+        drawerWidth: Math.round(shell?.getBoundingClientRect().width || 0),
+        termWidthAfter: Math.round(term?.getBoundingClientRect().width || 0),
+      };
+    })()`);
     assert.deepEqual(
       { hasResizeHandle: sftpProCheck.hasResizeHandle, hasBookmarksBtn: sftpProCheck.hasBookmarksBtn, hasSortSelect: sftpProCheck.hasSortSelect, hasFooter: sftpProCheck.hasFooter },
-      { hasResizeHandle: true, hasBookmarksBtn: true, hasSortSelect: true, hasFooter: true },
-      'Expected upgraded SFTP drawer chrome',
+      { hasResizeHandle: false, hasBookmarksBtn: true, hasSortSelect: true, hasFooter: true },
+      'Expected fixed-width overlay SFTP drawer without resize handle',
     );
-    assert.equal(sftpProCheck.drawerWidth, 400, 'Expected unified default right-drawer width 400px for SFTP, got ' + sftpProCheck.drawerWidth);
+    assert.equal(sftpProCheck.drawerPos, 'absolute', 'Expected floating overlay right drawer positioning, got ' + sftpProCheck.drawerPos);
+    assert.equal(sftpProCheck.drawerWidth, 400, 'Expected unified fixed right-drawer width 400px for SFTP, got ' + sftpProCheck.drawerWidth);
+    assert.equal(sftpProCheck.termWidthAfter, termWidthBefore, 'Expected opening right overlay drawer never to narrow .terminal-stage (' + termWidthBefore + 'px -> ' + sftpProCheck.termWidthAfter + 'px)');
     await shot('04-Terminal-SFTP-Light');
 
     // Exercise SFTP bookmarks popover
@@ -1378,105 +1330,32 @@ async function verifyFrontendUI() {
     await click('#filesPane button[aria-label="主目录"]');
     await verifyLargeDirectory(evaluate, until, { click });
 
-    // Tunnels Drawer (shares exact unified width 400px)
+    // Tunnels Drawer & Snippets Drawer share fixed 400px floating overlay without compressing terminal
     await click('#tunnelsBtn');
     await sleep(260);
-    const tunnelsWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
-    assert.equal(tunnelsWidth, 400, 'Expected Tunnels drawer to match unified 400px width, got ' + tunnelsWidth);
+    const tunnelsAudit = await evaluate(`(() => ({
+      tunnelsWidth: Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0),
+      termWidthAfter: Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0),
+    }))()`);
+    assert.equal(tunnelsAudit.tunnelsWidth, 400, 'Expected Tunnels drawer to match fixed 400px width, got ' + tunnelsAudit.tunnelsWidth);
+    assert.equal(tunnelsAudit.termWidthAfter, termWidthBefore, 'Expected Tunnels drawer never to narrow .terminal-stage');
     await shot('05-Terminal-Tunnels');
 
-    // AI Drawer starts without top .ai-target-bar strip and uses the unified .ai-composer-card.
-    await click('#aiOpen');
-    await until(() => evaluate("!!document.querySelector('#aiDrawer') && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'AI drawer and settled width');
-    const aiEmptyAudit = await evaluate(`(() => {
-      const drawer = document.querySelector('#aiDrawer');
-      const drawerText = drawer?.textContent || '';
-      const card = drawer?.querySelector('.ai-composer-card');
-      return {
-        segmentedCount: document.querySelectorAll('#aiDrawer .segmented').length,
-        hasLegacyModeTabs: drawerText.includes('写命令') || drawerText.includes('查报错') || drawerText.includes('自动运维'),
-        hasTargetBar: Boolean(drawer?.querySelector('.ai-target-bar')),
-        sessionName: drawer?.getAttribute('data-session-name') || '',
-        hasComposerCard: Boolean(card && card.querySelector('#aiPromptInput') && card.querySelector('#aiModelSelect') && card.querySelector('#aiPermissionSelect') && card.querySelector('#aiSubmitBtn')),
-        threadEmpty: document.querySelector('#aiDrawer .ai-thread')?.childNodes.length === 0,
-        hasPromptInput: Boolean(document.querySelector('#aiPromptInput')),
-      };
-    })()`);
-    assert.equal(aiEmptyAudit.segmentedCount, 0, 'Expected legacy 3-mode .segmented tabs completely removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
-    assert.equal(aiEmptyAudit.hasLegacyModeTabs, false, 'Expected legacy 写命令/查报错/自动运维 tabs completely removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
-    assert.equal(aiEmptyAudit.hasTargetBar, false, 'Expected top .ai-target-bar removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
-    assert.ok(aiEmptyAudit.sessionName.includes('Tokyo Production'), 'Expected #aiDrawer data-session-name matching Tokyo Production, got ' + JSON.stringify(aiEmptyAudit));
-    assert.equal(aiEmptyAudit.hasComposerCard, true, 'Expected unified .ai-composer-card wrapping input, model, permission, and submit controls, got ' + JSON.stringify(aiEmptyAudit));
-    assert.equal(aiEmptyAudit.threadEmpty, true, 'Expected a blank AI thread before the first message');
-    assert.equal(aiEmptyAudit.hasPromptInput, true, 'Expected #aiPromptInput composer textarea');
-    await click('#aiPromptInput');
-    await evaluate(`(() => {
-      const ta = document.querySelector('#aiPromptInput');
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, '排查 8080 端口占用并给出重载命令');
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await until(
-      () =>
-        evaluate(
-          "document.querySelectorAll('#aiDrawer .ai-step-row').length === 1 && !document.querySelector('#aiDrawer .ai-running-row') && (document.querySelector('#aiDrawer .ai-md')?.textContent || '').includes('nginx')",
-        ),
-      'AI drawer direct execution result via Enter',
-    );
-    const aiResultAudit = await evaluate(`(() => {
-      const stepLabel = document.querySelector('#aiDrawer .ai-step-label')?.textContent?.trim() || '';
-      const stepBadge = document.querySelector('#aiDrawer .ai-step-badge')?.textContent?.trim() || '';
-      const hasDoneIcon = Boolean(document.querySelector('#aiDrawer .ai-step-icon.is-done'));
-      const drawerText = document.querySelector('#aiDrawer')?.textContent || '';
-      const codeBlocks = document.querySelectorAll('#aiDrawer .ai-code-block').length;
-      const lastCall = window.__lastAiAgentCall || null;
-      return {
-        stepLabel,
-        stepBadge,
-        hasDoneIcon,
-        hasRawJson: drawerText.includes('{"command"') || drawerText.includes('{"stdout"') || drawerText.includes('{"exitCode"'),
-        codeBlocks,
-        calledWithHistoryArray: Array.isArray(lastCall?.history),
-      };
-    })()`);
-    assert.equal(aiResultAudit.stepLabel, '$ ss -tlnp | grep 8080', 'Expected compact human-readable step row label, got ' + JSON.stringify(aiResultAudit));
-    assert.equal(aiResultAudit.stepBadge, '脱敏 1', 'Expected redaction badge on AI step row, got ' + JSON.stringify(aiResultAudit));
-    assert.equal(aiResultAudit.hasDoneIcon, true, 'Expected success icon (.ai-step-icon.is-done) on AI step row, got ' + JSON.stringify(aiResultAudit));
-    assert.equal(aiResultAudit.hasRawJson, false, 'Expected zero raw JSON exposed in AIDrawer, got ' + JSON.stringify(aiResultAudit));
-    assert.equal(aiResultAudit.codeBlocks, 1, 'Expected lightweight Markdown code block rendered in summary, got ' + JSON.stringify(aiResultAudit));
-    assert.equal(aiResultAudit.calledWithHistoryArray, true, 'Expected RunAIAgent called with conversation history array, got ' + JSON.stringify(aiResultAudit));
-    // Verify expanding collapsible step row shows friendly formatted stdout (no raw JSON), then collapse for crisp screenshot
-    await click('#aiDrawer .ai-step-row');
-    await until(() => evaluate("(document.querySelector('#aiDrawer .ai-step-body')?.textContent || '').includes('LISTEN 0 4096') && (document.querySelector('#aiDrawer .ai-step-body')?.textContent || '').includes('nginx')"), 'expanded AI step output');
-    assert.equal(await evaluate("(document.querySelector('#aiDrawer .ai-step-body')?.textContent || '').includes('\"stdout\"')"), false, 'Expanded shell_exec step body must render clean stdout without raw JSON');
-    await click('#aiDrawer .ai-step-row');
-    await until(() => evaluate("!document.querySelector('#aiDrawer .ai-step-body')"), 'collapsed AI step output');
-    await sleep(150);
-    await shot('06-Terminal-AI');
-
-    // Verify custom drag-resize on right drawer works across tools & resets on double-click
-    const handlePt = await evaluate(`(() => {
-      const r = document.querySelector('.right-drawer-resize-handle')?.getBoundingClientRect();
-      return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
-    })()`);
-    assert.ok(handlePt, 'Expected visible .right-drawer-resize-handle');
-    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: handlePt.x, y: handlePt.y, button: 'left', clickCount: 1 });
-    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: handlePt.x - 40, y: handlePt.y, button: 'left' });
-    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: handlePt.x - 80, y: handlePt.y, button: 'left' });
-    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: handlePt.x - 80, y: handlePt.y, button: 'left', clickCount: 1 });
-    await until(() => evaluate("(() => { const el = document.querySelector('.right-drawer-shell'); const target = parseInt(el?.style.width || '0', 10); const actual = Math.round(el?.getBoundingClientRect().width || 0); return target >= 475 && actual === target; })()"), 'drag-resized AI drawer width settled >= 475px');
-    const draggedWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
     await click('#snippetsBtn');
     await until(() => evaluate("!!document.querySelector('.right-drawer .search-box')"), 'switched to Snippets drawer');
-    const snippetsWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
-    assert.equal(snippetsWidth, draggedWidth, 'Expected Snippets drawer to preserve custom resized width across tool switch');
-    await evaluate("document.querySelector('.right-drawer-resize-handle')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))");
-    await until(() => evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'double-click reset right drawer width');
-    const resetWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
-    assert.equal(resetWidth, 400, 'Expected double-click to reset right drawer width to 400px, got ' + resetWidth);
+    const snippetsAudit = await evaluate(`(() => ({
+      snippetsWidth: Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0),
+      termWidthAfter: Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0),
+    }))()`);
+    assert.equal(snippetsAudit.snippetsWidth, 400, 'Expected Snippets drawer to match fixed 400px width, got ' + snippetsAudit.snippetsWidth);
+    assert.equal(snippetsAudit.termWidthAfter, termWidthBefore, 'Expected Snippets drawer never to narrow .terminal-stage');
     await click('#snippetsBtn');
-    await until(() => evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 0"), 'smooth collapse of right drawer shell to 0px');
+    await until(() => evaluate("!document.querySelector('.right-drawer-shell.is-open') && !document.querySelector('.right-drawer')"), 'smooth slide-out and unmount of floating right drawer');
+    assert.equal(
+      await evaluate("Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0)"),
+      termWidthBefore,
+      'Expected closing overlay drawer to leave .terminal-stage width untouched',
+    );
 
     // Universal Importer Modal (accessed via split New Host dropdown menu)
     await click('#addHostMenuBtn');
@@ -1617,122 +1496,14 @@ async function verifyFrontendUI() {
     );
     await shot('20-Settings-Keys');
 
-    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(4)').click()`);
-    await until(() => evaluate("document.querySelector('#model')?.value === 'claude-sonnet-5-5' && !!document.querySelector('#fetchModelsBtn')"), 'AI API tab with latest default model & refresh button');
-    const aiInputAudit = await evaluate(`(() => {
-      const modelEl = document.querySelector('#model');
-      const apiKeyEl = document.querySelector('#apiKey');
-      return {
-        modelPaddingRight: modelEl ? parseFloat(getComputedStyle(modelEl).paddingRight) : 0,
-        apiKeyTypeInitial: apiKeyEl?.type || '',
-        hasEyeInitially: Boolean(document.querySelector('#apiKey ~ .input-eye-btn')),
-      };
-    })()`);
-    assert.ok(aiInputAudit.modelPaddingRight >= 30, 'Expected #model paddingRight >= 30px, got ' + JSON.stringify(aiInputAudit));
-    assert.equal(aiInputAudit.apiKeyTypeInitial, 'password', 'Expected #apiKey password initially');
-    assert.equal(aiInputAudit.hasEyeInitially, false, 'Expected no eye toggle on empty #apiKey');
-    await evaluate(`(() => {
-      const input = document.querySelector('#apiKey');
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'sk-test-demo-key');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await until(() => evaluate("!!document.querySelector('#apiKey ~ .input-eye-btn')"), '#apiKey eye toggle appears on input');
-    assert.ok(await evaluate("parseFloat(getComputedStyle(document.querySelector('#apiKey')).paddingRight) >= 30"), 'Expected #apiKey paddingRight >= 30 when eye button is visible');
-    await click('#apiKey ~ .input-eye-btn');
-    assert.equal(await evaluate("document.querySelector('#apiKey')?.type"), 'text', 'Clicking #apiKey eye toggle should reveal input');
-    await evaluate(`(() => {
-      const input = document.querySelector('#apiKey');
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await until(() => evaluate("!document.querySelector('#apiKey ~ .input-eye-btn') && document.querySelector('#apiKey')?.type === 'password'"), 'clearing #apiKey hides eye toggle');
-    await click('#fetchModelsBtn');
-    await until(() => evaluate("document.querySelectorAll('#aiModelMenu [role=\"option\"]').length === 4 && (document.querySelector('#aiModelMenu')?.textContent || '').includes('已获取 4 个在线模型')"), 'fetched AI models dropdown');
-    await sleep(150);
-    await shot('17-Settings-AI-API');
-    await click('#aiModelMenu [role="option"]:nth-child(3)');
-    assert.equal(await evaluate("document.querySelector('#model')?.value"), 'claude-opus-5-5', 'Selecting a refreshed model option must update #model');
-    assert.equal(await evaluate("!!document.querySelector('#aiModelMenu')"), false, 'Selecting a model option must close #aiModelMenu');
-    await evaluate(`document.querySelector('#settingsDialog [data-ai-mode="cli"]').click()`);
-    await sleep(200);
-    const hasCliEphemeralNotice = await evaluate("(document.querySelector('#settingsDialog')?.textContent || '').includes('已启用无痕调用，不会向 Codex、Claude Code 等工具写入会话历史')");
-    assert.equal(hasCliEphemeralNotice, true, 'Expected CLI zero-history ephemeral notice visible in Local CLI settings');
-    await shot('15-Settings-AI-CLI');
+    const settingsNavAudit = await evaluate(`(() => ({
+      count: document.querySelectorAll('.settings-nav-btn').length,
+      labels: [...document.querySelectorAll('.settings-nav-btn')].map(el => el.textContent?.trim() || ''),
+    }))()`);
+    assert.equal(settingsNavAudit.count, 6, 'Expected 6 Settings nav tabs after removing AI Model tab, got ' + JSON.stringify(settingsNavAudit));
+    assert.equal(settingsNavAudit.labels.includes('AI 模型'), false, 'Expected AI 模型 tab removed from Settings, got ' + JSON.stringify(settingsNavAudit));
 
-    // Regression guard: selecting a model in Antigravity CLI (agy) must NEVER bleed into Codex CLI when switching cards, and switching back must restore agy's selection
-    await until(() => evaluate("document.querySelector('#cliCommand')?.value === 'agy'"), 'initial Antigravity CLI selected');
-    await click('#cliModel');
-    await until(() => evaluate("!!document.querySelector('#cliModelMenu')"), 'opened Antigravity CLI models menu');
-    await evaluate(`[...document.querySelectorAll('#cliModelMenu [role="option"]')].find(el => el.textContent.trim() === 'gemini-4-neon-medium')?.click()`);
-    await until(() => evaluate("document.querySelector('#cliModel')?.value === 'gemini-4-neon-medium' && !document.querySelector('#cliModelMenu')"), 'selected gemini-4-neon-medium for Antigravity CLI');
-    await evaluate(`[...document.querySelectorAll('#settingsDialog .provider-card')].find(el => el.textContent.includes('Codex CLI'))?.click()`);
-    await until(() => evaluate("document.querySelector('#cliCommand')?.value === 'codex'"), 'selected Codex CLI card');
-    const codexModelAfterSwitch = await evaluate("document.querySelector('#cliModel')?.value ?? ''");
-    assert.equal(codexModelAfterSwitch, '', 'Switching from Antigravity CLI to Codex CLI must clear #cliModel instead of bleeding gemini-4-neon-medium, got ' + JSON.stringify(codexModelAfterSwitch));
-    await evaluate(`[...document.querySelectorAll('#settingsDialog .provider-card')].find(el => el.textContent.includes('Antigravity CLI'))?.click()`);
-    await until(() => evaluate("document.querySelector('#cliCommand')?.value === 'agy'"), 'switched back to Antigravity CLI card');
-    assert.equal(await evaluate("document.querySelector('#cliModel')?.value"), 'gemini-4-neon-medium', 'Switching back to Antigravity CLI must restore its remembered model');
-
-    // Exercise Local AI CLI live model refresh & searchable dropdown (Codex CLI -> #fetchCliModelsBtn -> #cliModelMenu)
-    await evaluate(`[...document.querySelectorAll('#settingsDialog .provider-card')].find(el => el.textContent.includes('Codex CLI'))?.click()`);
-    await until(() => evaluate("document.querySelector('#cliCommand')?.value === 'codex'"), 're-selected Codex CLI card for live refresh');
-    assert.equal(await evaluate("document.querySelector('#cliModel')?.value"), '', 'Codex CLI #cliModel must remain clean before selecting a Codex model');
-    await click('#fetchCliModelsBtn');
-    await until(
-      () =>
-        evaluate(
-          "!!document.querySelector('#cliModelMenu') && (document.querySelector('#cliModelMenu')?.textContent || '').includes('已获取 4 个可用模型') && (document.querySelector('#cliModelMenu')?.textContent || '').includes('使用 CLI 默认模型（留空）') && document.querySelectorAll('#cliModelMenu [role=\"option\"]').length === 5",
-        ),
-      'fetched Codex CLI live models dropdown',
-    );
-    await sleep(150);
-    await shot('40-Settings-AI-CLI-Models');
-    await evaluate(`[...document.querySelectorAll('#cliModelMenu [role="option"]')].find(el => el.textContent.trim() === 'gpt-6.2-sol')?.click()`);
-    await until(() => evaluate("document.querySelector('#cliModel')?.value === 'gpt-6.2-sol' && !document.querySelector('#cliModelMenu')"), 'selected live CLI model from dropdown');
-
-    // Verify refreshed API & CLI model lists persist in localStorage across closing & reopening SettingsModal (without clicking refresh again)
-    const persistedAiCache = await evaluate("JSON.parse(localStorage.getItem('shell:ai-models-cache:v1') || 'null')");
-    assert.ok(
-      persistedAiCache &&
-        Array.isArray(persistedAiCache.api?.['https://api.anthropic.com/v1']) &&
-        persistedAiCache.api['https://api.anthropic.com/v1'].length === 4 &&
-        Array.isArray(persistedAiCache.cli?.codex) &&
-        persistedAiCache.cli.codex.includes('gpt-6.2-sol'),
-      'Expected refreshed API & CLI model lists persisted in shell:ai-models-cache:v1, got ' + JSON.stringify(persistedAiCache),
-    );
-    await click('#settingsDialog button[aria-label="关闭设置"]');
-    await until(() => evaluate("!document.querySelector('#settingsDialog')"), 'closed settings to verify AI model cache persistence');
-    await click('#settingsBtn');
-    await until(() => evaluate("!!document.querySelector('#settingsDialog')"), 'reopened settings to verify AI model cache persistence');
-    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(4)').click()`);
-    await until(() => evaluate("!!document.querySelector('#model')"), 'reopened AI settings tab');
-    await click('#model');
-    await until(
-      () =>
-        evaluate(
-          "!!document.querySelector('#aiModelMenu') && (document.querySelector('#aiModelMenu')?.textContent || '').includes('已获取 4 个在线模型') && document.querySelectorAll('#aiModelMenu [role=\"option\"]').length === 4",
-        ),
-      'persisted API models dropdown without re-fetching',
-    );
-    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await until(() => evaluate("!document.querySelector('#aiModelMenu')"), 'closed persisted API models dropdown');
-    await evaluate(`document.querySelector('#settingsDialog [data-ai-mode="cli"]').click()`);
-    await evaluate(`[...document.querySelectorAll('#settingsDialog .provider-card')].find(el => el.textContent.includes('Codex CLI'))?.click()`);
-    await until(() => evaluate("document.querySelector('#cliCommand')?.value === 'codex'"), 'reselected Codex CLI card');
-    await click('#cliModel');
-    await until(
-      () =>
-        evaluate(
-          "!!document.querySelector('#cliModelMenu') && (document.querySelector('#cliModelMenu')?.textContent || '').includes('已获取 4 个可用模型') && (document.querySelector('#cliModelMenu')?.textContent || '').includes('gpt-6.2-sol') && document.querySelectorAll('#cliModelMenu [role=\"option\"]').length === 5",
-        ),
-      'persisted Codex CLI models dropdown without re-fetching',
-    );
-    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
-    await until(() => evaluate("!document.querySelector('#cliModelMenu')"), 'closed persisted CLI models dropdown');
-
-    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(7)').click()`);
+    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(6)').click()`);
     await until(() => evaluate(`document.querySelector('#settingsDialog').textContent.includes(${JSON.stringify('v' + expectedVersion)})`), 'about version');
     await sleep(200);
     const aboutAlign = await evaluate(`(() => {
@@ -1865,8 +1636,8 @@ async function verifyFrontendUI() {
     await evaluate(`window.runtime.EventsEmit('update:progress', null)`);
     await sleep(160);
 
-    // Open Backup & Migration tab (Tab 6) -> verify passphrase eye toggle & capture screenshot
-    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(6)').click()`);
+    // Open Backup & Migration tab (Tab 5) -> verify passphrase eye toggle & capture screenshot
+    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(5)').click()`);
     await until(() => evaluate("!!document.querySelector('#vaultPass')"), 'backup tab');
     await sleep(180);
     await shot('44-Settings-Backup');
@@ -1886,8 +1657,8 @@ async function verifyFrontendUI() {
     })()`);
     await until(() => evaluate("!document.querySelector('#vaultPass ~ .input-eye-btn') && document.querySelector('#vaultPass')?.type === 'password'"), 'clearing #vaultPass hides eye toggle');
 
-    // Open Agent & Security tab -> verify plaintext MCP token, accent switch, code-block wrapping & capture MCP + Guard screenshots
-    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(5)').click()`);
+    // Open Agent & Security tab (Tab 4) -> verify plaintext MCP token, accent switch, code-block wrapping & capture MCP + Guard screenshots
+    await evaluate(`document.querySelector('.settings-nav-btn:nth-child(4)').click()`);
     await until(() => evaluate("!!document.querySelector('#mcpTokenInput')"), 'agent MCP tab');
     await sleep(250);
     const mcpAudit = await evaluate(`(() => {
@@ -2151,29 +1922,6 @@ async function verifyFrontendUI() {
     assert.equal(darkPaletteAudit.hostBeforeContent, 'none', 'Expected no blue ::before accent bar on .host-row.active, got ' + JSON.stringify(darkPaletteAudit));
     assert.equal(darkPaletteAudit.tabFullVisible, true, 'Expected full host name visible on tab without premature truncation, got ' + JSON.stringify(darkPaletteAudit));
     await shot('09-Terminal-Dark');
-
-    // Capture Dark Mode Direct-Execution AI Drawer (50-Terminal-AI-Dark)
-    await click('#aiOpen');
-    await until(() => evaluate("!!document.querySelector('#aiDrawer #aiPromptInput')"), 'dark AI drawer');
-    await click('#aiPromptInput');
-    await evaluate(`(() => {
-      const ta = document.querySelector('#aiPromptInput');
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, '排查 8080 端口占用并给出重载命令');
-      ta.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
-    await until(
-      () =>
-        evaluate(
-          "document.querySelectorAll('#aiDrawer .ai-step-row').length === 1 && !!document.querySelector('#aiDrawer .ai-step-icon.is-done') && !document.querySelector('#aiDrawer .ai-running-row') && (document.querySelector('#aiDrawer .ai-md')?.textContent || '').includes('nginx')",
-        ),
-      'dark AI drawer execution result',
-    );
-    await sleep(160);
-    await shot('50-Terminal-AI-Dark');
-    await click('#aiOpen');
-    await until(() => evaluate("!document.querySelector('#aiDrawer')"), 'closed dark AI drawer');
 
     // Capture Dark Mode 4-zone Telemetry Popover (35-Telemetry-Popover-Dark)
     await click('.statusbar-right .telemetry-trigger');
@@ -2769,22 +2517,18 @@ async function verifyFrontendUI() {
     await evaluate(`[...document.querySelectorAll('#agentApprovalDialog .modal-footer button')].find(b => b.textContent.includes('拒绝'))?.click()`);
     await until(() => evaluate("!document.querySelector('#agentApprovalDialog')"), 'dismissed agent approval dialog');
 
-    // Verify Snippets Drawer uses unified search-box-sm
+    // Verify Snippets Drawer uses unified search-box-sm and fixed 400px floating overlay
     await click('#snippetsBtn');
-    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'snippets drawer with search-box-sm and settled width');
+    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none' && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'snippets drawer with search-box-sm and settled overlay width');
     await sleep(160);
     await shot('49-Snippets-Drawer-Dark');
     await click('#snippetsBtn');
     await until(() => evaluate("!document.querySelector('.right-drawer')"), 'closed snippets drawer');
 
-    const { verifyAIState } = await import('./ai-state.mjs');
-    await verifyAIState({ call, evaluate, until, click, shot });
     const { verifySplitWorkspace } = await import('./split-workspace.mjs');
     await verifySplitWorkspace({ call, evaluate, until, click });
     const exportRect = await verifyHostExport({ call, evaluate, until, click, shot });
     await verifyEmptyHostExport({ call, evaluate, until, click, expectedRect: exportRect });
-    const { verifyAIMarkdown } = await import('./ai-markdown.mjs');
-    await verifyAIMarkdown({ call, evaluate, until, click });
 
     assert.deepEqual(exceptions, [], 'Expected zero uncaught runtime exceptions');
     assert.deepEqual(consoleErrors, [], 'Expected zero console.error messages');

@@ -19,12 +19,10 @@ func TestAgentMirrorLabelForVisibleSessions(t *testing.T) {
 		gui          bool
 		want         string
 	}{
-		{"builtin-ai", "silent", true, "AI"},
-		{"builtin-ai", "visible", true, "AI"},
-		{"builtin-ai", "visible", false, ""},
 		{"mcp", "silent", true, ""},
 		{"mcp", "visible", false, ""},
 		{"mcp", "visible", true, "MCP · Client"},
+		{"http", "visible", true, "MCP · Client"},
 	} {
 		if label := agentMirrorLabel(tc.source, "Client", tc.mode, tc.gui); label != tc.want {
 			t.Errorf("%s/%s/gui=%t: got %q, want %q", tc.source, tc.mode, tc.gui, label, tc.want)
@@ -39,8 +37,8 @@ func TestAgentMirrorLabelForVisibleSessions(t *testing.T) {
 func TestTerminalMirrorFormattedOutput(t *testing.T) {
 	const secret = "sk-test-0123456789abcdefghijklmnopqrstuv"
 	cfg := security.DefaultRedactionConfig()
-	line := mirrorCommandLine("AI", "echo "+secret+" \x1b[35mhello\x1b[0m\a\r", cfg)
-	if strings.Contains(line, secret) || !strings.Contains(line, "[REDACTED:") || !strings.Contains(line, "[AI]") || !strings.Contains(line, "hello") {
+	line := mirrorCommandLine("MCP · Client", "echo "+secret+" \x1b[35mhello\x1b[0m\a\r", cfg)
+	if strings.Contains(line, secret) || !strings.Contains(line, "[REDACTED:") || !strings.Contains(line, "[MCP · Client]") || !strings.Contains(line, "hello") {
 		t.Fatal("command line lost its source, command text, or secret mask")
 	}
 	result := mirrorCommandResult("first\nsecond\x1b[35m\a", "notice\r\nnext", 7, 48, nil, cfg)
@@ -85,7 +83,7 @@ func TestTerminalMirrorRedactsStreamAndTransportError(t *testing.T) {
 	// A color change mid-token must leave the visible credential fully masked.
 	styled := "sk-\x1b[35mtest-0123456789abcdefghijklmnopqrstuv\x1b[0m"
 	cfg := security.DefaultRedactionConfig()
-	line := mirrorCommandLine("AI", "echo "+styled, cfg)
+	line := mirrorCommandLine("MCP · Client", "echo "+styled, cfg)
 	result := mirrorCommandResult(styled, "", 0, 2, nil, cfg)
 	failed := mirrorCommandResult("", "", -1, 3, errors.New("fixture transport error: "+secret), cfg)
 	for _, displayed := range []string{line, result, failed} {
@@ -98,28 +96,10 @@ func TestTerminalMirrorRedactsStreamAndTransportError(t *testing.T) {
 	}
 }
 
-func TestTerminalMirrorTruncatesUTF8Previews(t *testing.T) {
-	stdout := strings.Repeat("界", 3200) + "OUT-END"
-	stderr := strings.Repeat("音", 1600) + "ERR-END"
-	result := mirrorCommandResult(stdout, stderr, 0, 3, nil, security.DefaultRedactionConfig())
-	if !utf8.ValidString(result) || strings.ContainsRune(result, utf8.RuneError) ||
-		strings.Contains(result, "OUT-END") || strings.Contains(result, "ERR-END") {
-		t.Fatal("stream preview retained a truncated code point or unbounded output")
-	}
-	for _, want := range []string{"界界", "音音", "[exit 0 · 3ms]"} {
-		if !strings.Contains(result, want) {
-			t.Fatalf("truncated result missing %q", want)
-		}
-	}
-}
-
-func TestMirrorDisplaysOnlyPlainTerminalText(t *testing.T) {
-	for _, sequence := range []string{
-		"\x1b]0;window title\a", "\x1b]52;c;fixture\x1b\\", "\x1bPfixture\x1b\\",
-		"\u009b2J", "\u009d0;window title\u009c", "\u202e", "\a", "\b", "\r",
-	} {
-		if got := mirrorPlainText("before" + sequence + "after"); got != "beforeafter" {
-			t.Errorf("unexpected plain text for %q: %q", sequence, got)
-		}
+func TestTerminalMirrorRejectsControlAndBidiInClientName(t *testing.T) {
+	const bidi = "Bad\u202eName"
+	label := agentMirrorLabel("mcp", bidi, "visible", true)
+	if !utf8.ValidString(label) || strings.ContainsRune(label, '\u202e') {
+		t.Fatalf("expected bidi control removed from label: %q", label)
 	}
 }

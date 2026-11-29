@@ -377,7 +377,7 @@ func (a *App) requestApproval(ctx context.Context, source, clientName, host, ses
 	}
 }
 
-// --- MCP & Built-in AI Unified Tool Registry ---
+// --- MCP Unified Tool Registry ---
 
 func (a *App) ListTools() []agentbridge.ToolSpec {
 	return []agentbridge.ToolSpec{
@@ -565,9 +565,6 @@ func mirrorPlainText(text string) string {
 func agentMirrorLabel(source, clientName, execMode string, isGUI bool) string {
 	if !isGUI {
 		return ""
-	}
-	if source == "builtin-ai" {
-		return "AI"
 	}
 	if execMode != "visible" {
 		return ""
@@ -1554,10 +1551,6 @@ func elapsedMs(start time.Time) *int64 {
 }
 
 func (a *App) CallTool(ctx context.Context, source, clientName, toolName string, args map[string]any) agentbridge.ToolCallOutcome {
-	return a.callToolWithProgress(ctx, source, clientName, toolName, args, nil)
-}
-
-func (a *App) callToolWithProgress(ctx context.Context, source, clientName, toolName string, args map[string]any, onProgress func(preview string)) agentbridge.ToolCallOutcome {
 	t0 := time.Now()
 	cfg := a.getCachedAgentConfig()
 
@@ -1704,9 +1697,6 @@ func (a *App) callToolWithProgress(ctx context.Context, source, clientName, tool
 		if mode == "" {
 			mode = "silent"
 		}
-		if source == "builtin-ai" {
-			mode = "visible"
-		}
 		reused := false
 		if existingEntry != nil && (mode != "visible" || existingGUI) {
 			sid = existingID
@@ -1790,15 +1780,9 @@ func (a *App) callToolWithProgress(ctx context.Context, source, clientName, tool
 					stillRunning bool
 					execErr      error
 				)
-				useInteractive := source == "builtin-ai" || cfg.ExecMode == "visible"
+				useInteractive := cfg.ExecMode == "visible"
 				if useInteractive {
-					var chunkFn func(string)
-					if onProgress != nil {
-						chunkFn = func(preview string) {
-							onProgress(security.Redact(preview, cfg.Redaction).Text)
-						}
-					}
-					ptyRes, ptyErr := localEntry.localPTY.ExecInPTY(execCtx, cmd, 256<<10, chunkFn)
+					ptyRes, ptyErr := localEntry.localPTY.ExecInPTY(execCtx, cmd, 256<<10, nil)
 					if ptyErr == nil {
 						stdout = ptyRes.Output
 						exitCode = ptyRes.ExitCode
@@ -1849,7 +1833,7 @@ func (a *App) callToolWithProgress(ctx context.Context, source, clientName, tool
 			}
 		}
 		sessionStart := time.Now()
-		sid, entry, isGUI, err := a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, source == "builtin-ai")
+		sid, entry, isGUI, err := a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, false)
 		audit.Phases.SessionMs = elapsedMs(sessionStart)
 		if err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
@@ -1887,15 +1871,9 @@ func (a *App) callToolWithProgress(ctx context.Context, source, clientName, tool
 			stillRunning bool
 			execErr      error
 		)
-		useInteractive := isGUI && (source == "builtin-ai" || cfg.ExecMode == "visible") && entry.session != nil
+		useInteractive := isGUI && cfg.ExecMode == "visible" && entry.session != nil
 		if useInteractive {
-			var chunkFn func(string)
-			if onProgress != nil {
-				chunkFn = func(preview string) {
-					onProgress(security.Redact(preview, cfg.Redaction).Text)
-				}
-			}
-			ptyRes, ptyErr := entry.session.ExecInPTY(execCtx, cmd, 256<<10, chunkFn)
+			ptyRes, ptyErr := entry.session.ExecInPTY(execCtx, cmd, 256<<10, nil)
 			if ptyErr == nil {
 				res = remote.ExecResult{
 					Stdout:     ptyRes.Output,
@@ -2214,102 +2192,4 @@ func (a *App) lookupLocalSession(sessionID string) (*liveSession, bool) {
 		return e, true
 	}
 	return nil, false
-}
-
-// --- Built-in AI Agent Mode (reuses the user's configured OpenAI-compatible API or local CLI!) ---
-
-func (a *App) RunAIAgent(sessionID, goal string, history []local.AgentTurn) (string, error) {
-	ctx, done := a.beginAI()
-	defer done()
-
-	cfg := a.getCachedAgentConfig()
-	if red := security.Redact(goal, cfg.Redaction); red.Count > 0 {
-		goal = red.Text
-		if a.ctx != nil {
-			runtime.EventsEmit(a.ctx, "shell:notice", fmt.Sprintf("发送至 AI 前已自动脱敏 %d 处敏感信息", red.Count))
-		}
-	}
-	if len(history) > 0 {
-		sanitized := make([]local.AgentTurn, len(history))
-		for i, h := range history {
-			h.Content = security.Redact(h.Content, cfg.Redaction).Text
-			sanitized[i] = h
-		}
-		history = sanitized
-	}
-
-	hostLabel := ""
-	isLocal := false
-	var localShellName string
-	if localEntry, ok := a.lookupLocalSession(sessionID); ok {
-		isLocal = true
-		localShellName = localEntry.profile.Name
-		hostLabel = fmt.Sprintf("本机终端 · %s (Windows, sessionId=%s)", localShellName, sessionID)
-	} else if sid, entry, err := a.resolveLiveSession(sessionID); err == nil {
-		sessionID = sid
-		hostLabel = fmt.Sprintf("%s (%s@%s:%d, sessionId=%s)", entry.profile.Name, entry.profile.User, entry.profile.Host, entry.profile.Port, sid)
-	} else {
-		sessionID = ""
-	}
-
-	mcpTools := a.ListTools()
-	defs := make([]local.ToolDefinition, 0, len(mcpTools))
-	localAllowedTools := map[string]bool{
-		"shell_exec":          true,
-		"shell_read_terminal": true,
-		"shell_send_terminal": true,
-		"shell_list_hosts":    true,
-		"shell_connect":       true,
-	}
-	for _, t := range mcpTools {
-		if isLocal && !localAllowedTools[t.Name] {
-			continue
-		}
-		desc := t.Description
-		if isLocal && t.Name == "shell_exec" {
-			desc = fmt.Sprintf("Execute a command interactively in the live local Windows terminal (%s) so the user watches real-time output, or pass host to run on a saved SSH host. Output is automatically redacted.", localShellName)
-		}
-		defs = append(defs, local.ToolDefinition{
-			Name:        t.Name,
-			Description: desc,
-			Parameters:  t.InputSchema,
-		})
-	}
-
-	return local.RunAgentLoop(
-		ctx,
-		goal,
-		hostLabel,
-		history,
-		defs,
-		func(callCtx context.Context, toolName string, args map[string]any) (string, string, string, int, error) {
-			if sessionID != "" && args != nil {
-				_, hasSID := args["sessionId"]
-				hostArg := strings.TrimSpace(strArg(args, "host"))
-				if !hasSID && hostArg == "" && toolName != "shell_list_hosts" && toolName != "shell_list_sessions" && toolName != "shell_connect" {
-					args["sessionId"] = sessionID
-				}
-			}
-			var progressFn func(string)
-			if a.ctx != nil && toolName == "shell_exec" {
-				progressFn = func(preview string) {
-					runtime.EventsEmit(a.ctx, "ai:agent_step", local.AgentStepEvent{
-						Kind:   "tool_output",
-						Tool:   toolName,
-						Output: preview,
-					})
-				}
-			}
-			out := a.callToolWithProgress(callCtx, "builtin-ai", "Shell AI Agent", toolName, args, progressFn)
-			if out.IsError {
-				return "", out.Risk, out.Decision, out.RedactedCount, errors.New(out.Text)
-			}
-			return out.Text, out.Risk, out.Decision, out.RedactedCount, nil
-		},
-		func(ev local.AgentStepEvent) {
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "ai:agent_step", ev)
-			}
-		},
-	)
 }

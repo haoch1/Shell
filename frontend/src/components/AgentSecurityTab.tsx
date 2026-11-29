@@ -446,7 +446,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
               {status.policy.mode === 'smart' && '只读命令自动放行，修改与高危操作先弹窗确认'}
               {status.policy.mode === 'ask_all' && '所有命令执行与文件写入均需人工逐次确认'}
               {status.policy.mode === 'trusted' && '常规运维自动放行，仅高危破坏性命令需人工确认'}
-              {status.policy.mode === 'full_auto' && '最高权限：无需任何人工确认，全部命令与文件操作全权交给 AI / Agent 执行'}
+              {status.policy.mode === 'full_auto' && '最高权限：无需任何人工确认，全部命令与文件操作全权交给外部 Agent 执行'}
             </div>
           </div>
 

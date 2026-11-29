@@ -10,7 +10,6 @@ import {
   Search,
   Settings,
   Shield,
-  Sparkles,
   SplitSquareHorizontal,
   SplitSquareVertical,
   Sun,
@@ -53,9 +52,8 @@ interface CommandPaletteProps {
   onSplit: (dir: 'horizontal' | 'vertical') => void;
   onToggleSFTP: () => void;
   onToggleTunnels: () => void;
-  onToggleAI: () => void;
   onToggleTheme: () => void;
-  onOpenSettings: (tab?: 'appearance' | 'ssh' | 'keys' | 'ai' | 'agent' | 'backup' | 'about') => void;
+  onOpenSettings: (tab?: 'appearance' | 'ssh' | 'keys' | 'agent' | 'backup' | 'about') => void;
 }
 
 const DEFAULT_VISIBLE_SERVERS = 12;
@@ -82,7 +80,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSplit,
   onToggleSFTP,
   onToggleTunnels,
-  onToggleAI,
   onToggleTheme,
   onOpenSettings,
 }) => {
@@ -227,7 +224,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const actions: PaletteAction[] = [
       { id: 'act-new', label: '新建 SSH 主机', shortcut: 'Ctrl+N', category: '操作', icon: <Plus size={14} />, run: onNewHost },
       { id: 'act-import', label: '导入 SSH 配置', category: '操作', icon: <Download size={14} />, run: onImportSSH },
-      { id: 'act-ai', label: 'AI 助手', shortcut: 'Ctrl+Shift+A', category: '操作', icon: <Sparkles size={14} />, run: onToggleAI },
       { id: 'act-settings', label: '偏好设置', shortcut: 'Ctrl+,', category: '操作', icon: <Settings size={14} />, run: () => onOpenSettings('appearance') },
       {
         id: 'act-theme',
@@ -297,7 +293,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenLocalTerminal,
     onNewHost,
     onImportSSH,
-    onToggleAI,
     onOpenSettings,
     onToggleTheme,
     onToggleSFTP,

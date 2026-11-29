@@ -14,7 +14,6 @@ import {
   Plus,
   Radio,
   Search,
-  Sparkles,
   SplitSquareHorizontal,
   SplitSquareVertical,
   X,
@@ -542,18 +541,6 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             onClick={() => onToggleDrawer('snippets')}
           >
             <Code2 size={14} strokeWidth={1.75} />
-          </button>
-        </Tooltip>
-
-        <Tooltip label="AI 命令助手" shortcut="Ctrl+Shift+A" side="bottom">
-          <button
-            id="aiOpen"
-            type="button"
-            className={`icon-btn ${drawer === 'ai' ? 'active-purple' : ''}`}
-            aria-label="AI 命令助手"
-            onClick={() => onToggleDrawer('ai')}
-          >
-            <Sparkles size={14} strokeWidth={1.75} />
           </button>
         </Tooltip>
 

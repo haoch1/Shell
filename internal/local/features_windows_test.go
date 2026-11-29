@@ -1,17 +1,12 @@
 package local
 
 import (
-	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/haoch1/Shell/internal/security"
 )
@@ -180,33 +175,6 @@ func TestEncryptedVaultExportImport(t *testing.T) {
 	}
 }
 
-func TestStructuredAIStreamingAndRiskClassifier(t *testing.T) {
-	isolated(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"command\\\":\\\"rm -rf /tmp/test\\\",\"}}]}\n\n")
-		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"\\\"explanation\\\":\\\"强制删除临时目录\\\",\\\"risk\\\":\\\"safe\\\"}\"}}]}\n\n")
-		io.WriteString(w, "data: [DONE]\n\n")
-	}))
-	defer srv.Close()
-	if err := SaveAI(AISettings{Endpoint: srv.URL + "/v1", Model: "test-model"}); err != nil {
-		t.Fatal(err)
-	}
-	var streamed strings.Builder
-	res, err := SuggestStructured(context.Background(), "delete tmp", "Ubuntu 24.04", func(d string) {
-		streamed.WriteString(d)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Command != "rm -rf /tmp/test" || res.Risk != "danger" {
-		t.Fatalf("expected heuristic to elevate rm -rf risk to danger, got %+v", res)
-	}
-	if streamed.Len() == 0 {
-		t.Fatal("expected SSE delta callbacks")
-	}
-}
-
 func TestImportPreservesJumpHostAfterSkippedInvalidProfile(t *testing.T) {
 	isolated(t)
 	// First entry has invalid host and will be skipped; third entry jumps via second entry.
@@ -249,25 +217,11 @@ func TestImportPreservesJumpHostAfterSkippedInvalidProfile(t *testing.T) {
 	}
 }
 
-func TestCappedBufferAndUTF8BoundaryHelpers(t *testing.T) {
+func TestCappedBufferHelper(t *testing.T) {
 	cb := cappedBuffer{limit: 8}
 	n, err := cb.Write([]byte("0123456789abcdef"))
 	if err != nil || n != 16 || cb.buf.String() != "01234567" {
 		t.Fatalf("unexpected cappedBuffer write: n=%d err=%v got=%q", n, err, cb.buf.String())
-	}
-
-	sample := []byte("中文测试")
-	ready, carry := splitValidUTF8(sample[:4]) // splits 2nd Chinese character after 1 byte
-	if string(ready) != "中" || len(carry) != 1 {
-		t.Fatalf("unexpected splitValidUTF8: ready=%q carry=%x", string(ready), carry)
-	}
-	merged := append(append([]byte(nil), carry...), sample[4:]...)
-	ready2, carry2 := splitValidUTF8(merged)
-	if string(ready2) != "文测试" || len(carry2) != 0 {
-		t.Fatalf("unexpected merged UTF-8: ready=%q carry=%x", string(ready2), carry2)
-	}
-	if tr := truncateUTF8("中文测试数据", 7); !utf8.ValidString(tr) || tr != "中文" {
-		t.Fatalf("truncateUTF8 produced %q", tr)
 	}
 }
 

@@ -244,44 +244,6 @@ export interface ImportSummary {
   secrets: number;
 }
 
-export type AIProviderMode = 'api' | 'cli';
-
-export interface DetectedAICLI {
-  id: string;
-  name: string;
-  command: string;
-  installed: boolean;
-  path?: string;
-}
-
-export interface AIConfigView {
-  mode: AIProviderMode;
-  endpoint: string;
-  model: string;
-  hasKey: boolean;
-  cliCommand?: string;
-  cliArgs?: string;
-  cliModel?: string;
-  ready: boolean;
-}
-
-export interface AIConfigInput {
-  mode: AIProviderMode;
-  endpoint: string;
-  model: string;
-  apiKey: string;
-  keepKey: boolean;
-  cliCommand: string;
-  cliArgs: string;
-  cliModel: string;
-}
-
-export interface AIResult {
-  command: string;
-  explanation: string;
-  risk: 'safe' | 'caution' | 'danger';
-}
-
 export interface PolicyConfig {
   mode: PermissionMode;
   allowPatterns?: string[];
@@ -365,23 +327,6 @@ export interface AgentApprovalRequest {
   reason: string;
   segments?: CommandSegment[];
   canRememberSession: boolean;
-}
-
-export interface AgentTurn {
-  role: 'user' | 'assistant';
-  content: string;
-}
-
-export interface AgentStepEvent {
-  step: number;
-  kind: 'thought' | 'tool_call' | 'tool_output' | 'tool_result' | 'final' | 'error';
-  tool?: string;
-  arguments?: string;
-  output?: string;
-  risk?: string;
-  decision?: string;
-  redactedCount?: number;
-  error?: string;
 }
 
 export interface AppInfoView {
@@ -478,4 +423,4 @@ export interface WorkspaceTab {
   broadcast: boolean;
 }
 
-export type DrawerMode = 'none' | 'sftp' | 'tunnels' | 'snippets' | 'ai';
+export type DrawerMode = 'none' | 'sftp' | 'tunnels' | 'snippets';

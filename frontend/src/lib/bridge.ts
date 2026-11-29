@@ -1,14 +1,9 @@
 import type {
   AgentConfig,
   AgentStatusView,
-  AgentTurn,
-  AIConfigInput,
-  AIConfigView,
-  AIResult,
   AppInfoView,
   AppSettings,
   AuditEntry,
-  DetectedAICLI,
   HostExportFormat,
   HostExportResult,
   ImportedHost,
@@ -121,20 +116,6 @@ interface GoAppBindings {
 
   ExportBackup(includeSecrets: boolean, passphrase: string): Promise<string>;
   ImportBackup(passphrase: string): Promise<ImportSummary>;
-
-  AIConfig(): Promise<AIConfigView>;
-  DetectAICLIs(): Promise<DetectedAICLI[]>;
-  SaveAIConfig(cfg: AIConfigInput): Promise<void>;
-  SetAIModel(mode: AIConfigInput['mode'], target: string, model: string): Promise<AIConfigView>;
-  TestAIConfig(cfg: AIConfigInput): Promise<void>;
-  FetchAIModels?(cfg: AIConfigInput): Promise<string[]>;
-  ConfigureAI(endpoint: string, model: string, key: string, keep: boolean): Promise<void>;
-  TestAI(endpoint: string, model: string, key: string, keep: boolean): Promise<void>;
-  CancelAI(): Promise<void>;
-  Suggest(request: string): Promise<string>;
-  SuggestCommand(request: string, osHint: string): Promise<AIResult>;
-  ExplainTerminal(selectedText: string, question: string): Promise<string>;
-  RunAIAgent(sessionId: string, goal: string, history?: AgentTurn[]): Promise<string>;
 
   GetAgentStatus(): Promise<AgentStatusView>;
   SaveAgentConfig(cfg: AgentConfig): Promise<AgentStatusView>;

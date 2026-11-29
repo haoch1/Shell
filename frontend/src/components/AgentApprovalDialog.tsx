@@ -52,7 +52,7 @@ export const AgentApprovalDialog: React.FC<AgentApprovalDialogProps> = ({ reques
       ? `外部 MCP Agent · ${request.clientName}`
       : request.source === 'http'
         ? `外部 HTTP Agent · ${request.clientName}`
-        : 'Shell 内置 AI Agent';
+        : 'MCP Agent';
 
   const summaryLines = useMemo(() => {
     const normalized = (request.summary || '').replace(/\r\n/g, '\n');

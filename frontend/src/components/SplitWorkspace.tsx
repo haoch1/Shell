@@ -24,7 +24,6 @@ interface SplitWorkspaceProps {
   onSplitPane: (tabId: string, paneId: string, dir: 'horizontal' | 'vertical') => void;
   onOpenSearch: () => void;
   onOpenSFTP: () => void;
-  onExplainSelection: (text: string) => void;
   onExportLog: (session: SessionRecord, content: string) => void;
   onFontZoom: (delta: number) => void;
   onToast: (msg: string) => void;
@@ -78,7 +77,6 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = (props) => {
               onSplit={dir => props.onSplitPane(tab.id, leaf.paneId, dir)}
               onOpenSearch={props.onOpenSearch}
               onOpenSFTP={props.onOpenSFTP}
-              onExplainSelection={props.onExplainSelection}
               onExportLog={content => props.onExportLog(session, content)}
               onFontZoom={props.onFontZoom}
               onToast={props.onToast}

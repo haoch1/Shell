@@ -35,24 +35,6 @@ func TestAppInfoUsesManifestVersion(t *testing.T) {
 	}
 }
 
-func TestExplainTerminalStopsOnInvalidRedactionSettings(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("LOCALAPPDATA", root)
-	dir := filepath.Join(root, "Shell", "config")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "agent.json"), []byte("{"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	app := newApp()
-	app.ctx = t.Context()
-	text, err := app.ExplainTerminal("sample terminal output", "explain")
-	if text != "" || err == nil || !strings.Contains(err.Error(), "脱敏设置") {
-		t.Fatalf("expected redaction settings error, got %q, %v", text, err)
-	}
-}
-
 func TestPreferencesKeepConcurrentTrayAndWindowChanges(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	app := newApp()

@@ -108,7 +108,7 @@ func resolveSystemProxyURL(sp remote.SystemProxyInfo, host string) *url.URL {
 	return u
 }
 
-// outboundHTTPProxy resolves an HTTP/SOCKS5 proxy URL for outbound app requests (AI API & auto-update).
+// outboundHTTPProxy resolves an HTTP/SOCKS5 proxy URL for outbound app requests (auto-update).
 // It honors environment variables first, then configured Shell global proxy, then Windows system proxy.
 func outboundHTTPProxy(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {

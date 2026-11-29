@@ -13,7 +13,6 @@ interface WelcomeViewProps {
   onClearRecent?: () => void;
   onOpenKeys: () => void;
   onOpenSettings: () => void;
-  onOpenAI: () => void;
   onOpenPalette: () => void;
 }
 

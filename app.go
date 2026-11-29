@@ -21,7 +21,6 @@ import (
 	"github.com/haoch1/Shell/internal/local"
 	"github.com/haoch1/Shell/internal/localpty"
 	"github.com/haoch1/Shell/internal/remote"
-	"github.com/haoch1/Shell/internal/security"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/crypto/ssh"
 )
@@ -54,8 +53,6 @@ type App struct {
 	singleInstance   *singleInstanceLock
 	quitting         atomic.Bool
 	uninstalling     atomic.Bool
-	aiCancel         context.CancelFunc
-	aiSequence       uint64
 	agentLifecycleMu sync.Mutex
 	agentStopped     bool
 	agentCfgMu       sync.RWMutex
@@ -82,7 +79,6 @@ type challengeReply struct {
 }
 
 func newApp() *App {
-	local.SetAIProxyFunc(outboundHTTPProxy)
 	a := &App{
 		live:             make(map[string]*liveSession),
 		headless:         make(map[string]*liveSession),
@@ -315,10 +311,6 @@ func (a *App) stopRuntimeServices(clearBridge bool) {
 	for tid, cancel := range a.transfers {
 		cancel()
 		delete(a.transfers, tid)
-	}
-	if a.aiCancel != nil {
-		a.aiCancel()
-		a.aiCancel = nil
 	}
 	a.mu.Unlock()
 	for _, id := range ids {
@@ -1660,212 +1652,4 @@ func (a *App) ImportBackup(passphrase string) (local.ImportSummary, error) {
 		a.retirePooledJumpsByProfile("")
 	}
 	return summary, err
-}
-
-// --- AI Assistant ---
-
-type AIView struct {
-	Mode       string `json:"mode"` // "api" or "cli"
-	Endpoint   string `json:"endpoint"`
-	Model      string `json:"model"`
-	HasKey     bool   `json:"hasKey"`
-	CLICommand string `json:"cliCommand"`
-	CLIArgs    string `json:"cliArgs"`
-	CLIModel   string `json:"cliModel"`
-	Ready      bool   `json:"ready"`
-}
-
-type AIConfigInput struct {
-	Mode       string `json:"mode"`
-	Endpoint   string `json:"endpoint"`
-	Model      string `json:"model"`
-	APIKey     string `json:"apiKey"`
-	KeepKey    bool   `json:"keepKey"`
-	CLICommand string `json:"cliCommand"`
-	CLIArgs    string `json:"cliArgs"`
-	CLIModel   string `json:"cliModel"`
-}
-
-func (a *App) AIConfig() (AIView, error) {
-	s, err := local.LoadAI()
-	return aiConfigView(s), err
-}
-
-func aiConfigView(s local.AISettings) AIView {
-	mode := "api"
-	if s.IsCLI() {
-		mode = "cli"
-	}
-	return AIView{
-		Mode:       mode,
-		Endpoint:   s.Endpoint,
-		Model:      s.Model,
-		HasKey:     s.APIKey != "",
-		CLICommand: s.CLICommand,
-		CLIArgs:    s.CLIArgs,
-		CLIModel:   s.CLIModel,
-		Ready:      s.Ready(),
-	}
-}
-
-func (a *App) SetAIModel(mode, target, model string) (AIView, error) {
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	target, model = strings.TrimSpace(target), strings.TrimSpace(model)
-	if mode == "api" {
-		target = aiEndpointKey(target)
-	}
-	if target == "" || (mode != "api" && mode != "cli") {
-		return AIView{}, errors.New("请先在 AI 设置中选择服务或本地 CLI")
-	}
-	s, err := local.UpdateAI(func(current *local.AISettings) error {
-		if mode == "cli" && current.IsCLI() && strings.EqualFold(strings.TrimSpace(current.CLICommand), target) {
-			current.CLIModel = model // Empty selects the CLI's own default.
-			return nil
-		}
-		if mode == "api" && !current.IsCLI() && aiEndpointKey(current.Endpoint) == target {
-			current.Model = model
-			return nil
-		}
-		return errors.New("AI 服务已变更，请重新打开模型列表")
-	})
-	if err != nil {
-		return AIView{}, err
-	}
-	return aiConfigView(s), nil
-}
-
-func aiEndpointKey(endpoint string) string {
-	return strings.TrimRight(strings.TrimSpace(endpoint), "/")
-}
-
-func (a *App) DetectAICLIs() []local.DetectedAICLI {
-	return local.DetectAICLIs()
-}
-
-func applyAISettingsInput(in AIConfigInput, old local.AISettings) local.AISettings {
-	if strings.EqualFold(strings.TrimSpace(in.Mode), "cli") {
-		// Preserve existing API config fields so switching back to API never loses them.
-		out := old
-		out.Mode = "cli"
-		out.CLICommand = strings.TrimSpace(in.CLICommand)
-		out.CLIArgs = strings.TrimSpace(in.CLIArgs)
-		out.CLIModel = strings.TrimSpace(in.CLIModel)
-		return out
-	}
-	key := strings.TrimSpace(in.APIKey)
-	if in.KeepKey && key == "" && aiEndpointKey(in.Endpoint) == aiEndpointKey(old.Endpoint) {
-		key = old.APIKey
-	}
-	return local.AISettings{
-		Mode:       "api",
-		Endpoint:   strings.TrimSpace(in.Endpoint),
-		Model:      strings.TrimSpace(in.Model),
-		APIKey:     key,
-		CLICommand: old.CLICommand,
-		CLIArgs:    old.CLIArgs,
-		CLIModel:   old.CLIModel,
-	}
-}
-
-func (a *App) SaveAIConfig(in AIConfigInput) error {
-	_, err := local.UpdateAI(func(s *local.AISettings) error {
-		*s = applyAISettingsInput(in, *s)
-		return nil
-	})
-	return err
-}
-
-func (a *App) TestAIConfig(in AIConfigInput) error {
-	old, err := local.LoadAI()
-	if err != nil && !strings.EqualFold(strings.TrimSpace(in.Mode), "cli") && in.KeepKey && strings.TrimSpace(in.APIKey) == "" {
-		return err
-	}
-	return local.TestAI(a.baseContext(), applyAISettingsInput(in, old))
-}
-
-func (a *App) ConfigureAI(endpoint, model, key string, keep bool) error {
-	return a.SaveAIConfig(AIConfigInput{
-		Mode:     "api",
-		Endpoint: endpoint,
-		Model:    model,
-		APIKey:   key,
-		KeepKey:  keep,
-	})
-}
-
-func (a *App) TestAI(endpoint, model, key string, keep bool) error {
-	return a.TestAIConfig(AIConfigInput{
-		Mode:     "api",
-		Endpoint: endpoint,
-		Model:    model,
-		APIKey:   key,
-		KeepKey:  keep,
-	})
-}
-
-func (a *App) CancelAI() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.aiCancel != nil {
-		a.aiCancel()
-	}
-}
-
-func (a *App) beginAI() (context.Context, func()) {
-	ctx, cancel := context.WithCancel(a.baseContext())
-	a.mu.Lock()
-	if a.aiCancel != nil {
-		a.aiCancel()
-	}
-	a.aiSequence++
-	seq := a.aiSequence
-	a.aiCancel = cancel
-	a.mu.Unlock()
-	return ctx, func() {
-		cancel()
-		a.mu.Lock()
-		if seq == a.aiSequence {
-			a.aiCancel = nil
-		}
-		a.mu.Unlock()
-	}
-}
-
-func (a *App) Suggest(request string) (string, error) {
-	request = strings.TrimSpace(request)
-	if request == "" {
-		return "", fmt.Errorf("请输入任务")
-	}
-	ctx, done := a.beginAI()
-	defer done()
-	return local.Suggest(ctx, request)
-}
-
-func (a *App) SuggestCommand(request, osHint string) (local.AIResult, error) {
-	request = strings.TrimSpace(request)
-	if request == "" {
-		return local.AIResult{}, fmt.Errorf("请输入任务")
-	}
-	ctx, done := a.beginAI()
-	defer done()
-	return local.SuggestStructured(ctx, request, osHint, func(delta string) {
-		runtime.EventsEmit(a.ctx, "ai:delta", delta)
-	})
-}
-
-func (a *App) ExplainTerminal(selectedText, question string) (string, error) {
-	ctx, done := a.beginAI()
-	defer done()
-	cfg, err := local.LoadAgentConfig()
-	if err != nil {
-		return "", fmt.Errorf("无法读取终端内容脱敏设置：%w", err)
-	}
-	red := security.Redact(selectedText, cfg.Redaction)
-	selectedText = red.Text
-	if red.Count > 0 {
-		runtime.EventsEmit(a.ctx, "shell:notice", fmt.Sprintf("发送至 AI 前已自动脱敏 %d 处敏感信息", red.Count))
-	}
-	return local.ExplainStream(ctx, selectedText, question, func(delta string) {
-		runtime.EventsEmit(a.ctx, "ai:delta", delta)
-	})
 }

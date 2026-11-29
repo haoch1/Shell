@@ -79,7 +79,7 @@ interface SidebarProps {
   onTogglePin: (profile: Profile) => void;
   onOpenImportSSH: () => void;
   onOpenExportHosts: (ids: string[]) => void;
-  onOpenSettings: (tab?: 'appearance' | 'ssh' | 'keys' | 'ai' | 'agent' | 'backup' | 'about') => void;
+  onOpenSettings: (tab?: 'appearance' | 'ssh' | 'keys' | 'agent' | 'backup' | 'about') => void;
   onToggleHideIp?: () => void;
   onToggleTheme?: () => void;
   onToast?: (msg: string) => void;

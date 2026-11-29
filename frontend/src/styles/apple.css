@@ -2091,6 +2091,7 @@ html, body, #root {
 }
 
 .stage-wrap {
+  --right-drawer-width: min(clamp(320px, calc(240px + 8.75vw), 384px), calc(100% - 48px));
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -2659,11 +2660,13 @@ html, body, #root {
 }
 
 .stage-wrap.has-drawer-open .term-search-pill {
-  right: calc(min(400px, calc(100% - 48px)) + 16px);
+  right: calc(var(--right-drawer-width) + 16px);
+  max-width: calc(100% - var(--right-drawer-width) - 32px);
 }
 
 .term-search-pill input {
   width: 180px;
+  min-width: 0;
   border: none;
   background: transparent;
   color: var(--ink-primary);
@@ -3278,14 +3281,14 @@ html, body, #root {
 .metric-bar-fill.high { background: var(--red); }
 
 /* ==========================================================================
-   Right Contextual Drawers (Fixed-Width Floating Slide-Over Overlay)
+   Right Contextual Drawers
    ========================================================================== */
 .right-drawer-shell {
   position: absolute;
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(400px, calc(100% - 48px));
+  width: var(--right-drawer-width);
   z-index: 26;
   display: flex;
   flex-direction: column;
@@ -3481,8 +3484,9 @@ html, body, #root {
   font-weight: 500;
 }
 
-/* Cards inside Drawers (Tunnels, Snippets, AI) */
+/* Cards inside Drawers */
 .card-list {
+  overflow-wrap: anywhere;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;

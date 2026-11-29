@@ -1211,7 +1211,7 @@ async function verifyFrontendUI() {
 
     const termWidthBefore = await evaluate("Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0)");
     await click('#sftpBtn');
-    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4 && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none' && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'SFTP floating overlay drawer settled');
+    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4 && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none'"), 'SFTP floating overlay drawer settled');
     const sftpProCheck = await evaluate(`(() => {
       const shell = document.querySelector('.right-drawer-shell');
       const term = document.querySelector('.terminal-stage');
@@ -1228,10 +1228,10 @@ async function verifyFrontendUI() {
     assert.deepEqual(
       { hasResizeHandle: sftpProCheck.hasResizeHandle, hasBookmarksBtn: sftpProCheck.hasBookmarksBtn, hasSortSelect: sftpProCheck.hasSortSelect, hasFooter: sftpProCheck.hasFooter },
       { hasResizeHandle: false, hasBookmarksBtn: true, hasSortSelect: true, hasFooter: true },
-      'Expected fixed-width overlay SFTP drawer without resize handle',
+      'Expected overlay SFTP drawer without resize handle',
     );
     assert.equal(sftpProCheck.drawerPos, 'absolute', 'Expected floating overlay right drawer positioning, got ' + sftpProCheck.drawerPos);
-    assert.equal(sftpProCheck.drawerWidth, 400, 'Expected unified fixed right-drawer width 400px for SFTP, got ' + sftpProCheck.drawerWidth);
+    assert.ok(sftpProCheck.drawerWidth > 0 && sftpProCheck.drawerWidth < 400, 'Expected a slimmer SFTP drawer at 1280px, got ' + sftpProCheck.drawerWidth);
     assert.equal(sftpProCheck.termWidthAfter, termWidthBefore, 'Expected opening right overlay drawer never to narrow .terminal-stage (' + termWidthBefore + 'px -> ' + sftpProCheck.termWidthAfter + 'px)');
     await shot('04-Terminal-SFTP-Light');
 
@@ -1330,25 +1330,69 @@ async function verifyFrontendUI() {
     await click('#filesPane button[aria-label="主目录"]');
     await verifyLargeDirectory(evaluate, until, { click });
 
-    // Tunnels Drawer & Snippets Drawer share fixed 400px floating overlay without compressing terminal
+    // Measure each open tool through a live resize; restore the screenshot viewport last.
+    async function measureDrawer(label) {
+      await until(() => evaluate(`document.querySelector('.right-drawer')?.getAttribute('aria-label') === ${JSON.stringify(label)}`), label);
+      const widths = [];
+      for (const width of [880, 1920, 1280]) {
+        await call('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 2, mobile: false });
+        await until(() => evaluate(`innerWidth === ${width} && ['.sidebar', '.right-drawer-shell'].every(s => !document.querySelector(s).getAnimations().length)`), 'settled workspace at ' + width + 'px');
+        const layout = await evaluate(`(() => {
+          const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+          const shell = bounds('.right-drawer-shell');
+          const panel = bounds('.right-drawer');
+          const stage = bounds('.stage-wrap');
+          const terminal = bounds('.terminal-stage');
+          return { width: shell.width, panelWidth: panel.width, right: shell.right, stageRight: stage.right,
+            stageWidth: stage.width, terminalWidth: terminal.width };
+        })()`);
+        const context = label + ' at ' + width + 'px: ' + JSON.stringify(layout);
+        assert.ok(layout.width > 0 && Math.abs(layout.panelWidth - layout.width) <= 1, context);
+        assert.equal(layout.right, layout.stageRight, context);
+        assert.equal(layout.terminalWidth, layout.stageWidth, context);
+        widths.push(layout.width);
+        if (label === 'SFTP 远程文件' && width === 880) {
+          const clipped = await evaluate(`(() => {
+            const pane = document.querySelector('#filesPane');
+            const bounds = pane.getBoundingClientRect();
+            const controls = pane.querySelectorAll('.sftp-header-actions button, .sftp-nav-row :is(button:enabled, input), .sftp-filter-row :is(button, input)');
+            return [...controls].filter(el => {
+              const r = el.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+              return r.left < bounds.left || r.right > bounds.right || r.width < (el.matches('input') ? 60 : 20) || !el.contains(hit);
+            }).map(el => el.getAttribute('aria-label'));
+          })()`);
+          assert.deepEqual(clipped, [], 'SFTP controls must remain reachable at minimum window width');
+          await shot('04-Terminal-SFTP-Narrow');
+          await click('#filesPane button[aria-label="目录书签"]');
+          await until(() => evaluate(`(() => {
+            const menu = document.querySelector('.sftp-bookmark-popover')?.getBoundingClientRect();
+            const pane = document.querySelector('#filesPane').getBoundingClientRect();
+            return menu && menu.left >= pane.left && menu.right <= pane.right;
+          })()`), 'SFTP bookmarks fully inside the narrow panel');
+          await click('#filesPane button[aria-label="目录书签"]');
+          await click('button[aria-label="搜索终端"]');
+          await until(() => evaluate(`(() => {
+            const pill = document.querySelector('.term-search-pill')?.getBoundingClientRect();
+            const stage = document.querySelector('.stage-wrap').getBoundingClientRect();
+            const drawer = document.querySelector('.right-drawer-shell').getBoundingClientRect();
+            return pill && pill.left >= stage.left && pill.right <= drawer.left;
+          })()`), 'terminal search visible beside the narrow panel');
+          await click('.term-search-pill button[title="关闭 (Esc)"]');
+        }
+      }
+      return widths;
+    }
+    const sftpWidths = await measureDrawer('SFTP 远程文件');
+    const [narrow, wide, normal] = sftpWidths;
+    assert.ok(narrow < normal && normal < wide && wide < 400, 'Expected responsive SFTP drawer widths, got ' + JSON.stringify(sftpWidths));
+    console.log('[Drawers] SFTP widths at 880/1280/1920px: ' + [narrow, normal, wide].join('/'));
     await click('#tunnelsBtn');
-    await sleep(260);
-    const tunnelsAudit = await evaluate(`(() => ({
-      tunnelsWidth: Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0),
-      termWidthAfter: Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0),
-    }))()`);
-    assert.equal(tunnelsAudit.tunnelsWidth, 400, 'Expected Tunnels drawer to match fixed 400px width, got ' + tunnelsAudit.tunnelsWidth);
-    assert.equal(tunnelsAudit.termWidthAfter, termWidthBefore, 'Expected Tunnels drawer never to narrow .terminal-stage');
+    assert.deepEqual(await measureDrawer('端口转发管理'), sftpWidths);
     await shot('05-Terminal-Tunnels');
 
     await click('#snippetsBtn');
-    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box')"), 'switched to Snippets drawer');
-    const snippetsAudit = await evaluate(`(() => ({
-      snippetsWidth: Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0),
-      termWidthAfter: Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0),
-    }))()`);
-    assert.equal(snippetsAudit.snippetsWidth, 400, 'Expected Snippets drawer to match fixed 400px width, got ' + snippetsAudit.snippetsWidth);
-    assert.equal(snippetsAudit.termWidthAfter, termWidthBefore, 'Expected Snippets drawer never to narrow .terminal-stage');
+    assert.deepEqual(await measureDrawer('快捷命令片段'), sftpWidths);
     await click('#snippetsBtn');
     await until(() => evaluate("!document.querySelector('.right-drawer-shell.is-open') && !document.querySelector('.right-drawer')"), 'smooth slide-out and unmount of floating right drawer');
     assert.equal(
@@ -2517,9 +2561,9 @@ async function verifyFrontendUI() {
     await evaluate(`[...document.querySelectorAll('#agentApprovalDialog .modal-footer button')].find(b => b.textContent.includes('拒绝'))?.click()`);
     await until(() => evaluate("!document.querySelector('#agentApprovalDialog')"), 'dismissed agent approval dialog');
 
-    // Verify Snippets Drawer uses unified search-box-sm and fixed 400px floating overlay
+    // Verify Snippets Drawer uses the unified search-box-sm in the dark theme.
     await click('#snippetsBtn');
-    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none' && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'snippets drawer with search-box-sm and settled overlay width');
+    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none'"), 'snippets drawer with search-box-sm and settled overlay');
     await sleep(160);
     await shot('49-Snippets-Drawer-Dark');
     await click('#snippetsBtn');

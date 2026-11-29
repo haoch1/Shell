@@ -35,8 +35,6 @@ export interface SftpNavHistory {
   index: number;
 }
 
-export const RIGHT_DRAWER_WIDTH = 400;
-
 export const DEFAULT_SFTP_BOOKMARKS: readonly SftpBookmark[] = [
   { label: '主目录 (~)', path: '.' },
   { label: '根目录 (/)', path: '/' },

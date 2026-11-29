@@ -3,6 +3,7 @@
 package localpty
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -44,7 +45,10 @@ const (
 	readerDrainLimit     = 2 * time.Second
 )
 
-var localAnsiEscapeRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+var (
+	localAnsiEscapeRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+	localAltScreenRe  = regexp.MustCompile(`\x1b\[\?(?:[0-9;]*;)?(?:1049|1047|47)(?:;[0-9;]*)?([hl])`)
+)
 
 // Options configures a native Windows ConPTY session.
 type Options struct {
@@ -61,11 +65,13 @@ type Options struct {
 // Session represents a running Windows ConPTY local terminal session protected by a Job Object
 // so closing the session cleanly terminates the entire child process tree.
 type Session struct {
-	mu      sync.Mutex // guards job, process, closed
-	hpcMu   sync.Mutex // guards hPC (ResizePseudoConsole / ClosePseudoConsole)
-	writeMu sync.Mutex // guards inWrite
-	outMu   sync.Mutex // guards outRead (CloseHandle vs CancelIoEx)
-	ringMu  sync.Mutex // guards ringBuf, ringPos, ringFull
+	mu        sync.Mutex // guards job, process, closed
+	hpcMu     sync.Mutex // guards hPC (ResizePseudoConsole / ClosePseudoConsole)
+	writeMu   sync.Mutex // guards inWrite
+	outMu     sync.Mutex // guards outRead (CloseHandle vs CancelIoEx)
+	ringMu    sync.Mutex // guards ringBuf, ringPos, ringFull, inAltScreen
+	subMu     sync.Mutex // guards subs
+	ptyExecMu sync.Mutex // serializes live PTY command injection
 
 	hPC     windows.Handle
 	job     windows.Handle
@@ -75,9 +81,13 @@ type Session struct {
 	pid     uint32
 	closed  bool
 
-	ringBuf  []byte
-	ringPos  int
-	ringFull bool
+	ringBuf     []byte
+	ringPos     int
+	ringFull    bool
+	inAltScreen bool
+
+	subs      map[uint64]chan []byte
+	nextSubID uint64
 
 	closeOnce  sync.Once
 	exitOnce   sync.Once
@@ -492,7 +502,6 @@ func (s *Session) appendRing(b []byte) {
 		return
 	}
 	s.ringMu.Lock()
-	defer s.ringMu.Unlock()
 	if s.ringBuf == nil {
 		s.ringBuf = make([]byte, localRingBufferLimit)
 	}
@@ -500,6 +509,9 @@ func (s *Session) appendRing(b []byte) {
 		copy(s.ringBuf, b[len(b)-localRingBufferLimit:])
 		s.ringPos = 0
 		s.ringFull = true
+		s.updateAltScreenLocked(len(b))
+		s.ringMu.Unlock()
+		s.broadcastOutput(b)
 		return
 	}
 	n := copy(s.ringBuf[s.ringPos:], b)
@@ -507,12 +519,90 @@ func (s *Session) appendRing(b []byte) {
 		copy(s.ringBuf, b[n:])
 		s.ringPos = len(b) - n
 		s.ringFull = true
+		s.updateAltScreenLocked(len(b))
+		s.ringMu.Unlock()
+		s.broadcastOutput(b)
 		return
 	}
 	s.ringPos += n
 	if s.ringPos == localRingBufferLimit {
 		s.ringPos = 0
 		s.ringFull = true
+	}
+	s.updateAltScreenLocked(len(b))
+	s.ringMu.Unlock()
+	s.broadcastOutput(b)
+}
+
+func (s *Session) updateAltScreenLocked(added int) {
+	total := s.ringPos
+	if s.ringFull {
+		total = localRingBufferLimit
+	}
+	win := added + 32
+	if win > total {
+		win = total
+	}
+	if win <= 0 {
+		return
+	}
+	tail := make([]byte, win)
+	start := s.ringPos - win
+	if start >= 0 {
+		copy(tail, s.ringBuf[start:s.ringPos])
+	} else {
+		n := copy(tail, s.ringBuf[localRingBufferLimit+start:])
+		copy(tail[n:], s.ringBuf[:s.ringPos])
+	}
+	if bytes.IndexByte(tail, 0x1b) < 0 {
+		return
+	}
+	if matches := localAltScreenRe.FindAllSubmatch(tail, -1); len(matches) > 0 {
+		last := matches[len(matches)-1][1]
+		s.inAltScreen = len(last) == 1 && last[0] == 'h'
+	}
+}
+
+func (s *Session) isInAltScreen() bool {
+	s.ringMu.Lock()
+	defer s.ringMu.Unlock()
+	return s.inAltScreen
+}
+
+func (s *Session) broadcastOutput(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	s.subMu.Lock()
+	if len(s.subs) == 0 {
+		s.subMu.Unlock()
+		return
+	}
+	for _, ch := range s.subs {
+		cp := append([]byte(nil), b...)
+		select {
+		case ch <- cp:
+		default:
+		}
+	}
+	s.subMu.Unlock()
+}
+
+// SubscribeOutput registers a non-blocking subscriber for live raw ConPTY output bytes.
+func (s *Session) SubscribeOutput() (<-chan []byte, func()) {
+	ch := make(chan []byte, 256)
+	s.subMu.Lock()
+	if s.subs == nil {
+		s.subs = make(map[uint64]chan []byte)
+	}
+	s.nextSubID++
+	id := s.nextSubID
+	s.subs[id] = ch
+	s.subMu.Unlock()
+	return ch, func() {
+		s.subMu.Lock()
+		delete(s.subs, id)
+		s.subMu.Unlock()
 	}
 }
 

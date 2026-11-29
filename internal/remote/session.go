@@ -96,6 +96,11 @@ type Session struct {
 	ringPos          int
 	ringFull         bool
 	inAltScreen      bool
+	bracketedPaste   bool
+	subMu            sync.Mutex
+	subs             map[uint64]chan []byte
+	nextSubID        uint64
+	ptyExecMu        sync.Mutex
 	statsMu          sync.Mutex
 	prevCPU          [7]float64
 	hasPrevCPU       bool
@@ -137,7 +142,6 @@ func (s *Session) appendRing(b []byte) {
 		return
 	}
 	s.ringMu.Lock()
-	defer s.ringMu.Unlock()
 	if s.ringBuf == nil {
 		s.ringBuf = make([]byte, ringBufferLimit)
 	}
@@ -145,7 +149,9 @@ func (s *Session) appendRing(b []byte) {
 		copy(s.ringBuf, b[len(b)-ringBufferLimit:])
 		s.ringPos = 0
 		s.ringFull = true
-		s.updateAltScreenLocked(len(b))
+		s.updateTerminalModesLocked(len(b))
+		s.ringMu.Unlock()
+		s.broadcastOutput(b)
 		return
 	}
 	n := copy(s.ringBuf[s.ringPos:], b)
@@ -153,7 +159,9 @@ func (s *Session) appendRing(b []byte) {
 		copy(s.ringBuf, b[n:])
 		s.ringPos = len(b) - n
 		s.ringFull = true
-		s.updateAltScreenLocked(len(b))
+		s.updateTerminalModesLocked(len(b))
+		s.ringMu.Unlock()
+		s.broadcastOutput(b)
 		return
 	}
 	s.ringPos += n
@@ -161,12 +169,53 @@ func (s *Session) appendRing(b []byte) {
 		s.ringPos = 0
 		s.ringFull = true
 	}
-	s.updateAltScreenLocked(len(b))
+	s.updateTerminalModesLocked(len(b))
+	s.ringMu.Unlock()
+	s.broadcastOutput(b)
+}
+
+func (s *Session) broadcastOutput(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	s.subMu.Lock()
+	if len(s.subs) == 0 {
+		s.subMu.Unlock()
+		return
+	}
+	for _, ch := range s.subs {
+		cp := append([]byte(nil), b...)
+		select {
+		case ch <- cp:
+		default:
+		}
+	}
+	s.subMu.Unlock()
+}
+
+// SubscribeOutput registers a non-blocking subscriber for live raw PTY output bytes.
+func (s *Session) SubscribeOutput() (<-chan []byte, func()) {
+	ch := make(chan []byte, 256)
+	s.subMu.Lock()
+	if s.subs == nil {
+		s.subs = make(map[uint64]chan []byte)
+	}
+	s.nextSubID++
+	id := s.nextSubID
+	s.subs[id] = ch
+	s.subMu.Unlock()
+	cancel := func() {
+		s.subMu.Lock()
+		delete(s.subs, id)
+		s.subMu.Unlock()
+	}
+	return ch, cancel
 }
 
 var (
-	ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
-	altScreenRe  = regexp.MustCompile(`\x1b\[\?(?:[0-9;]*;)?(?:1049|1047|47)(?:;[0-9;]*)?([hl])`)
+	ansiEscapeRe     = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
+	altScreenRe      = regexp.MustCompile(`\x1b\[\?(?:[0-9;]*;)?(?:1049|1047|47)(?:;[0-9;]*)?([hl])`)
+	bracketedPasteRe = regexp.MustCompile(`\x1b\[\?(?:[0-9;]*;)?2004(?:;[0-9;]*)?([hl])`)
 )
 
 func (s *Session) ringTailLocked(window int) []byte {
@@ -191,16 +240,31 @@ func (s *Session) ringTailLocked(window int) []byte {
 	return out
 }
 
-func (s *Session) updateAltScreenLocked(added int) {
+func (s *Session) updateTerminalModesLocked(added int) {
 	tail := s.ringTailLocked(added + 32)
 	if len(tail) == 0 || bytes.IndexByte(tail, 0x1b) < 0 {
 		return
 	}
-	matches := altScreenRe.FindAllSubmatch(tail, -1)
-	if len(matches) > 0 {
+	if matches := altScreenRe.FindAllSubmatch(tail, -1); len(matches) > 0 {
 		last := matches[len(matches)-1][1]
 		s.inAltScreen = len(last) == 1 && last[0] == 'h'
 	}
+	if matches := bracketedPasteRe.FindAllSubmatch(tail, -1); len(matches) > 0 {
+		last := matches[len(matches)-1][1]
+		s.bracketedPaste = len(last) == 1 && last[0] == 'h'
+	}
+}
+
+func (s *Session) isInAltScreen() bool {
+	s.ringMu.Lock()
+	defer s.ringMu.Unlock()
+	return s.inAltScreen
+}
+
+func (s *Session) isBracketedPaste() bool {
+	s.ringMu.Lock()
+	defer s.ringMu.Unlock()
+	return s.bracketedPaste
 }
 
 func (s *Session) snapshotRingLocked() []byte {
@@ -240,9 +304,19 @@ func (s *Session) RecentOutput(maxLines int) string {
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
+func (s *Session) lastPromptLine() string {
+	s.ringMu.Lock()
+	rawBytes := s.snapshotRingLocked()
+	s.ringMu.Unlock()
+	if len(rawBytes) == 0 {
+		return ""
+	}
+	return extractLastNonEmptyLine(cleanPTYText(rawBytes))
+}
+
 // IsPromptIdle reports whether the interactive PTY appears to be sitting idle at a shell prompt
 // (not closed, has a live PTY stdin, not inside an alternate-screen fullscreen TUI, and the last
-// non-empty cleaned line ends like a shell prompt).
+// non-empty cleaned line ends like a shell prompt rather than a continuation or password prompt).
 func (s *Session) IsPromptIdle() bool {
 	if s == nil || s.closed.Load() {
 		return false
@@ -262,37 +336,8 @@ func (s *Session) IsPromptIdle() bool {
 		return false
 	}
 
-	for len(rawBytes) > 0 && !utf8.RuneStart(rawBytes[0]) {
-		rawBytes = rawBytes[1:]
-	}
-	clean := ansiEscapeRe.ReplaceAllString(string(rawBytes), "")
-	clean = strings.ReplaceAll(clean, "\r\n", "\n")
-
-	lines := strings.Split(clean, "\n")
-	var lastLine string
-	for i := len(lines) - 1; i >= 0; i-- {
-		l := strings.TrimRight(lines[i], "\r\x00\x07")
-		if idx := strings.LastIndexByte(l, '\r'); idx >= 0 {
-			l = l[idx+1:]
-		}
-		if strings.TrimSpace(l) != "" {
-			lastLine = l
-			break
-		}
-	}
-	if lastLine == "" {
-		return false
-	}
-	trimmed := strings.TrimSpace(lastLine)
-	if len(trimmed) == 0 || len(trimmed) >= 160 {
-		return false
-	}
-	for _, suffix := range []string{"# ", "$ ", "% ", "❯ ", "➜ ", "> "} {
-		if strings.HasSuffix(lastLine, suffix) {
-			return true
-		}
-	}
-	return strings.HasSuffix(trimmed, "#") || strings.HasSuffix(trimmed, "$")
+	lastLine := extractLastNonEmptyLine(cleanPTYText(rawBytes))
+	return looksLikeInteractivePromptLine(lastLine, "")
 }
 
 func hostAddress(host string, port int) (string, error) {

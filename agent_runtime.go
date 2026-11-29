@@ -20,6 +20,7 @@ import (
 
 	"github.com/haoch1/Shell/internal/agentbridge"
 	"github.com/haoch1/Shell/internal/local"
+	"github.com/haoch1/Shell/internal/localpty"
 	"github.com/haoch1/Shell/internal/remote"
 	"github.com/haoch1/Shell/internal/security"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -1553,6 +1554,10 @@ func elapsedMs(start time.Time) *int64 {
 }
 
 func (a *App) CallTool(ctx context.Context, source, clientName, toolName string, args map[string]any) agentbridge.ToolCallOutcome {
+	return a.callToolWithProgress(ctx, source, clientName, toolName, args, nil)
+}
+
+func (a *App) callToolWithProgress(ctx context.Context, source, clientName, toolName string, args map[string]any, onProgress func(preview string)) agentbridge.ToolCallOutcome {
 	t0 := time.Now()
 	cfg := a.getCachedAgentConfig()
 
@@ -1699,6 +1704,9 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		if mode == "" {
 			mode = "silent"
 		}
+		if source == "builtin-ai" {
+			mode = "visible"
+		}
 		reused := false
 		if existingEntry != nil && (mode != "visible" || existingGUI) {
 			sid = existingID
@@ -1766,48 +1774,82 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 						return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝执行命令：" + cmd, IsError: true, Risk: eval.Risk, Decision: decLabel})
 					}
 				}
-				timeoutSec := intArg(args, "timeoutSec", 30)
+				timeoutSec := intArg(args, "timeoutSec", 45)
 				if timeoutSec < 3 || timeoutSec > 120 {
-					timeoutSec = 30
-				}
-				mirrorLocal := source == "builtin-ai"
-				if mirrorLocal {
-					a.mirrorToTerminal(reqSID, localEntry, mirrorCommandLine("AI", cmd, cfg.Redaction))
+					timeoutSec = 45
 				}
 				execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 				defer cancel()
 				remoteStart := time.Now()
-				stdout, stderr, exitCode, durMs, execErr := local.RunLocalShellCommand(
-					execCtx,
-					localEntry.localShell.Command,
-					localEntry.localShell.ID,
-					localEntry.localShell.Args,
-					localEntry.localCwd,
-					cmd,
+				var (
+					stdout       string
+					stderr       string
+					exitCode     int
+					durMs        int64
+					interactive  bool
+					stillRunning bool
+					execErr      error
 				)
+				useInteractive := source == "builtin-ai" || cfg.ExecMode == "visible"
+				if useInteractive {
+					var chunkFn func(string)
+					if onProgress != nil {
+						chunkFn = func(preview string) {
+							onProgress(security.Redact(preview, cfg.Redaction).Text)
+						}
+					}
+					ptyRes, ptyErr := localEntry.localPTY.ExecInPTY(execCtx, cmd, 256<<10, chunkFn)
+					if ptyErr == nil {
+						stdout = ptyRes.Output
+						exitCode = ptyRes.ExitCode
+						durMs = ptyRes.DurationMs
+						interactive = true
+						stillRunning = ptyRes.StillRunning
+					} else if !errors.Is(ptyErr, localpty.ErrPTYBusy) {
+						execErr = ptyErr
+						stdout = ptyRes.Output
+						exitCode = ptyRes.ExitCode
+						durMs = ptyRes.DurationMs
+					} else {
+						useInteractive = false
+					}
+				}
+				if !useInteractive {
+					// Fallback for busy/TUI terminals: run quietly without dumping raw text onto active TUI.
+					stdout, stderr, exitCode, durMs, execErr = local.RunLocalShellCommand(
+						execCtx,
+						localEntry.localShell.Command,
+						localEntry.localShell.ID,
+						localEntry.localShell.Args,
+						localEntry.localCwd,
+						cmd,
+					)
+				}
 				audit.Phases.RemoteMs = elapsedMs(remoteStart)
 				rOut := security.Redact(stdout, cfg.Redaction)
 				rErr := security.Redact(stderr, cfg.Redaction)
-				if mirrorLocal {
-					a.mirrorToTerminal(reqSID, localEntry, mirrorCommandResult(rOut.Text, rErr.Text, exitCode, durMs, execErr, cfg.Redaction))
-				}
 				totalRedacted := rOut.Count + rErr.Count
-				if execErr != nil && exitCode < 0 {
+				if execErr != nil && exitCode < 0 && !stillRunning {
 					return finish(agentbridge.ToolCallOutcome{Text: execErr.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
 				}
 				payload := map[string]any{
 					"sessionId":     reqSID,
+					"interactive":   interactive,
 					"exitCode":      exitCode,
 					"durationMs":    durMs,
 					"stdout":        rOut.Text,
 					"stderr":        rErr.Text,
 					"redactedCount": totalRedacted,
 				}
+				if stillRunning {
+					payload["stillRunning"] = true
+					payload["note"] = "命令仍在交互终端中运行或等待用户键入确认/密码，请提示用户在左侧终端查看并交互。"
+				}
 				return finish(agentbridge.ToolCallOutcome{Text: mustJSONText(payload), Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
 			}
 		}
 		sessionStart := time.Now()
-		sid, entry, isGUI, err := a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, false)
+		sid, entry, isGUI, err := a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, source == "builtin-ai")
 		audit.Phases.SessionMs = elapsedMs(sessionStart)
 		if err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
@@ -1832,38 +1874,82 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝执行命令：" + cmd, IsError: true, Risk: eval.Risk, Decision: decLabel})
 			}
 		}
-		timeoutSec := intArg(args, "timeoutSec", 30)
+		timeoutSec := intArg(args, "timeoutSec", 45)
 		if timeoutSec < 3 || timeoutSec > 120 {
-			timeoutSec = 30
-		}
-		label := agentMirrorLabel(source, clientName, cfg.ExecMode, isGUI)
-		if label != "" {
-			a.mirrorToTerminal(sid, entry, mirrorCommandLine(label, cmd, cfg.Redaction))
+			timeoutSec = 45
 		}
 		execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 		defer cancel()
 		remoteStart := time.Now()
-		res, execErr := entry.session.ExecDetailed(execCtx, cmd, 256<<10)
+		var (
+			res          remote.ExecResult
+			interactive  bool
+			stillRunning bool
+			execErr      error
+		)
+		useInteractive := isGUI && (source == "builtin-ai" || cfg.ExecMode == "visible") && entry.session != nil
+		if useInteractive {
+			var chunkFn func(string)
+			if onProgress != nil {
+				chunkFn = func(preview string) {
+					onProgress(security.Redact(preview, cfg.Redaction).Text)
+				}
+			}
+			ptyRes, ptyErr := entry.session.ExecInPTY(execCtx, cmd, 256<<10, chunkFn)
+			if ptyErr == nil {
+				res = remote.ExecResult{
+					Stdout:     ptyRes.Output,
+					ExitCode:   ptyRes.ExitCode,
+					DurationMs: ptyRes.DurationMs,
+				}
+				interactive = true
+				stillRunning = ptyRes.StillRunning
+			} else if !errors.Is(ptyErr, remote.ErrPTYBusy) {
+				execErr = ptyErr
+				res = remote.ExecResult{
+					Stdout:     ptyRes.Output,
+					ExitCode:   ptyRes.ExitCode,
+					DurationMs: ptyRes.DurationMs,
+				}
+			} else {
+				useInteractive = false
+			}
+		}
+		if !useInteractive {
+			label := agentMirrorLabel(source, clientName, cfg.ExecMode, isGUI)
+			canMirror := label != "" && entry.session != nil && entry.session.IsPromptIdle()
+			if canMirror {
+				a.mirrorToTerminal(sid, entry, mirrorCommandLine(label, cmd, cfg.Redaction))
+			}
+			res, execErr = entry.session.ExecDetailed(execCtx, cmd, 256<<10)
+			if canMirror {
+				rOutTmp := security.Redact(res.Stdout, cfg.Redaction)
+				rErrTmp := security.Redact(res.Stderr, cfg.Redaction)
+				dur := res.DurationMs
+				if execErr != nil && dur == 0 && audit.Phases.RemoteMs != nil {
+					dur = *audit.Phases.RemoteMs
+				}
+				a.mirrorToTerminal(sid, entry, mirrorCommandResult(rOutTmp.Text, rErrTmp.Text, res.ExitCode, dur, execErr, cfg.Redaction))
+			}
+		}
 		audit.Phases.RemoteMs = elapsedMs(remoteStart)
 		rOut := security.Redact(res.Stdout, cfg.Redaction)
 		rErr := security.Redact(res.Stderr, cfg.Redaction)
-		if label != "" {
-			duration := res.DurationMs
-			if execErr != nil && duration == 0 {
-				duration = *audit.Phases.RemoteMs
-			}
-			a.mirrorToTerminal(sid, entry, mirrorCommandResult(rOut.Text, rErr.Text, res.ExitCode, duration, execErr, cfg.Redaction))
-		}
 		totalRedacted := rOut.Count + rErr.Count
 		payload := map[string]any{
 			"sessionId":     sid,
+			"interactive":   interactive,
 			"exitCode":      res.ExitCode,
 			"durationMs":    res.DurationMs,
 			"stdout":        rOut.Text,
 			"stderr":        rErr.Text,
 			"redactedCount": totalRedacted,
 		}
-		if execErr != nil && res.ExitCode < 0 {
+		if stillRunning {
+			payload["stillRunning"] = true
+			payload["note"] = "命令仍在交互终端中运行或等待用户键入确认/密码，请提示用户在左侧终端查看并交互。"
+		}
+		if execErr != nil && res.ExitCode < 0 && !stillRunning {
 			return finish(agentbridge.ToolCallOutcome{Text: execErr.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
 		}
 		return finish(agentbridge.ToolCallOutcome{Text: mustJSONText(payload), Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
@@ -2181,7 +2267,7 @@ func (a *App) RunAIAgent(sessionID, goal string, history []local.AgentTurn) (str
 		}
 		desc := t.Description
 		if isLocal && t.Name == "shell_exec" {
-			desc = fmt.Sprintf("Execute a command in the current local Windows shell (%s) silently without opening a console window, or pass host to run on a saved SSH host. Output is automatically redacted.", localShellName)
+			desc = fmt.Sprintf("Execute a command interactively in the live local Windows terminal (%s) so the user watches real-time output, or pass host to run on a saved SSH host. Output is automatically redacted.", localShellName)
 		}
 		defs = append(defs, local.ToolDefinition{
 			Name:        t.Name,
@@ -2204,7 +2290,17 @@ func (a *App) RunAIAgent(sessionID, goal string, history []local.AgentTurn) (str
 					args["sessionId"] = sessionID
 				}
 			}
-			out := a.CallTool(callCtx, "builtin-ai", "Shell AI Agent", toolName, args)
+			var progressFn func(string)
+			if a.ctx != nil && toolName == "shell_exec" {
+				progressFn = func(preview string) {
+					runtime.EventsEmit(a.ctx, "ai:agent_step", local.AgentStepEvent{
+						Kind:   "tool_output",
+						Tool:   toolName,
+						Output: preview,
+					})
+				}
+			}
+			out := a.callToolWithProgress(callCtx, "builtin-ai", "Shell AI Agent", toolName, args, progressFn)
 			if out.IsError {
 				return "", out.Risk, out.Decision, out.RedactedCount, errors.New(out.Text)
 			}

@@ -84,8 +84,8 @@ func trimAgentHistory(history []AgentTurn, maxTurns, maxBytes int) []AgentTurn {
 
 func buildAgentSystemPrompt(hostLabel string) string {
 	sysPrompt := "你是运行在 Shell 终端客户端内的直连式运维与排障助手。" +
-		"用户期望你直接动手完成排查或任务，不要让用户自己去复制粘贴命令执行。" +
-		"只读排查请尽量合并为 1 条简洁命令一次查清，减少无谓轮次，快速给出结论。" +
+		"当存在已打开的交互终端时，`shell_exec` 会直接将命令发送到当前活动的交互终端实时执行——用户在左侧终端可同步看到彩色流式输出、实时进度，也可直接键入密码、`Y/n` 确认或 `Ctrl+C`，因此无需再用 `shell_send_terminal` 重复粘贴命令。" +
+		"只读排查请尽量合并为 1 条简洁、直观、易读的命令一次查清，减少无谓轮次；如果返回 `stillRunning: true`（例如仍在运行监控命令或等待用户在终端输入密码/确认），请立即停止继续下发命令并明确提示用户在左侧终端查看并操作。" +
 		"如果用户问的是纯知识问答或与主机无关的问题，无需调用工具，直接简洁回答。" +
 		"所有工具输出都已自动脱敏（[REDACTED:...]），切勿尝试绕过安全策略；修改或高危操作会自动弹出确认，变更前请明确最小影响范围。" +
 		"当目标是本机 Windows 终端时，请严格使用对应本机 Shell 语法（PowerShell/CMD/Git Bash/WSL）执行。" +
@@ -93,7 +93,7 @@ func buildAgentSystemPrompt(hostLabel string) string {
 	if hostLabel != "" {
 		sysPrompt += "\n当前活动目标：" + hostLabel
 	} else {
-		sysPrompt += "\n当前未连接活动会话。如果是纯问答请直接回答；若用户指定了已保存主机，可调用 shell_list_hosts 查询或直接传 host 给 shell_exec 自动连接执行。"
+		sysPrompt += "\n当前未连接活动会话。如果是纯问答请直接回答；若用户指定了已保存主机，可先调用 `shell_connect` 打开可视终端或直接传 `host` 给 `shell_exec` 自动连接执行。"
 	}
 	return sysPrompt
 }

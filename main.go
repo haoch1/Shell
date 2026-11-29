@@ -72,6 +72,17 @@ func main() {
 		fmt.Println("Shell", appVersion)
 		return
 	}
+
+	isAutoStart := hasFlag("--autostart")
+	isUpdatedRelaunch := hasFlag("--updated-cleanup")
+	instanceLock, isPrimary, _ := acquireSingleInstance(defaultSingleInstanceScope(), !isAutoStart, isUpdatedRelaunch)
+	if !isPrimary {
+		os.Exit(0)
+	}
+	if instanceLock != nil {
+		defer instanceLock.Close()
+	}
+
 	cleanupPreviousExecutable()
 
 	assets, err := fs.Sub(embedded, "frontend/dist")
@@ -86,7 +97,6 @@ func main() {
 	if st.WindowMaximised {
 		startState = options.Maximised
 	}
-	isAutoStart := hasFlag("--autostart")
 
 	wvDataDir := ""
 	if dir, err := local.WebViewCacheDir(); err == nil {
@@ -94,6 +104,7 @@ func main() {
 	}
 
 	app := newApp()
+	app.singleInstance = instanceLock
 	err = wails.Run(&options.App{
 		Title:            "Shell",
 		Width:            st.WindowWidth,

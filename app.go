@@ -51,6 +51,7 @@ type App struct {
 	bridge           *agentbridge.Server
 	ws               *termWSServer
 	tray             *systemTray
+	singleInstance   *singleInstanceLock
 	quitting         atomic.Bool
 	uninstalling     atomic.Bool
 	aiCancel         context.CancelFunc
@@ -133,6 +134,11 @@ func (a *App) startup(ctx context.Context) {
 		a.ws = ws
 	}
 	a.tray = startSystemTray(a)
+	if a.singleInstance != nil {
+		a.singleInstance.SetHandler(func() {
+			a.ShowMainWindow()
+		})
+	}
 	go func() {
 		if err := local.EnsureDefaultAutoStart(); err == nil {
 			a.invalidateSettingsCache()
@@ -285,6 +291,9 @@ func (a *App) ToggleCloseToTray() {
 }
 
 func (a *App) stopRuntimeServices(clearBridge bool) {
+	if a.singleInstance != nil {
+		a.singleInstance.Close()
+	}
 	if a.tray != nil {
 		a.tray.Stop()
 	}

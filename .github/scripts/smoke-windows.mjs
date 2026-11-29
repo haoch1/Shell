@@ -1211,28 +1211,40 @@ async function verifyFrontendUI() {
 
     const termWidthBefore = await evaluate("Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0)");
     await click('#sftpBtn');
-    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4 && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none'"), 'SFTP floating overlay drawer settled');
+    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4 && document.querySelector('.right-drawer-shell')?.classList.contains('phase-open') && !document.querySelector('.right-drawer-shell').getAnimations().length"), 'SFTP docked adaptive drawer settled');
     const sftpProCheck = await evaluate(`(() => {
       const shell = document.querySelector('.right-drawer-shell');
+      const stage = document.querySelector('.stage-wrap');
       const term = document.querySelector('.terminal-stage');
+      const shellRect = shell?.getBoundingClientRect();
+      const termRect = term?.getBoundingClientRect();
+      const stageRect = stage?.getBoundingClientRect();
       return {
         hasResizeHandle: !!document.querySelector('.right-drawer-resize-handle'),
         hasBookmarksBtn: !!document.querySelector('#filesPane button[aria-label="目录书签"]'),
         hasSortSelect: !!document.querySelector('#filesPane button[aria-label="排序方式"]'),
         hasFooter: !!document.querySelector('#filesPane .sftp-footer'),
         drawerPos: shell ? getComputedStyle(shell).position : '',
-        drawerWidth: Math.round(shell?.getBoundingClientRect().width || 0),
-        termWidthAfter: Math.round(term?.getBoundingClientRect().width || 0),
+        drawerWidth: Math.round(shellRect?.width || 0),
+        drawerLeft: Math.round(shellRect?.left || 0),
+        termWidthAfter: Math.round(termRect?.width || 0),
+        termRight: Math.round(termRect?.right || 0),
+        stageWidth: Math.round(stageRect?.width || 0),
       };
     })()`);
     assert.deepEqual(
       { hasResizeHandle: sftpProCheck.hasResizeHandle, hasBookmarksBtn: sftpProCheck.hasBookmarksBtn, hasSortSelect: sftpProCheck.hasSortSelect, hasFooter: sftpProCheck.hasFooter },
       { hasResizeHandle: false, hasBookmarksBtn: true, hasSortSelect: true, hasFooter: true },
-      'Expected overlay SFTP drawer without resize handle',
+      'Expected docked adaptive SFTP drawer without resize handle',
     );
-    assert.equal(sftpProCheck.drawerPos, 'absolute', 'Expected floating overlay right drawer positioning, got ' + sftpProCheck.drawerPos);
-    assert.ok(sftpProCheck.drawerWidth > 0 && sftpProCheck.drawerWidth < 400, 'Expected a slimmer SFTP drawer at 1280px, got ' + sftpProCheck.drawerWidth);
-    assert.equal(sftpProCheck.termWidthAfter, termWidthBefore, 'Expected opening right overlay drawer never to narrow .terminal-stage (' + termWidthBefore + 'px -> ' + sftpProCheck.termWidthAfter + 'px)');
+    assert.equal(sftpProCheck.drawerPos, 'relative', 'Expected docked in-flow right drawer positioning when settled, got ' + sftpProCheck.drawerPos);
+    assert.ok(sftpProCheck.drawerWidth > 0 && sftpProCheck.drawerWidth <= 400, 'Expected responsive SFTP drawer at 1280px, got ' + sftpProCheck.drawerWidth);
+    assert.ok(
+      sftpProCheck.termWidthAfter < termWidthBefore &&
+        Math.abs((sftpProCheck.termWidthAfter + sftpProCheck.drawerWidth) - sftpProCheck.stageWidth) <= 1 &&
+        Math.abs(sftpProCheck.termRight - sftpProCheck.drawerLeft) <= 1,
+      'Expected docked SFTP drawer to adaptively narrow .terminal-stage alongside drawer: ' + JSON.stringify({ termWidthBefore, ...sftpProCheck }),
+    );
     await shot('04-Terminal-SFTP-Light');
 
     // Exercise SFTP bookmarks popover
@@ -1332,7 +1344,7 @@ async function verifyFrontendUI() {
 
     // Measure each open tool through a live resize; restore the screenshot viewport last.
     async function measureDrawer(label) {
-      await until(() => evaluate(`document.querySelector('.right-drawer')?.getAttribute('aria-label') === ${JSON.stringify(label)}`), label);
+      await until(() => evaluate(`document.querySelector('.right-drawer')?.getAttribute('aria-label') === ${JSON.stringify(label)} && document.querySelector('.right-drawer-shell')?.classList.contains('phase-open') && ['.sidebar', '.right-drawer-shell'].every(s => !document.querySelector(s).getAnimations().length)`), label);
       const widths = [];
       for (const width of [880, 1920, 1280]) {
         await call('Emulation.setDeviceMetricsOverride', { width, height: 820, deviceScaleFactor: 2, mobile: false });
@@ -1343,13 +1355,16 @@ async function verifyFrontendUI() {
           const panel = bounds('.right-drawer');
           const stage = bounds('.stage-wrap');
           const terminal = bounds('.terminal-stage');
-          return { width: shell.width, panelWidth: panel.width, right: shell.right, stageRight: stage.right,
-            stageWidth: stage.width, terminalWidth: terminal.width };
+          return { width: shell.width, panelWidth: panel.width, left: shell.left, right: shell.right, stageRight: stage.right,
+            stageWidth: stage.width, terminalWidth: terminal.width, terminalRight: terminal.right,
+            pos: getComputedStyle(document.querySelector('.right-drawer-shell')).position };
         })()`);
         const context = label + ' at ' + width + 'px: ' + JSON.stringify(layout);
+        assert.equal(layout.pos, 'relative', context);
         assert.ok(layout.width > 0 && Math.abs(layout.panelWidth - layout.width) <= 1, context);
-        assert.equal(layout.right, layout.stageRight, context);
-        assert.equal(layout.terminalWidth, layout.stageWidth, context);
+        assert.ok(Math.abs(layout.right - layout.stageRight) <= 1, context);
+        assert.ok(Math.abs(layout.terminalRight - layout.left) <= 1, context);
+        assert.ok(Math.abs((layout.terminalWidth + layout.width) - layout.stageWidth) <= 1, context);
         widths.push(layout.width);
         if (label === 'SFTP 远程文件' && width === 880) {
           const clipped = await evaluate(`(() => {
@@ -1374,18 +1389,19 @@ async function verifyFrontendUI() {
           await click('button[aria-label="搜索终端"]');
           await until(() => evaluate(`(() => {
             const pill = document.querySelector('.term-search-pill')?.getBoundingClientRect();
-            const stage = document.querySelector('.stage-wrap').getBoundingClientRect();
+            const terminal = document.querySelector('.terminal-stage').getBoundingClientRect();
             const drawer = document.querySelector('.right-drawer-shell').getBoundingClientRect();
-            return pill && pill.left >= stage.left && pill.right <= drawer.left;
+            return pill && pill.left >= terminal.left && pill.right <= drawer.left && pill.right <= terminal.right;
           })()`), 'terminal search visible beside the narrow panel');
           await click('.term-search-pill button[title="关闭 (Esc)"]');
+          await until(() => evaluate("!document.querySelector('.term-search-pill')"), 'closed narrow terminal search');
         }
       }
       return widths;
     }
     const sftpWidths = await measureDrawer('SFTP 远程文件');
     const [narrow, wide, normal] = sftpWidths;
-    assert.ok(narrow < normal && normal < wide && wide < 400, 'Expected responsive SFTP drawer widths, got ' + JSON.stringify(sftpWidths));
+    assert.ok(narrow < normal && normal < wide && wide <= 400 && wide >= 384, 'Expected responsive SFTP drawer widths, got ' + JSON.stringify(sftpWidths));
     console.log('[Drawers] SFTP widths at 880/1280/1920px: ' + [narrow, normal, wide].join('/'));
     await click('#tunnelsBtn');
     assert.deepEqual(await measureDrawer('端口转发管理'), sftpWidths);
@@ -1393,13 +1409,55 @@ async function verifyFrontendUI() {
 
     await click('#snippetsBtn');
     assert.deepEqual(await measureDrawer('快捷命令片段'), sftpWidths);
+
+    // Interactive check: snippets empty search state + clear + Escape closes new-snippet modal
+    await evaluate(`(() => {
+      const inp = document.querySelector('.right-drawer input[aria-label="搜索命令片段"]');
+      if (!inp) return;
+      const setVal = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+      setVal.call(inp, '__no_match_snippet__');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await until(() => evaluate("(document.querySelector('.snippets-empty')?.textContent || '').includes('未找到匹配的命令片段')"), 'snippets empty search state');
+    await click('.right-drawer button[aria-label="清空搜索"]');
+    await until(() => evaluate("!document.querySelector('.snippets-empty') && document.querySelectorAll('.right-drawer .soft-card').length >= 1"), 'cleared snippets search');
+    await click('.right-drawer button[aria-label="新建片段"]');
+    await until(() => evaluate("!!document.querySelector('#snippetEditDialog')"), 'opened snippet edit modal');
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
+    await until(() => evaluate("!document.querySelector('#snippetEditDialog')"), 'Escape dismissed snippet edit modal');
+
     await click('#snippetsBtn');
-    await until(() => evaluate("!document.querySelector('.right-drawer-shell.is-open') && !document.querySelector('.right-drawer')"), 'smooth slide-out and unmount of floating right drawer');
+    await until(() => evaluate("!document.querySelector('.right-drawer-shell.is-open') && !document.querySelector('.right-drawer')"), 'smooth slide-out and unmount of right drawer');
     assert.equal(
       await evaluate("Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0)"),
       termWidthBefore,
-      'Expected closing overlay drawer to leave .terminal-stage width untouched',
+      'Expected closing docked drawer to restore full .terminal-stage width',
     );
+
+    // Interactive check: sidebar collapse/expand preserves .sidebar-inner width without crushing controls
+    const sidebarInnerBefore = await evaluate("Math.round(document.querySelector('.sidebar-inner')?.getBoundingClientRect().width || 0)");
+    await click('#toggleSidebar');
+    await until(() => evaluate("document.querySelector('.sidebar')?.classList.contains('collapsed') && !document.querySelector('.sidebar').getAnimations().length"), 'collapsed sidebar settled');
+    const sidebarAudit = await evaluate(`(() => ({
+      innerWidth: Math.round(document.querySelector('.sidebar-inner')?.getBoundingClientRect().width || 0),
+      termWidth: Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0),
+    }))()`);
+    assert.equal(sidebarAudit.innerWidth, sidebarInnerBefore, 'Expected .sidebar-inner width never crushed while collapsed');
+    assert.ok(sidebarAudit.termWidth > termWidthBefore, 'Expected collapsing sidebar to expand .terminal-stage');
+    await click('#toggleSidebar');
+    await until(() => evaluate("!document.querySelector('.sidebar')?.classList.contains('collapsed') && !document.querySelector('.sidebar').getAnimations().length"), 'expanded sidebar settled');
+    assert.equal(
+      await evaluate("Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0)"),
+      termWidthBefore,
+      'Expected restoring sidebar to return .terminal-stage width cleanly',
+    );
+
+    // Interactive check: TerminalSearchBar Escape dismisses pill and returns focus to xterm
+    await click('button[aria-label="搜索终端"]');
+    await until(() => evaluate("document.activeElement === document.querySelector('.term-search-pill input')"), 'focused terminal search input');
+    await evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
+    await until(() => evaluate("!document.querySelector('.term-search-pill')"), 'Escape closed terminal search pill');
+    await until(() => evaluate("Boolean(document.activeElement?.closest('.pane-xterm-host'))"), 'closing terminal search restored focus to xterm');
 
     // Universal Importer Modal (accessed via split New Host dropdown menu)
     await click('#addHostMenuBtn');
@@ -1463,6 +1521,11 @@ async function verifyFrontendUI() {
     const phantomTooltipCount = await evaluate("document.querySelectorAll('.ui-tooltip-content').length");
     assert.equal(phantomTooltipCount, 0, 'Expected zero phantom .ui-tooltip-content floating above #settingsDialog backdrop, got ' + phantomTooltipCount);
     await shot('07-Settings-Light');
+
+    // Interactive check: Ctrl+N must NOT open #connectDialog behind an active modal (#settingsDialog)
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, cancelable: true, bubbles: true }))");
+    await sleep(60);
+    assert.equal(await evaluate("!!document.querySelector('#connectDialog')"), false, 'Global shortcuts must not leak through open modals');
 
     await evaluate(`document.querySelector('.settings-nav-btn:nth-child(2)').click()`);
     await until(() => evaluate("!!document.querySelector('#settingsDialog .pref-group > .pref-select-header input[aria-label=\"全选主机指纹\"]')"), 'known_hosts select header');
@@ -2563,7 +2626,7 @@ async function verifyFrontendUI() {
 
     // Verify Snippets Drawer uses the unified search-box-sm in the dark theme.
     await click('#snippetsBtn');
-    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && getComputedStyle(document.querySelector('.right-drawer-shell')).transform === 'none'"), 'snippets drawer with search-box-sm and settled overlay');
+    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && document.querySelector('.right-drawer-shell')?.classList.contains('phase-open') && !document.querySelector('.right-drawer-shell').getAnimations().length"), 'snippets drawer with search-box-sm and settled docked phase');
     await sleep(160);
     await shot('49-Snippets-Drawer-Dark');
     await click('#snippetsBtn');

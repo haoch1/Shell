@@ -99,7 +99,8 @@ export async function verifyAIState({ call, evaluate, until, click, shot }) {
   await click('.host-row[data-profile-id="p1"]');
   await wait('first fixture session', () => document.querySelector('.xterm-screen') && !document.querySelector('#sftpBtn').disabled);
   await click('#aiOpen');
-  await wait('AI on first session', () => document.querySelector('.ai-target-text')?.textContent.includes('Tokyo Production') &&
+  await wait('AI on first session', () => document.querySelector('#aiDrawer')?.getAttribute('data-session-name')?.includes('Tokyo Production') &&
+    !document.querySelector('.ai-target-bar') &&
     !!document.querySelector('#aiPromptInput'));
   await wait('inline model and permission selectors', () =>
     document.querySelector('#aiModelSelect')?.textContent.includes('gpt-4.1-mini') &&
@@ -157,7 +158,7 @@ export async function verifyAIState({ call, evaluate, until, click, shot }) {
     };
   });
   assert.ok(policy.selected?.includes('自动放行'), 'Menu should show the saved trusted policy: ' + JSON.stringify(policy));
-  assert.equal(policy.fullAutoEnabled, false);
+  assert.equal(policy.fullAutoEnabled, true);
   assert.equal(policy.writes, 0);
   assert.equal(policy.settings, false);
   await click(readonlyOption);
@@ -172,7 +173,7 @@ export async function verifyAIState({ call, evaluate, until, click, shot }) {
   await wait('pending first fixture question', () => !!window.aiStateFixture.finishFirst);
   await fill('#aiPromptInput', 'unsent first draft');
   await click('.host-row[data-profile-id="p2"]');
-  await wait('AI follows second fixture session', () => document.querySelector('.ai-target-text')?.textContent.includes('SG - AWS'));
+  await wait('AI follows second fixture session', () => document.querySelector('#aiDrawer')?.getAttribute('data-session-name')?.includes('SG - AWS'));
   assert.deepEqual(await page(() => [document.querySelector('#aiPromptInput').value,
     document.querySelectorAll('.ai-msg-user,.ai-msg-assistant').length,
     document.querySelector('#aiSubmitBtn').disabled,

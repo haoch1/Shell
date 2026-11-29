@@ -81,7 +81,13 @@ $standaloneExe = Join-Path $releaseDir "Shell-Windows-x64.exe"
 $zipFile = Join-Path $releaseDir "Shell-Windows-x64.zip"
 Copy-Item -LiteralPath $app -Destination $standaloneExe -Force
 if (Test-Path $zipFile) { Remove-Item -LiteralPath $zipFile -Force }
-[IO.Compression.ZipFile]::CreateFromDirectory($package, $zipFile, [IO.Compression.CompressionLevel]::SmallestSize, $false)
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$compressionLevel = if ([Enum]::IsDefined([IO.Compression.CompressionLevel], 'SmallestSize')) {
+    [Enum]::Parse([IO.Compression.CompressionLevel], 'SmallestSize')
+} else {
+    [IO.Compression.CompressionLevel]::Optimal
+}
+[IO.Compression.ZipFile]::CreateFromDirectory($package, $zipFile, $compressionLevel, $false)
 
 $exeHash = (Get-FileHash -LiteralPath $standaloneExe -Algorithm SHA256).Hash.ToLowerInvariant()
 $zipHash = (Get-FileHash -LiteralPath $zipFile -Algorithm SHA256).Hash.ToLowerInvariant()

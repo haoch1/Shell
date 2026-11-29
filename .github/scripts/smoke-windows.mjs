@@ -98,6 +98,44 @@ async function verifyNativeBinary() {
     assert.ok(existsSync(path.join(store, 'runtime', 'bridge.json')), 'Expected runtime/bridge.json');
     assert.ok(existsSync(path.join(store, 'cache', 'WebView2')), 'Expected cache/WebView2/');
 
+    // Verify single-instance enforcement: minimize primary window, launch second Shell.exe,
+    // verify duplicate exits 0 promptly and wakes + restores the existing primary window.
+    await execFileAsync('powershell.exe', [
+      '-NoProfile',
+      '-Command',
+      `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WinMin { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h); }'; $p = Get-Process -Id ${client.pid} -ErrorAction Stop; $null = [WinMin]::ShowWindow($p.MainWindowHandle, 6); Start-Sleep -Milliseconds 150; if (-not [WinMin]::IsIconic($p.MainWindowHandle)) { throw 'Window failed to minimize before duplicate launch check' }`,
+    ]);
+    const duplicate = spawn(exePath, [], { env });
+    const dupExited = once(duplicate, 'exit');
+    try {
+      const [dupCode] = await Promise.race([
+        dupExited,
+        sleep(6000, null, { ref: false }).then(() => {
+          throw new Error('Second Shell.exe instance did not exit under single-instance lock');
+        }),
+      ]);
+      assert.equal(dupCode, 0, 'Expected duplicate Shell.exe launch to exit cleanly with code 0');
+    } finally {
+      if (duplicate.exitCode === null) duplicate.kill();
+    }
+    assert.equal(client.exitCode, null, 'Primary Shell.exe should stay running when second launch exits');
+    let restored = false;
+    const restoreDeadline = Date.now() + 4000;
+    while (Date.now() < restoreDeadline) {
+      const { stdout: restOut } = await execFileAsync('powershell.exe', [
+        '-NoProfile',
+        '-Command',
+        `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WinCheck { [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); }'; $p = Get-Process -Id ${client.pid} -ErrorAction SilentlyContinue; if ($p -and $p.MainWindowHandle -ne 0 -and -not [WinCheck]::IsIconic($p.MainWindowHandle) -and [WinCheck]::IsWindowVisible($p.MainWindowHandle)) { 'RESTORED' } else { 'WAITING' }`,
+      ]);
+      if (restOut.trim() === 'RESTORED') {
+        restored = true;
+        break;
+      }
+      await sleep(100);
+    }
+    assert.ok(restored, 'Expected duplicate launch to restore minimized primary Shell.exe window');
+    console.log('[Stage 1] Verified single-instance guard blocked second Shell.exe and restored existing window.');
+
     // Send WM_CLOSE cleanly via MainWindow and verify exit code 0
     await execFileAsync('powershell.exe', [
       '-NoProfile',
@@ -1229,14 +1267,20 @@ async function verifyFrontendUI() {
     await until(() => evaluate("!document.querySelector('.telemetry-popover')"), 'closed telemetry popover');
 
     await click('#sftpBtn');
-    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4"), 'SFTP drawer files');
+    await until(() => evaluate("document.querySelectorAll('.sftp-row').length >= 4 && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'SFTP drawer files and settled width');
     const sftpProCheck = await evaluate(`(() => ({
-      hasResizeHandle: !!document.querySelector('#filesPane .sftp-resize-handle'),
+      hasResizeHandle: !!document.querySelector('.right-drawer-shell .right-drawer-resize-handle'),
       hasBookmarksBtn: !!document.querySelector('#filesPane button[aria-label="目录书签"]'),
       hasSortSelect: !!document.querySelector('#filesPane button[aria-label="排序方式"]'),
       hasFooter: !!document.querySelector('#filesPane .sftp-footer'),
+      drawerWidth: Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0),
     }))()`);
-    assert.deepEqual(sftpProCheck, { hasResizeHandle: true, hasBookmarksBtn: true, hasSortSelect: true, hasFooter: true }, 'Expected upgraded SFTP drawer chrome');
+    assert.deepEqual(
+      { hasResizeHandle: sftpProCheck.hasResizeHandle, hasBookmarksBtn: sftpProCheck.hasBookmarksBtn, hasSortSelect: sftpProCheck.hasSortSelect, hasFooter: sftpProCheck.hasFooter },
+      { hasResizeHandle: true, hasBookmarksBtn: true, hasSortSelect: true, hasFooter: true },
+      'Expected upgraded SFTP drawer chrome',
+    );
+    assert.equal(sftpProCheck.drawerWidth, 400, 'Expected unified default right-drawer width 400px for SFTP, got ' + sftpProCheck.drawerWidth);
     await shot('04-Terminal-SFTP-Light');
 
     // Exercise SFTP bookmarks popover
@@ -1334,27 +1378,35 @@ async function verifyFrontendUI() {
     await click('#filesPane button[aria-label="主目录"]');
     await verifyLargeDirectory(evaluate, until, { click });
 
-    // Tunnels Drawer
+    // Tunnels Drawer (shares exact unified width 400px)
     await click('#tunnelsBtn');
-    await sleep(250);
+    await sleep(260);
+    const tunnelsWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
+    assert.equal(tunnelsWidth, 400, 'Expected Tunnels drawer to match unified 400px width, got ' + tunnelsWidth);
     await shot('05-Terminal-Tunnels');
 
-    // AI Drawer starts with an empty thread and keeps the target and composer available.
+    // AI Drawer starts without top .ai-target-bar strip and uses the unified .ai-composer-card.
     await click('#aiOpen');
-    await until(() => evaluate("!!document.querySelector('#aiDrawer')"), 'AI drawer');
+    await until(() => evaluate("!!document.querySelector('#aiDrawer') && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'AI drawer and settled width');
     const aiEmptyAudit = await evaluate(`(() => {
-      const drawerText = document.querySelector('#aiDrawer')?.textContent || '';
+      const drawer = document.querySelector('#aiDrawer');
+      const drawerText = drawer?.textContent || '';
+      const card = drawer?.querySelector('.ai-composer-card');
       return {
         segmentedCount: document.querySelectorAll('#aiDrawer .segmented').length,
         hasLegacyModeTabs: drawerText.includes('写命令') || drawerText.includes('查报错') || drawerText.includes('自动运维'),
-        targetText: document.querySelector('#aiDrawer .ai-target-bar')?.textContent?.trim() || '',
+        hasTargetBar: Boolean(drawer?.querySelector('.ai-target-bar')),
+        sessionName: drawer?.getAttribute('data-session-name') || '',
+        hasComposerCard: Boolean(card && card.querySelector('#aiPromptInput') && card.querySelector('#aiModelSelect') && card.querySelector('#aiPermissionSelect') && card.querySelector('#aiSubmitBtn')),
         threadEmpty: document.querySelector('#aiDrawer .ai-thread')?.childNodes.length === 0,
         hasPromptInput: Boolean(document.querySelector('#aiPromptInput')),
       };
     })()`);
     assert.equal(aiEmptyAudit.segmentedCount, 0, 'Expected legacy 3-mode .segmented tabs completely removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
     assert.equal(aiEmptyAudit.hasLegacyModeTabs, false, 'Expected legacy 写命令/查报错/自动运维 tabs completely removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
-    assert.ok(aiEmptyAudit.targetText.includes('Tokyo Production'), 'Expected .ai-target-bar showing active session Tokyo Production, got ' + JSON.stringify(aiEmptyAudit));
+    assert.equal(aiEmptyAudit.hasTargetBar, false, 'Expected top .ai-target-bar removed from AIDrawer, got ' + JSON.stringify(aiEmptyAudit));
+    assert.ok(aiEmptyAudit.sessionName.includes('Tokyo Production'), 'Expected #aiDrawer data-session-name matching Tokyo Production, got ' + JSON.stringify(aiEmptyAudit));
+    assert.equal(aiEmptyAudit.hasComposerCard, true, 'Expected unified .ai-composer-card wrapping input, model, permission, and submit controls, got ' + JSON.stringify(aiEmptyAudit));
     assert.equal(aiEmptyAudit.threadEmpty, true, 'Expected a blank AI thread before the first message');
     assert.equal(aiEmptyAudit.hasPromptInput, true, 'Expected #aiPromptInput composer textarea');
     await click('#aiPromptInput');
@@ -1402,7 +1454,29 @@ async function verifyFrontendUI() {
     await until(() => evaluate("!document.querySelector('#aiDrawer .ai-step-body')"), 'collapsed AI step output');
     await sleep(150);
     await shot('06-Terminal-AI');
-    await click('#aiOpen');
+
+    // Verify custom drag-resize on right drawer works across tools & resets on double-click
+    const handlePt = await evaluate(`(() => {
+      const r = document.querySelector('.right-drawer-resize-handle')?.getBoundingClientRect();
+      return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null;
+    })()`);
+    assert.ok(handlePt, 'Expected visible .right-drawer-resize-handle');
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: handlePt.x, y: handlePt.y, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: handlePt.x - 40, y: handlePt.y, button: 'left' });
+    await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: handlePt.x - 80, y: handlePt.y, button: 'left' });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: handlePt.x - 80, y: handlePt.y, button: 'left', clickCount: 1 });
+    await until(() => evaluate("(() => { const el = document.querySelector('.right-drawer-shell'); const target = parseInt(el?.style.width || '0', 10); const actual = Math.round(el?.getBoundingClientRect().width || 0); return target >= 475 && actual === target; })()"), 'drag-resized AI drawer width settled >= 475px');
+    const draggedWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
+    await click('#snippetsBtn');
+    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box')"), 'switched to Snippets drawer');
+    const snippetsWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
+    assert.equal(snippetsWidth, draggedWidth, 'Expected Snippets drawer to preserve custom resized width across tool switch');
+    await evaluate("document.querySelector('.right-drawer-resize-handle')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))");
+    await until(() => evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'double-click reset right drawer width');
+    const resetWidth = await evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0)");
+    assert.equal(resetWidth, 400, 'Expected double-click to reset right drawer width to 400px, got ' + resetWidth);
+    await click('#snippetsBtn');
+    await until(() => evaluate("Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 0"), 'smooth collapse of right drawer shell to 0px');
 
     // Universal Importer Modal (accessed via split New Host dropdown menu)
     await click('#addHostMenuBtn');
@@ -2697,7 +2771,7 @@ async function verifyFrontendUI() {
 
     // Verify Snippets Drawer uses unified search-box-sm
     await click('#snippetsBtn');
-    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm')"), 'snippets drawer with search-box-sm');
+    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && Math.round(document.querySelector('.right-drawer-shell')?.getBoundingClientRect().width || 0) === 400"), 'snippets drawer with search-box-sm and settled width');
     await sleep(160);
     await shot('49-Snippets-Drawer-Dark');
     await click('#snippetsBtn');

@@ -131,7 +131,7 @@ func TestSetAgentPermissionModePreservesBridgeState(t *testing.T) {
 			t.Fatal("permission selection started the MCP bridge")
 		}
 	}
-	for _, mode := range []string{"", "unknown", "full_auto"} {
+	for _, mode := range []string{"", "unknown"} {
 		if _, err := app.SetAgentPermissionMode(mode); err == nil {
 			t.Fatalf("accepted unavailable quick mode %q", mode)
 		}
@@ -139,7 +139,7 @@ func TestSetAgentPermissionModePreservesBridgeState(t *testing.T) {
 	}
 	tokenPath := filepath.Join(root, "Shell", "security", "agent-token.dpapi")
 	var originalToken []byte
-	for i, mode := range []security.PermissionMode{security.ModeReadOnly, security.ModeAskAll, security.ModeSmart, security.ModeTrusted} {
+	for i, mode := range []security.PermissionMode{security.ModeReadOnly, security.ModeAskAll, security.ModeSmart, security.ModeTrusted, security.ModeFullAuto} {
 		if i == 1 {
 			if _, err := local.EnsureAgentToken(); err != nil {
 				t.Fatal(err)

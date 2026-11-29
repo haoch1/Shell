@@ -5,45 +5,15 @@
    ========================================================================== */
 
 #filesPane.sftp-drawer {
-  width: 440px;
-  min-width: 360px;
-  max-width: min(780px, calc(100vw - 240px));
+  width: 100%;
+  height: 100%;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   position: relative;
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);
-  border-left: 1px solid var(--border-hairline);
-}
-
-#filesPane.sftp-drawer.is-resizing {
-  user-select: none;
-}
-
-/* Left-edge drag resize handle */
-.sftp-resize-handle {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: -3px;
-  width: 7px;
-  cursor: col-resize;
-  z-index: 30;
-  display: flex;
-  align-items: stretch;
-  justify-content: center;
-}
-
-.sftp-resize-handle::after {
-  content: '';
-  width: 2px;
-  margin-left: 1px;
-  background: transparent;
-  transition: background 140ms ease;
-}
-
-.sftp-resize-handle:hover::after,
-#filesPane.is-resizing .sftp-resize-handle::after {
-  background: var(--accent);
 }
 
 /* Header */

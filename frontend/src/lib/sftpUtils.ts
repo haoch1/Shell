@@ -35,10 +35,11 @@ export interface SftpNavHistory {
   index: number;
 }
 
+export const RIGHT_DRAWER_WIDTH_STORAGE_KEY = 'shell.rightDrawer.width';
 export const SFTP_WIDTH_STORAGE_KEY = 'shell.sftp.width';
-export const SFTP_WIDTH_MIN = 360;
-export const SFTP_WIDTH_MAX = 780;
-export const SFTP_WIDTH_DEFAULT = 440;
+export const SFTP_WIDTH_MIN = 340;
+export const SFTP_WIDTH_MAX = 760;
+export const SFTP_WIDTH_DEFAULT = 400;
 
 export const DEFAULT_SFTP_BOOKMARKS: readonly SftpBookmark[] = [
   { label: '主目录 (~)', path: '.' },
@@ -547,9 +548,10 @@ export function suggestCopyName(
   return candidate;
 }
 
-export function clampDrawerWidth(width: number): number {
+export function clampDrawerWidth(width: number, maxAllowed = SFTP_WIDTH_MAX): number {
   if (!Number.isFinite(width)) return SFTP_WIDTH_DEFAULT;
-  return Math.max(SFTP_WIDTH_MIN, Math.min(SFTP_WIDTH_MAX, Math.round(width)));
+  const effectiveMax = Math.max(SFTP_WIDTH_MIN, Math.min(SFTP_WIDTH_MAX, Math.round(maxAllowed)));
+  return Math.max(SFTP_WIDTH_MIN, Math.min(effectiveMax, Math.round(width)));
 }
 
 export function pushNavHistory(history: SftpNavHistory, path: string): SftpNavHistory {

@@ -374,7 +374,7 @@ export interface AgentTurn {
 
 export interface AgentStepEvent {
   step: number;
-  kind: 'thought' | 'tool_call' | 'tool_result' | 'final' | 'error';
+  kind: 'thought' | 'tool_call' | 'tool_output' | 'tool_result' | 'final' | 'error';
   tool?: string;
   arguments?: string;
   output?: string;

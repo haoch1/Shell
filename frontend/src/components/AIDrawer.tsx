@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle, ArrowUp, Check, ChevronRight, Loader2,
+  AlertCircle, ArrowUp, Check, ChevronRight, Copy, Loader2,
   RotateCcw, Settings, Shield, Sparkles, Square, Terminal, X,
 } from 'lucide-react';
 import type { AgentStatusView, AgentStepEvent, AgentTurn, AIConfigView, PermissionMode } from '../types/shell';
-import { errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
+import { copyToClipboard, errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
 import { AI_CLI_PRESETS, AI_PRESETS } from '../lib/aiPresets';
 import { getCachedAIModels, loadAIModelsCache, normalizeModelCacheKey, writeCachedAIModels, writeCachedSelectedAIModel } from '../lib/aiModelCache';
 import { Select, type SelectOption } from './ui/Select';
@@ -36,6 +36,10 @@ interface ToolStep {
   output?: string;
   error?: string;
   redactedCount?: number;
+  durationMs?: number;
+  exitCode?: number;
+  interactive?: boolean;
+  stillRunning?: boolean;
   expanded: boolean;
 }
 
@@ -58,6 +62,7 @@ const PERMISSION_OPTIONS = [
   { value: 'smart', label: '智能确认' },
   { value: 'ask_all', label: '每次确认' },
   { value: 'trusted', label: '自动放行' },
+  { value: 'full_auto', label: '完全托管' },
 ] as const;
 
 const countLines = (s: string) => (s.trim() ? s.trim().split(/\r?\n/).length : 0);
@@ -65,6 +70,12 @@ const truncateSelection = (raw: string) => {
   const s = raw.trim();
   return s.length <= MAX_SELECTION_CHARS ? s : `${s.slice(0, MAX_SELECTION_CHARS)}\n…(已截断)`;
 };
+
+function formatDurationMs(ms?: number): string {
+  if (typeof ms !== 'number' || ms < 0) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
 
 function formatToolStepLabel(tool: string, argsJson?: string): string {
   let args: Record<string, unknown> = {};
@@ -91,21 +102,55 @@ function formatToolStepLabel(tool: string, argsJson?: string): string {
   }
 }
 
-function formatToolStepBody(tool: string, output?: string, error?: string): string {
+interface ParsedToolMeta {
+  durationMs?: number;
+  exitCode?: number;
+  interactive?: boolean;
+  stillRunning?: boolean;
+}
+
+function parseToolStepMeta(tool: string, output?: string): ParsedToolMeta {
+  if (tool !== 'shell_exec' || !output) return {};
+  try {
+    const p = JSON.parse(output) as Record<string, unknown>;
+    if (p && typeof p === 'object') {
+      return {
+        durationMs: typeof p.durationMs === 'number' ? p.durationMs : undefined,
+        exitCode: typeof p.exitCode === 'number' ? p.exitCode : undefined,
+        interactive: typeof p.interactive === 'boolean' ? p.interactive : undefined,
+        stillRunning: Boolean(p.stillRunning),
+      };
+    }
+  } catch { /* ignore */ }
+  return {};
+}
+
+function formatToolStepBody(tool: string, output?: string, error?: string, stillRunning?: boolean): string {
   if (error) return error;
   if (!output) return '(无输出)';
   if (tool === 'shell_exec') {
     try {
-      const p = JSON.parse(output) as { stdout?: string; stderr?: string; exitCode?: number; durationMs?: number };
-      if (p && typeof p === 'object' && ('stdout' in p || 'stderr' in p || 'exitCode' in p)) {
+      const p = JSON.parse(output) as {
+        stdout?: string;
+        stderr?: string;
+        exitCode?: number;
+        durationMs?: number;
+        stillRunning?: boolean;
+        note?: string;
+      };
+      if (p && typeof p === 'object' && ('stdout' in p || 'stderr' in p || 'exitCode' in p || 'stillRunning' in p)) {
         const parts: string[] = [];
         const out = (p.stdout || '').replace(/\r?\n$/, '');
         const err = (p.stderr || '').replace(/\r?\n$/, '');
         if (out) parts.push(out);
         if (err) parts.push(`[stderr]\n${err}`);
         const code = typeof p.exitCode === 'number' ? p.exitCode : 0;
-        const dur = typeof p.durationMs === 'number' ? ` · ${p.durationMs}ms` : '';
-        if (code !== 0 || parts.length === 0) parts.push(`[exit ${code}${dur}]`);
+        const dur = typeof p.durationMs === 'number' ? ` · ${formatDurationMs(p.durationMs)}` : '';
+        if (p.stillRunning || stillRunning) {
+          parts.push(`[正在左侧终端运行或等待输入${dur}]`);
+        } else if (code !== 0 || parts.length === 0) {
+          parts.push(`[exit ${code}${dur}]`);
+        }
         return parts.join('\n');
       }
     } catch {
@@ -128,7 +173,6 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
   configVersion = 0,
   activeSessionId,
   activeSessionName,
-  isLocalSession = false,
   hasActiveSession,
   permissionMode,
   onAgentStatusChanged,
@@ -145,6 +189,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
   const [modelCache, setModelCache] = useState(() => loadAIModelsCache());
   const [loadingModelKey, setLoadingModelKey] = useState('');
   const [savingPreference, setSavingPreference] = useState(false);
+  const [copiedReplyId, setCopiedReplyId] = useState<string | null>(null);
   const modelRequests = useRef(new Set<string>());
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const sessionId = activeSessionId || '';
@@ -163,6 +208,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
   messagesRef.current = messages;
   const activeAssistantIdRef = useRef<string | null>(null);
   const nextTurn = useRef(0);
+  const historyIdxRef = useRef<Record<string, number>>({});
   const explainTarget = useRef<{ text: string; sessionId: string; handled: boolean } | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -191,8 +237,18 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
           tool,
           label: formatToolStepLabel(tool, ev.arguments),
           status: 'running',
+          interactive: tool === 'shell_exec' && hasActiveSession,
           expanded: false,
         });
+        return { ...msg, steps };
+      }
+      if (ev.kind === 'tool_output') {
+        for (let i = steps.length - 1; i >= 0; i--) {
+          if (steps[i].status === 'running' && (!ev.tool || steps[i].tool === ev.tool)) {
+            steps[i] = { ...steps[i], interactive: true, output: ev.output };
+            break;
+          }
+        }
         return { ...msg, steps };
       }
       if (ev.kind === 'tool_result') {
@@ -213,14 +269,26 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
         }
         if (idx >= 0) {
           const hasErr = Boolean(ev.error);
-          steps[idx] = { ...steps[idx], status: hasErr ? 'error' : 'done', output: ev.output, error: ev.error, redactedCount: ev.redactedCount, expanded: hasErr };
+          const meta = parseToolStepMeta(steps[idx].tool, ev.output);
+          steps[idx] = {
+            ...steps[idx],
+            status: hasErr ? 'error' : 'done',
+            output: ev.output,
+            error: ev.error,
+            redactedCount: ev.redactedCount,
+            durationMs: meta.durationMs ?? steps[idx].durationMs,
+            exitCode: meta.exitCode ?? steps[idx].exitCode,
+            interactive: meta.interactive ?? steps[idx].interactive,
+            stillRunning: meta.stillRunning ?? false,
+            expanded: hasErr || Boolean(meta.stillRunning),
+          };
         }
         return { ...msg, steps };
       }
       if (ev.kind === 'final' && ev.output) return { ...msg, content: ev.output };
       return msg;
     }));
-  }), []);
+  }), [hasActiveSession]);
 
   useEffect(() => {
     const el = threadRef.current;
@@ -258,9 +326,10 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
     return options;
   }, [currentModel, loadingModelKey, modelCache, modelCacheKey, modelMode, modelRequestKey]);
 
-  const permissionOptions: SelectOption[] = permissionMode === 'full_auto'
-    ? [...PERMISSION_OPTIONS, { value: 'full_auto', label: '完全托管', disabled: true }]
-    : [...PERMISSION_OPTIONS];
+  const permissionOptions = useMemo<SelectOption[]>(
+    () => PERMISSION_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label })),
+    [],
+  );
 
   async function loadModels(open: boolean) {
     if (!open || !config || !modelCacheKey || modelRequests.current.has(modelRequestKey)) return;
@@ -368,6 +437,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
       { id: `u-${turn}`, sessionId, role: 'user', content: displayText, selectionLines: selection ? countLines(selection) : undefined },
       { id: assistantId, sessionId, role: 'assistant', content: '', steps: [], running: true, retryGoal: goal, retryHistory: history },
     ]);
+    historyIdxRef.current[sessionId] = -1;
     updateDraft(sessionId, { prompt: '', selection: '' });
     await executeAgentTurn(assistantId, goal, history);
   }, [aiReady, attachedSelection, configLoaded, executeAgentTurn, onOpenAISettings, savingPreference, sessionId, updateDraft]);
@@ -395,14 +465,38 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
       : m));
   };
 
-  const targetText = hasActiveSession
-    ? (isLocalSession ? `当前目标 · ${activeSessionName || '本机终端'} · 本机` : `当前目标 · ${activeSessionName || 'SSH 会话'}`)
-    : '未连接会话 · 可直接提问或指定已保存主机';
+  const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      if (!running) void sendMessage(prompt);
+      return;
+    }
+    const userPrompts = visibleMessages.filter((m) => m.role === 'user').map((m) => m.content);
+    if (userPrompts.length === 0 || prompt.includes('\n')) return;
+    const curIdx = historyIdxRef.current[sessionId] ?? -1;
+    if (e.key === 'ArrowUp' && (prompt === '' || curIdx >= 0) && e.currentTarget.selectionStart === 0 && e.currentTarget.selectionEnd === 0) {
+      const nextIdx = Math.min(userPrompts.length - 1, curIdx + 1);
+      historyIdxRef.current[sessionId] = nextIdx;
+      updateDraft(sessionId, { prompt: userPrompts[userPrompts.length - 1 - nextIdx] });
+      e.preventDefault();
+    } else if (e.key === 'ArrowDown' && curIdx >= 0) {
+      const nextIdx = curIdx - 1;
+      historyIdxRef.current[sessionId] = nextIdx;
+      updateDraft(sessionId, { prompt: nextIdx < 0 ? '' : userPrompts[userPrompts.length - 1 - nextIdx] });
+      e.preventDefault();
+    }
+  };
+
   const attachedLines = countLines(attachedSelection);
   const canSend = Boolean(prompt.trim() || attachedSelection.trim());
 
   return (
-    <section id="aiDrawer" className="right-drawer ai-drawer" aria-label="AI 助手">
+    <section
+      id="aiDrawer"
+      className="right-drawer ai-drawer"
+      aria-label="AI 助手"
+      data-session-name={activeSessionName || ''}
+    >
       <div className="drawer-header">
         <div className="drawer-title">
           <Sparkles size={15} strokeWidth={1.8} style={{ color: 'var(--purple)' }} />
@@ -416,6 +510,7 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
             disabled={visibleMessages.length === 0 || runningHere}
             onClick={() => {
               setMessages((prev) => prev.filter((m) => m.sessionId !== sessionId));
+              historyIdxRef.current[sessionId] = -1;
               updateDraft(sessionId, { prompt: '', selection: '' });
             }}
           >
@@ -431,11 +526,6 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
             <X size={14} />
           </button>
         </div>
-      </div>
-
-      <div className="ai-target-bar" title={targetText}>
-        <span className={`ai-target-dot ${hasActiveSession ? 'is-live' : ''}`} />
-        <span className="ai-target-text">{targetText}</span>
       </div>
 
       {configLoaded && !aiReady && (
@@ -460,21 +550,41 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
             <div key={msg.id} className="ai-msg-assistant">
               {msg.steps && msg.steps.length > 0 && (
                 <div className="ai-steps-list">
-                  {msg.steps.map((st) => (
-                    <div key={st.id} className={`ai-step-item ${st.status === 'error' ? 'is-error' : ''}`}>
-                      <button type="button" className="ai-step-row" title={st.label} onClick={() => toggleStep(msg.id, st.id)}>
-                        <span className={`ai-step-icon is-${st.status}`}>
-                          {st.status === 'running' ? <Loader2 size={12} className="spin" /> : st.status === 'error' ? <AlertCircle size={12} /> : <Check size={12} />}
-                        </span>
-                        <span className="ai-step-label mono">{st.label}</span>
-                        {(st.redactedCount ?? 0) > 0 && <span className="ai-step-badge">脱敏 {st.redactedCount}</span>}
-                        <ChevronRight size={12} className={`ai-step-chevron ${st.expanded ? 'is-open' : ''}`} />
-                      </button>
-                      {st.expanded && st.status !== 'running' && (
-                        <pre className={`ai-step-body mono ${st.error ? 'is-error' : ''}`}>{formatToolStepBody(st.tool, st.output, st.error)}</pre>
-                      )}
-                    </div>
-                  ))}
+                  {msg.steps.map((st) => {
+                    const hasBody = st.status !== 'running' || Boolean(st.output);
+                    const durText = formatDurationMs(st.durationMs);
+                    return (
+                      <div key={st.id} className={`ai-step-item ${st.status === 'error' ? 'is-error' : st.stillRunning ? 'is-waiting' : ''}`}>
+                        <button type="button" className="ai-step-row" title={st.label} onClick={() => hasBody && toggleStep(msg.id, st.id)}>
+                          <span className={`ai-step-icon ${st.stillRunning ? 'is-waiting' : `is-${st.status}`}`}>
+                            {st.status === 'running'
+                              ? <Loader2 size={12} className="spin" />
+                              : st.stillRunning
+                                ? <Terminal size={12} />
+                                : st.status === 'error'
+                                  ? <AlertCircle size={12} />
+                                  : <Check size={12} />}
+                          </span>
+                          <span className="ai-step-label mono">{st.label}</span>
+                          {st.status === 'running' && (st.tool === 'shell_exec' || st.tool === 'shell_send_terminal') && (
+                            <span className="ai-step-badge is-live">终端执行中</span>
+                          )}
+                          {st.stillRunning && <span className="ai-step-badge is-waiting">终端交互中</span>}
+                          {st.status === 'done' && !st.stillRunning && typeof st.exitCode === 'number' && st.exitCode !== 0 && (
+                            <span className="ai-step-badge is-err">exit {st.exitCode}</span>
+                          )}
+                          {durText && st.status !== 'running' && <span className="ai-step-time">{durText}</span>}
+                          {(st.redactedCount ?? 0) > 0 && <span className="ai-step-badge">脱敏 {st.redactedCount}</span>}
+                          {hasBody && <ChevronRight size={12} className={`ai-step-chevron ${st.expanded ? 'is-open' : ''}`} />}
+                        </button>
+                        {st.expanded && hasBody && (
+                          <pre className={`ai-step-body mono ${st.error ? 'is-error' : ''}`}>
+                            {formatToolStepBody(st.tool, st.output, st.error, st.stillRunning)}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
@@ -485,8 +595,36 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
                 </React.Suspense>
               )}
 
+              {msg.content && !msg.running && !msg.error && (
+                <div className="ai-msg-actions">
+                  <button
+                    type="button"
+                    className="ai-msg-action-btn"
+                    title="复制完整回复"
+                    onClick={async () => {
+                      const ok = await copyToClipboard(msg.content);
+                      if (ok) {
+                        setCopiedReplyId(msg.id);
+                        window.setTimeout(() => setCopiedReplyId((cur) => (cur === msg.id ? null : cur)), 1500);
+                      } else {
+                        onToast('无法复制到剪贴板');
+                      }
+                    }}
+                  >
+                    {copiedReplyId === msg.id ? <><Check size={11} />已复制</> : <><Copy size={11} />复制</>}
+                  </button>
+                </div>
+              )}
+
               {msg.running && (
-                <div className="ai-running-row"><Loader2 size={12.5} className="spin" /><span>思考与执行中…</span></div>
+                <div className="ai-running-row">
+                  <Loader2 size={12.5} className="spin" />
+                  <span>
+                    {msg.steps?.some((s) => s.status === 'running' && s.interactive)
+                      ? '正在终端实时执行…'
+                      : '思考与执行中…'}
+                  </span>
+                </div>
               )}
 
               {msg.error && (
@@ -513,70 +651,72 @@ export const AIDrawer: React.FC<AIDrawerProps> = ({
       </div>
 
       <div className="ai-composer">
-        {attachedLines > 0 && (
-          <div className="ai-attach-chip">
-            <Terminal size={11.5} />
-            <span>已附终端选区 · {attachedLines} 行</span>
-            <button type="button" className="ai-attach-clear" aria-label="移除终端选区" onClick={() => updateDraft(sessionId, { selection: '' })}>
-              <X size={11} />
+        <div className="ai-composer-card">
+          {attachedLines > 0 && (
+            <div className="ai-attach-row">
+              <div className="ai-attach-chip">
+                <Terminal size={11.5} />
+                <span>已附终端选区 · {attachedLines} 行</span>
+                <button type="button" className="ai-attach-clear" aria-label="移除终端选区" onClick={() => updateDraft(sessionId, { selection: '' })}>
+                  <X size={11} />
+                </button>
+              </div>
+            </div>
+          )}
+          <textarea
+            ref={textareaRef}
+            id="aiPromptInput"
+            className="ai-composer-input"
+            rows={2}
+            placeholder="输入需求，按 Enter 直接执行…"
+            value={prompt}
+            onChange={(e) => {
+              historyIdxRef.current[sessionId] = -1;
+              updateDraft(sessionId, { prompt: e.target.value });
+            }}
+            onKeyDown={handleComposerKeyDown}
+          />
+          <div className="ai-composer-bar">
+            <div className="ai-composer-selects">
+              <Select
+                id="aiModelSelect"
+                size="sm"
+                side="top"
+                className="ai-composer-select ai-model-select"
+                ariaLabel="AI 模型"
+                title={modelMode === 'cli' ? `CLI · ${modelTarget} · ${currentModel || '默认模型'}` : currentModel || 'AI 模型'}
+                value={currentModel}
+                options={modelOptions}
+                disabled={!configLoaded || !modelCacheKey || running || savingPreference}
+                onOpenChange={(open) => void loadModels(open)}
+                onValueChange={(value) => void changeModel(value)}
+              />
+              <Select
+                id="aiPermissionSelect"
+                size="sm"
+                side="top"
+                className={`ai-composer-select ai-policy-select ${permissionMode === 'full_auto' ? 'is-full-auto' : permissionMode === 'readonly' ? 'is-readonly' : ''}`}
+                ariaLabel="全局执行权限"
+                title="全局执行权限"
+                placeholder="执行权限"
+                value={permissionMode ?? ''}
+                options={permissionOptions}
+                disabled={running || savingPreference}
+                onValueChange={(value) => void changePermission(value)}
+              />
+            </div>
+            <button
+              id="aiSubmitBtn"
+              type="button"
+              className={`btn btn-sm ai-send-btn ${runningHere ? 'btn-danger-solid is-stop' : 'btn-primary'}`}
+              disabled={!runningHere && (!configLoaded || running || savingPreference || !canSend)}
+              title={runningHere ? '停止执行' : running ? '其他会话正在执行' : '发送并执行 (Enter · Shift+Enter 换行)'}
+              aria-label={runningHere ? '停止执行' : '发送并执行'}
+              onClick={() => (runningHere ? void getApi().CancelAI().catch(() => {}) : void sendMessage(prompt))}
+            >
+              {runningHere ? (<><Square size={10} fill="currentColor" />停止</>) : <ArrowUp size={14} strokeWidth={2.3} />}
             </button>
           </div>
-        )}
-        <textarea
-          ref={textareaRef}
-          id="aiPromptInput"
-          className="ai-composer-input"
-          rows={2}
-          placeholder="输入需求按 Enter 直接执行（Shift+Enter 换行）"
-          value={prompt}
-          onChange={(e) => updateDraft(sessionId, { prompt: e.target.value })}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-              e.preventDefault();
-              if (!running) void sendMessage(prompt);
-            }
-          }}
-        />
-        <div className="ai-composer-bar">
-          <div className="ai-composer-selects">
-            <Select
-              id="aiModelSelect"
-              size="sm"
-              side="top"
-              className="ai-composer-select ai-model-select"
-              ariaLabel="AI 模型"
-              title={modelMode === 'cli' ? `CLI · ${modelTarget} · ${currentModel || '默认模型'}` : currentModel || 'AI 模型'}
-              value={currentModel}
-              options={modelOptions}
-              disabled={!configLoaded || !modelCacheKey || running || savingPreference}
-              onOpenChange={(open) => void loadModels(open)}
-              onValueChange={(value) => void changeModel(value)}
-            />
-            <Select
-              id="aiPermissionSelect"
-              size="sm"
-              side="top"
-              className="ai-composer-select"
-              ariaLabel="全局执行权限"
-              title="全局执行权限"
-              placeholder="执行权限"
-              value={permissionMode ?? ''}
-              options={permissionOptions}
-              disabled={running || savingPreference}
-              onValueChange={(value) => void changePermission(value)}
-            />
-          </div>
-          <button
-            id="aiSubmitBtn"
-            type="button"
-            className={`btn btn-sm ai-send-btn ${runningHere ? 'btn-danger-solid' : 'btn-primary'}`}
-            disabled={!runningHere && (!configLoaded || running || savingPreference || !canSend)}
-            title={runningHere ? '停止执行' : running ? '其他会话正在执行' : '发送并执行 (Enter)'}
-            aria-label={runningHere ? '停止执行' : '发送并执行'}
-            onClick={() => (runningHere ? void getApi().CancelAI().catch(() => {}) : void sendMessage(prompt))}
-          >
-            {runningHere ? (<><Square size={10.5} fill="currentColor" />停止</>) : <ArrowUp size={14} strokeWidth={2.2} />}
-          </button>
         </div>
       </div>
     </section>

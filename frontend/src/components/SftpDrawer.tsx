@@ -36,7 +36,6 @@ import {
   basenameRemotePath,
   bitsToMode,
   CHMOD_PRESETS,
-  clampDrawerWidth,
   classifyFileKind,
   DEFAULT_SFTP_BOOKMARKS,
   formatFullTimestamp,
@@ -52,8 +51,6 @@ import {
   parseStoredBookmarks,
   pushNavHistory,
   resolveDestinationPath,
-  SFTP_WIDTH_DEFAULT,
-  SFTP_WIDTH_STORAGE_KEY,
   sortRemoteEntries,
   stepNavHistory,
   suggestCopyName,
@@ -112,16 +109,6 @@ const CHMOD_WHO: readonly { key: keyof ChmodBits; label: string }[] = [
   { key: 'other', label: '其他用户 (Other)' },
 ];
 
-function readInitialDrawerWidth(): number {
-  try {
-    const saved = window.localStorage.getItem(SFTP_WIDTH_STORAGE_KEY);
-    if (saved) return clampDrawerWidth(Number(saved));
-  } catch {
-    // Ignore storage read errors in restricted environments.
-  }
-  return SFTP_WIDTH_DEFAULT;
-}
-
 export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   session,
   transfers,
@@ -131,9 +118,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   onEditFile,
   onToast,
 }) => {
-  const [drawerWidth, setDrawerWidth] = useState<number>(readInitialDrawerWidth);
-  const [resizing, setResizing] = useState(false);
-
   const [dir, setDir] = useState(session.dir || '.');
   const [pathInput, setPathInput] = useState(session.dir || '.');
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
@@ -332,53 +316,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
     );
     return off;
   }, [session.id, loadDir, onToast]);
-
-  // Left-edge drag resize handler
-  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    e.preventDefault();
-    const startX = e.clientX;
-    const startWidth = drawerWidth;
-    let latestWidth = startWidth;
-
-    setResizing(true);
-    const prevCursor = document.body.style.cursor;
-    const prevSelect = document.body.style.userSelect;
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-
-    const onMove = (moveEvent: PointerEvent) => {
-      latestWidth = clampDrawerWidth(startWidth + (startX - moveEvent.clientX));
-      setDrawerWidth(latestWidth);
-    };
-
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-      document.body.style.cursor = prevCursor;
-      document.body.style.userSelect = prevSelect;
-      setResizing(false);
-      try {
-        window.localStorage.setItem(SFTP_WIDTH_STORAGE_KEY, String(latestWidth));
-      } catch {
-        // Ignore storage write errors.
-      }
-    };
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-  };
-
-  const resetDrawerWidth = () => {
-    setDrawerWidth(SFTP_WIDTH_DEFAULT);
-    try {
-      window.localStorage.setItem(SFTP_WIDTH_STORAGE_KEY, String(SFTP_WIDTH_DEFAULT));
-    } catch {
-      // Ignore storage write errors.
-    }
-  };
 
   const canGoBack = navHistory.index > 0;
   const canGoForward = navHistory.index >= 0 && navHistory.index < navHistory.stack.length - 1;
@@ -855,9 +792,8 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   return (
     <section
       id="filesPane"
-      className={`right-drawer sftp-drawer ${resizing ? 'is-resizing' : ''}`}
+      className="right-drawer sftp-drawer"
       style={{
-        width: `${drawerWidth}px`,
         ['--wails-drop-target' as string]: 'drop',
       }}
       aria-label="SFTP 远程文件"
@@ -876,16 +812,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         setDropActive(false);
       }}
     >
-      <div
-        className="sftp-resize-handle"
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="调整 SFTP 面板宽度"
-        title="拖动调整宽度（双击还原默认）"
-        onPointerDown={handleResizePointerDown}
-        onDoubleClick={resetDrawerWidth}
-      />
-
       <div className="sftp-header">
         <div className="sftp-header-title">
           <Folder size={15} strokeWidth={1.8} />

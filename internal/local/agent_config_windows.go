@@ -92,10 +92,10 @@ func SaveAgentConfig(cfg AgentConfig) (AgentConfig, error) {
 	return cfg, err
 }
 
-// SetAgentPermissionMode changes only the desktop assistant's constrained mode selection.
+// SetAgentPermissionMode changes only the desktop assistant's mode selection.
 func SetAgentPermissionMode(mode security.PermissionMode) (AgentConfig, error) {
 	switch mode {
-	case security.ModeReadOnly, security.ModeAskAll, security.ModeSmart, security.ModeTrusted:
+	case security.ModeReadOnly, security.ModeAskAll, security.ModeSmart, security.ModeTrusted, security.ModeFullAuto:
 	default:
 		return AgentConfig{}, errors.New("AI 助手不支持此权限选项")
 	}

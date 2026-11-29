@@ -1,4 +1,5 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowDownWideNarrow,
@@ -1259,7 +1260,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         </div>
       )}
 
-      {actionModal && (
+      {actionModal && createPortal(
         <div
           className="modal-backdrop"
           onClick={() => {
@@ -1748,7 +1749,8 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
               </div>
             </form>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </section>
   );

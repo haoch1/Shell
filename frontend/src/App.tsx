@@ -42,7 +42,6 @@ import { StatusBar } from './components/StatusBar';
 import { SftpDrawer } from './components/SftpDrawer';
 import { TunnelsDrawer } from './components/TunnelsDrawer';
 import { SnippetsDrawer } from './components/SnippetsDrawer';
-import { AIDrawer } from './components/AIDrawer';
 import { HostModal } from './components/HostModal';
 import { CommandPalette } from './components/CommandPalette';
 import { SSHConfigImportModal } from './components/SSHConfigImportModal';
@@ -53,13 +52,6 @@ import { TerminalSearchBar } from './components/TerminalSearchBar';
 import { ChallengeDialog, VerifyHostDialog } from './components/SecurityDialogs';
 import { AgentApprovalDialog } from './components/AgentApprovalDialog';
 import { DEFAULT_TERMINAL_FONT } from './lib/terminalFont';
-import {
-  clampDrawerWidth,
-  RIGHT_DRAWER_WIDTH_STORAGE_KEY,
-  SFTP_WIDTH_DEFAULT,
-  SFTP_WIDTH_MIN,
-  SFTP_WIDTH_STORAGE_KEY,
-} from './lib/sftpUtils';
 import { TooltipProvider } from './components/ui/Tooltip';
 import { detectOSIconFromText } from './components/HostIcon';
 
@@ -146,18 +138,6 @@ function getInitialSettings(): AppSettings {
   return cached ? { ...DEFAULT_SETTINGS, ...cached } : DEFAULT_SETTINGS;
 }
 
-function readInitialRightDrawerWidth(): number {
-  try {
-    const saved =
-      window.localStorage?.getItem(RIGHT_DRAWER_WIDTH_STORAGE_KEY) ||
-      window.localStorage?.getItem(SFTP_WIDTH_STORAGE_KEY);
-    if (saved) return clampDrawerWidth(Number(saved));
-  } catch {
-    // ignore storage restrictions
-  }
-  return SFTP_WIDTH_DEFAULT;
-}
-
 export const App: React.FC = () => {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
@@ -172,11 +152,7 @@ export const App: React.FC = () => {
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Record<string, SessionRecord>>({});
   const [drawer, setDrawer] = useState<DrawerMode>('none');
-  const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(readInitialRightDrawerWidth);
-  const [rightDrawerResizing, setRightDrawerResizing] = useState(false);
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.innerWidth : 1280,
-  );
+  const [renderedDrawer, setRenderedDrawer] = useState<DrawerMode>('none');
   const [searchOpen, setSearchOpen] = useState(false);
 
   // Modals
@@ -207,7 +183,6 @@ export const App: React.FC = () => {
     open: false,
     tab: 'appearance',
   });
-  const [aiConfigVersion, setAiConfigVersion] = useState(0);
   const [editorTarget, setEditorTarget] = useState<{ sessionId: string; remotePath: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Profile | null>(null);
 
@@ -221,7 +196,6 @@ export const App: React.FC = () => {
   const [netRateBySession, setNetRateBySession] = useState<Record<string, { rxPerSec: number; txPerSec: number }>>({});
   const [tunnelsCountBySession, setTunnelsCountBySession] = useState<Record<string, number>>({});
   const [transfers, setTransfers] = useState<TransferProgress[]>([]);
-  const [explainText, setExplainText] = useState('');
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
@@ -268,12 +242,6 @@ export const App: React.FC = () => {
     const handler = (e: MediaQueryListEvent) => setSysDark(e.matches);
     mq.addEventListener('change', handler);
     return () => mq.removeEventListener('change', handler);
-  }, []);
-
-  useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
   }, []);
 
   const baseDark = settings.theme === 'dark' || (settings.theme === 'system' && sysDark);
@@ -1155,25 +1123,34 @@ export const App: React.FC = () => {
     return profiles.find((p) => p.id === jid)?.name;
   }, [profiles, activeSession?.profile.jumpHostId]);
 
-  const activeOsHint = useMemo(() => {
-    if (!activeSession) return undefined;
-    if (activeSession.kind === 'local') {
-      const sh = activeSession.localShell;
-      if (sh?.category === 'wsl') {
-        const distro = sh.name.replace(/^WSL\s*·\s*/i, '').trim();
-        return distro ? `Linux (WSL ${distro})` : 'Linux (WSL)';
-      }
-      return sh?.name ? `Windows (${sh.name})` : 'Windows (PowerShell)';
-    }
-    return statsBySession[activeSession.id]?.os;
-  }, [activeSession, statsBySession]);
-
   // Automatically close SSH-only drawers when switching to a local terminal session.
   useEffect(() => {
     if (activeSession?.kind === 'local' && (drawer === 'sftp' || drawer === 'tunnels')) {
       setDrawer('none');
     }
   }, [activeSession?.id, activeSession?.kind, drawer]);
+
+  const visibleDrawer: DrawerMode =
+    drawer === 'sftp'
+      ? activeSession?.state === 'connected' && activeSession.kind !== 'local'
+        ? 'sftp'
+        : 'none'
+      : drawer === 'tunnels'
+        ? activeSession?.state === 'connected' && activeSession.kind !== 'local'
+          ? 'tunnels'
+          : 'none'
+        : drawer === 'snippets'
+          ? 'snippets'
+          : 'none';
+
+  useEffect(() => {
+    if (visibleDrawer !== 'none') {
+      setRenderedDrawer(visibleDrawer);
+      return;
+    }
+    const timer = window.setTimeout(() => setRenderedDrawer('none'), 230);
+    return () => window.clearTimeout(timer);
+  }, [visibleDrawer]);
 
   // Non-overlapping, zero-sleep live server telemetry polling + automatic OS distro icon detection
   useEffect(() => {
@@ -1654,9 +1631,6 @@ export const App: React.FC = () => {
       } else if (e.key === ',') {
         e.preventDefault();
         setSettingsModal({ open: true, tab: 'appearance' });
-      } else if (e.shiftKey && key === 'a') {
-        e.preventDefault();
-        setDrawer((d) => (d === 'ai' ? 'none' : 'ai'));
       } else if (e.shiftKey && key === 't') {
         e.preventDefault();
         openLocalTerminal();
@@ -1887,7 +1861,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div className="stage-wrap">
+          <div className={`stage-wrap ${visibleDrawer !== 'none' ? 'has-drawer-open' : ''}`}>
             <div className="terminal-stage">
               {tabs.length === 0 ? (
                 <WelcomeView
@@ -1900,7 +1874,6 @@ export const App: React.FC = () => {
                   onClearRecent={() => void handleClearRecent()}
                   onOpenKeys={() => setSettingsModal({ open: true, tab: 'keys' })}
                   onOpenSettings={() => setSettingsModal({ open: true, tab: 'appearance' })}
-                  onOpenAI={() => setDrawer('ai')}
                   onOpenPalette={() => setPaletteOpen(true)}
                 />
               ) : (
@@ -1931,10 +1904,6 @@ export const App: React.FC = () => {
                   onSplitPane={handleSplitPane}
                   onOpenSearch={() => setSearchOpen(true)}
                   onOpenSFTP={() => setDrawer('sftp')}
-                  onExplainSelection={(text) => {
-                    setExplainText(text);
-                    setDrawer('ai');
-                  }}
                   onExportLog={async (sess, content) => {
                     try {
                       const dest = await getApi().SaveTranscript(`${sess.profile.name}.log`, content);
@@ -1953,163 +1922,63 @@ export const App: React.FC = () => {
               )}
             </div>
 
-            {(() => {
-              const visibleDrawer: DrawerMode =
-                drawer === 'sftp'
-                  ? activeSession?.state === 'connected' && activeSession.kind !== 'local'
-                    ? 'sftp'
-                    : 'none'
-                  : drawer === 'tunnels'
-                    ? activeSession?.state === 'connected' && activeSession.kind !== 'local'
-                      ? 'tunnels'
-                      : 'none'
-                    : drawer === 'snippets' || drawer === 'ai'
-                      ? drawer
-                      : 'none';
-              const maxAllowedWidth = Math.max(
-                SFTP_WIDTH_MIN,
-                viewportWidth - (sidebarOpen ? 256 : 0) - 320,
-              );
-              const effectiveDrawerWidth = clampDrawerWidth(rightDrawerWidth, maxAllowedWidth);
-              const persistWidth = (w: number) => {
-                try {
-                  window.localStorage?.setItem(RIGHT_DRAWER_WIDTH_STORAGE_KEY, String(w));
-                } catch {
-                  // ignore storage restrictions
-                }
-              };
-              const onResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
-                if (e.button !== 0) return;
-                e.preventDefault();
-                const startX = e.clientX;
-                const startWidth = effectiveDrawerWidth;
-                let latestWidth = startWidth;
-                setRightDrawerResizing(true);
-                const prevCursor = document.body.style.cursor;
-                const prevSelect = document.body.style.userSelect;
-                document.body.style.cursor = 'col-resize';
-                document.body.style.userSelect = 'none';
-                const onMove = (ev: PointerEvent) => {
-                  latestWidth = clampDrawerWidth(startWidth + (startX - ev.clientX), maxAllowedWidth);
-                  setRightDrawerWidth(latestWidth);
-                };
-                const onUp = () => {
-                  window.removeEventListener('pointermove', onMove);
-                  window.removeEventListener('pointerup', onUp);
-                  window.removeEventListener('pointercancel', onUp);
-                  document.body.style.cursor = prevCursor;
-                  document.body.style.userSelect = prevSelect;
-                  setRightDrawerResizing(false);
-                  persistWidth(latestWidth);
-                };
-                window.addEventListener('pointermove', onMove);
-                window.addEventListener('pointerup', onUp);
-                window.addEventListener('pointercancel', onUp);
-              };
-              const onResetWidth = () => {
-                const reset = clampDrawerWidth(SFTP_WIDTH_DEFAULT, maxAllowedWidth);
-                setRightDrawerWidth(reset);
-                persistWidth(reset);
-              };
-
-              return (
-                <aside
-                  className={`right-drawer-shell ${visibleDrawer !== 'none' ? 'is-open' : ''} ${rightDrawerResizing ? 'is-resizing' : ''}`}
-                  style={{ width: visibleDrawer !== 'none' ? `${effectiveDrawerWidth}px` : '0px' }}
-                  aria-hidden={visibleDrawer === 'none' || undefined}
-                >
-                  {visibleDrawer !== 'none' && (
-                    <>
-                      <div
-                        className="right-drawer-resize-handle"
-                        role="separator"
-                        aria-orientation="vertical"
-                        aria-label="调整右侧工具栏宽度"
-                        title="拖动调整宽度（双击还原默认）"
-                        onPointerDown={onResizeStart}
-                        onDoubleClick={onResetWidth}
-                      />
-                      <div className="right-drawer-inner" style={{ width: `${effectiveDrawerWidth}px` }}>
-                        {visibleDrawer === 'sftp' && activeSession && (
-                          <SftpDrawer
-                            key={activeSession.id}
-                            session={activeSession}
-                            transfers={transfers}
-                            onClose={() => setDrawer('none')}
-                            onUpdateDir={(dir) => handlePaneCwdChange(activeSession.id, dir)}
-                            onCdInTerminal={(dir) => {
-                              const quoted = `'${dir.replace(/'/g, `'\\''`)}'`;
-                              sendCommandToActive(`cd ${quoted}`, true);
-                            }}
-                            onEditFile={(remotePath) => setEditorTarget({ sessionId: activeSession.id, remotePath })}
-                            onToast={toast}
-                          />
-                        )}
-
-                        {visibleDrawer === 'tunnels' && activeSession && (
-                          <TunnelsDrawer
-                            key={activeSession.id}
-                            session={activeSession}
-                            profile={activeProfile}
-                            onClose={() => setDrawer('none')}
-                            onSaveProfileTunnels={handleSaveProfileTunnels}
-                            onTunnelsChanged={(count) =>
-                              setTunnelsCountBySession((prev) => ({ ...prev, [activeSession.id]: count }))
-                            }
-                            onToast={toast}
-                          />
-                        )}
-
-                        {visibleDrawer === 'snippets' && (
-                          <SnippetsDrawer
-                            snippets={snippets}
-                            hasActiveSession={activeSession?.state === 'connected'}
-                            onClose={() => setDrawer('none')}
-                            onInsertCommand={sendCommandToActive}
-                            onSaveSnippet={async (s) => {
-                              await getApi().SaveSnippet(s);
-                              setSnippets(await getApi().Snippets());
-                              toast('命令片段已保存');
-                            }}
-                            onDeleteSnippet={async (id) => {
-                              await getApi().DeleteSnippet(id);
-                              setSnippets(await getApi().Snippets());
-                              toast('已删除命令片段');
-                            }}
-                          />
-                        )}
-
-                        {visibleDrawer === 'ai' && (
-                          <AIDrawer
-                            configVersion={aiConfigVersion}
-                            activeSessionId={activeSession?.state === 'connected' ? activeSession.id : undefined}
-                            activeSessionName={
-                              activeSession?.state === 'connected'
-                                ? activeSession.profile.name || activeSession.profile.host
-                                : undefined
-                            }
-                            isLocalSession={activeSession?.state === 'connected' && activeSession.kind === 'local'}
-                            hasActiveSession={activeSession?.state === 'connected'}
-                            permissionMode={agentStatus?.policy?.mode}
-                            onAgentStatusChanged={(status) => setAgentStatus((current) => (
-                              current ? { ...current, policy: status.policy } : status
-                            ))}
-                            osHint={activeOsHint}
-                            initialExplainText={explainText}
-                            onClearInitialExplain={() => setExplainText('')}
-                            onClose={() => setDrawer('none')}
-                            onOpenAISettings={() => setSettingsModal({ open: true, tab: 'ai' })}
-                            onOpenAgentSecurity={() => setSettingsModal({ open: true, tab: 'agent' })}
-                            onInsertCommand={sendCommandToActive}
-                            onToast={toast}
-                          />
-                        )}
-                      </div>
-                    </>
+            <aside
+              className={`right-drawer-shell ${visibleDrawer !== 'none' ? 'is-open' : ''}`}
+              aria-hidden={visibleDrawer === 'none' || undefined}
+            >
+              {renderedDrawer !== 'none' && (
+                <div className="right-drawer-inner">
+                  {renderedDrawer === 'sftp' && activeSession && activeSession.kind !== 'local' && (
+                    <SftpDrawer
+                      key={activeSession.id}
+                      session={activeSession}
+                      transfers={transfers}
+                      onClose={() => setDrawer('none')}
+                      onUpdateDir={(dir) => handlePaneCwdChange(activeSession.id, dir)}
+                      onCdInTerminal={(dir) => {
+                        const quoted = `'${dir.replace(/'/g, `'\\''`)}'`;
+                        sendCommandToActive(`cd ${quoted}`, true);
+                      }}
+                      onEditFile={(remotePath) => setEditorTarget({ sessionId: activeSession.id, remotePath })}
+                      onToast={toast}
+                    />
                   )}
-                </aside>
-              );
-            })()}
+
+                  {renderedDrawer === 'tunnels' && activeSession && activeSession.kind !== 'local' && (
+                    <TunnelsDrawer
+                      key={activeSession.id}
+                      session={activeSession}
+                      profile={activeProfile}
+                      onClose={() => setDrawer('none')}
+                      onSaveProfileTunnels={handleSaveProfileTunnels}
+                      onTunnelsChanged={(count) =>
+                        setTunnelsCountBySession((prev) => ({ ...prev, [activeSession.id]: count }))
+                      }
+                      onToast={toast}
+                    />
+                  )}
+
+                  {renderedDrawer === 'snippets' && (
+                    <SnippetsDrawer
+                      snippets={snippets}
+                      hasActiveSession={activeSession?.state === 'connected'}
+                      onClose={() => setDrawer('none')}
+                      onInsertCommand={sendCommandToActive}
+                      onSaveSnippet={async (s) => {
+                        await getApi().SaveSnippet(s);
+                        setSnippets(await getApi().Snippets());
+                        toast('命令片段已保存');
+                      }}
+                      onDeleteSnippet={async (id) => {
+                        await getApi().DeleteSnippet(id);
+                        setSnippets(await getApi().Snippets());
+                        toast('已删除命令片段');
+                      }}
+                    />
+                  )}
+                </div>
+              )}
+            </aside>
           </div>
 
           <StatusBar
@@ -2162,7 +2031,6 @@ export const App: React.FC = () => {
           onSplit={(dir) => activeTab && activeLeaf && handleSplitPane(activeTab.id, activeLeaf.paneId, dir)}
           onToggleSFTP={() => toggleDrawer('sftp')}
           onToggleTunnels={() => toggleDrawer('tunnels')}
-          onToggleAI={() => toggleDrawer('ai')}
           onToggleTheme={() => {
             const nextDark = !effectiveDark;
             void updateSettings({
@@ -2209,10 +2077,7 @@ export const App: React.FC = () => {
           onUpdateSettings={updateSettings}
           onAgentStatusChanged={setAgentStatus}
           onOpenImportSSH={() => setImportOpen(true)}
-          onClose={() => {
-            setSettingsModal({ open: false, tab: 'appearance' });
-            setAiConfigVersion((v) => v + 1);
-          }}
+          onClose={() => setSettingsModal({ open: false, tab: 'appearance' })}
           onProfilesImported={reloadData}
           onToast={toast}
         />

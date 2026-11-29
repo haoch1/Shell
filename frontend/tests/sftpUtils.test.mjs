@@ -3,7 +3,6 @@ import test from 'node:test';
 import {
   basenameRemotePath,
   bitsToMode,
-  clampDrawerWidth,
   classifyFileKind,
   getFileKindLabel,
   getFileKindToneClass,
@@ -17,9 +16,6 @@ import {
   parseStoredBookmarks,
   pushNavHistory,
   resolveDestinationPath,
-  SFTP_WIDTH_DEFAULT,
-  SFTP_WIDTH_MAX,
-  SFTP_WIDTH_MIN,
   sortRemoteEntries,
   stepNavHistory,
   suggestCopyName,
@@ -218,7 +214,7 @@ test('sortRemoteEntries keeps directories on top and respects sort keys and dire
   );
 });
 
-test('navigation history, drawer width clamping, and bookmark parser behave predictably', () => {
+test('navigation history and bookmark parser behave predictably', () => {
   let hist = { stack: ['/home/ops'], index: 0 };
   hist = pushNavHistory(hist, '/etc');
   hist = pushNavHistory(hist, '/var/log');
@@ -234,11 +230,6 @@ test('navigation history, drawer width clamping, and bookmark parser behave pred
   const branched = pushNavHistory(back1.history, '/opt');
   assert.deepEqual(branched, { stack: ['/home/ops', '/etc', '/opt'], index: 2 });
   assert.equal(stepNavHistory(branched, 1).path, null);
-
-  assert.equal(clampDrawerWidth(100), SFTP_WIDTH_MIN);
-  assert.equal(clampDrawerWidth(999), SFTP_WIDTH_MAX);
-  assert.equal(clampDrawerWidth(520.4), 520);
-  assert.equal(clampDrawerWidth(Number.NaN), SFTP_WIDTH_DEFAULT);
 
   assert.deepEqual(parseStoredBookmarks('["/etc/", "/etc", "/opt", 42]'), ['/etc', '/opt']);
   assert.deepEqual(parseStoredBookmarks('not-json'), []);

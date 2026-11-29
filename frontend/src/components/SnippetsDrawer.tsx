@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Code2, CornerDownLeft, Pencil, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import type { Snippet } from '../types/shell';
 import { applySnippetVars, extractSnippetVars } from '../lib/utils';
@@ -170,7 +171,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
         </div>
       </div>
 
-      {editing && (
+      {editing && createPortal(
         <div className="modal-backdrop" onClick={() => setEditing(null)}>
           <form className="modal-sheet" role="dialog" aria-modal="true" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()} onSubmit={handleSave}>
             <div className="modal-header">
@@ -231,10 +232,11 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
               </button>
             </div>
           </form>
-        </div>
+        </div>,
+        document.body,
       )}
 
-      {varPrompt && (
+      {varPrompt && createPortal(
         <div className="modal-backdrop" onClick={() => setVarPrompt(null)}>
           <form
             className="modal-sheet"
@@ -284,7 +286,8 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
               </button>
             </div>
           </form>
-        </div>
+        </div>,
+        document.body,
       )}
     </section>
   );

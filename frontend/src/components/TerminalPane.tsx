@@ -19,7 +19,6 @@ import {
   Pencil,
   RotateCw,
   Search,
-  Sparkles,
   SplitSquareHorizontal,
   SplitSquareVertical,
   X,
@@ -118,7 +117,6 @@ interface TerminalPaneProps {
   onSplit: (dir: 'horizontal' | 'vertical') => void;
   onOpenSearch: () => void;
   onOpenSFTP: () => void;
-  onExplainSelection: (text: string) => void;
   onExportLog: (content: string) => void;
   onFontZoom: (delta: number) => void;
   onToast: (msg: string) => void;
@@ -144,7 +142,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
   onSplit,
   onOpenSearch,
   onOpenSFTP,
-  onExplainSelection,
   onExportLog,
   onFontZoom,
 }) => {
@@ -265,7 +262,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     const doFit = () => {
       if (container.clientWidth < 40 || container.clientHeight < 30) return;
       try {
+        const wasAtBottom = term.buffer.active.viewportY >= term.buffer.active.baseY;
         fit.fit();
+        if (wasAtBottom) {
+          term.scrollToBottom();
+        }
       } catch {
         // Ignore transient layout measurements while hidden
       }
@@ -902,19 +903,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               <Clipboard size={13} />
               粘贴
             </button>
-            {ctxMenu.selection && (
-              <button
-                type="button"
-                className="context-menu-item"
-                onClick={() => {
-                  onExplainSelection(ctxMenu.selection);
-                  setCtxMenu(null);
-                }}
-              >
-                <Sparkles size={13} />
-                用 AI 解释选中内容
-              </button>
-            )}
             <div className="context-menu-sep" />
             <button
               type="button"

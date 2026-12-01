@@ -78,7 +78,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             <button
               type="button"
               className="telemetry-trigger"
-              style={{ color: 'var(--accent)', gap: 4 }}
+              style={{ color: 'var(--accent-text)', gap: 4 }}
               onClick={onOpenAgentSettings}
               title="本地 MCP Agent 服务运行中，点击管理权限与执行方式"
             >
@@ -176,7 +176,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <button
             type="button"
             className="telemetry-trigger"
-            style={{ color: 'var(--accent)', gap: 4 }}
+            style={{ color: 'var(--accent-text)', gap: 4 }}
             onClick={onOpenAgentSettings}
             title="本地 MCP Agent 服务运行中，点击管理权限与执行方式"
           >

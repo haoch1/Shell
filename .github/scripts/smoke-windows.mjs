@@ -838,6 +838,8 @@ async function verifyFrontendUI() {
     assert.ok(
       hiddenPrivacy.hideBtnColor !== 'rgb(9, 105, 218)' &&
         hiddenPrivacy.hideBtnColor !== 'rgb(47, 129, 247)' &&
+        hiddenPrivacy.hideBtnColor !== 'rgb(43, 96, 180)' &&
+        hiddenPrivacy.hideBtnColor !== 'rgb(58, 107, 194)' &&
         hiddenPrivacy.hideBtnColor !== 'rgb(0, 113, 227)' &&
         hiddenPrivacy.hideBtnColor !== 'rgb(10, 132, 255)',
       'Expected neutral icon color on #toggleHideIpBtn when toggled on, got ' + hiddenPrivacy.hideBtnColor,
@@ -974,7 +976,7 @@ async function verifyFrontendUI() {
         btnCenter: r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null,
       };
     })()`);
-    assert.equal(newHostStyle.splitBg, 'rgb(9, 105, 218)', 'Expected GitHub Light accent #0969DA .sidebar-new-split in light mode, got ' + JSON.stringify(newHostStyle));
+    assert.equal(newHostStyle.splitBg, 'rgb(43, 96, 180)', 'Expected refined Light accent #2B60B4 .sidebar-new-split in light mode, got ' + JSON.stringify(newHostStyle));
     assert.equal(newHostStyle.btnBg, 'rgba(0, 0, 0, 0)', 'Expected transparent #addHost background inside unified .sidebar-new-split, got ' + JSON.stringify(newHostStyle));
     assert.equal(newHostStyle.btnColor, 'rgb(255, 255, 255)', 'Expected pure white text on #addHost, got ' + JSON.stringify(newHostStyle));
     assert.equal(newHostStyle.hasCaret, true, 'Expected #addHostMenuBtn dropdown caret inside split button');
@@ -992,7 +994,7 @@ async function verifyFrontendUI() {
         caretBg: caret ? getComputedStyle(caret).backgroundColor : '',
       };
     })()`);
-    assert.equal(newHostHover.splitHoverBg, 'rgb(5, 80, 174)', 'Expected .sidebar-new-split to lift uniformly to --accent-hover (#0550AE) when hovering #addHost, got ' + JSON.stringify(newHostHover));
+    assert.equal(newHostHover.splitHoverBg, 'rgb(34, 79, 150)', 'Expected .sidebar-new-split to lift uniformly to --accent-hover (#224F96) when hovering #addHost, got ' + JSON.stringify(newHostHover));
     assert.equal(newHostHover.btnHoverBg, 'rgba(0, 0, 0, 0)', 'Expected #addHost to keep transparent background on hover (zero split-in-half disconnect), got ' + JSON.stringify(newHostHover));
     assert.equal(newHostHover.caretBg, 'rgba(0, 0, 0, 0)', 'Expected #addHostMenuBtn to remain transparent when hovering #addHost, got ' + JSON.stringify(newHostHover));
     await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
@@ -2154,7 +2156,7 @@ async function verifyFrontendUI() {
     })()`);
     assert.equal(lightAnsiAudit.canvasBg, 'rgb(255, 255, 255)', 'Expected GitHub Light terminal canvas #FFFFFF, got ' + JSON.stringify(lightAnsiAudit));
     assert.equal(lightAnsiAudit.greenColor, 'rgb(17, 99, 41)', 'Expected high-contrast GitHub Light ANSI green #116329, got ' + JSON.stringify(lightAnsiAudit));
-    assert.equal(lightAnsiAudit.splitBg, 'rgb(9, 105, 218)', 'Expected GitHub Light accent #0969DA on .sidebar-new-split, got ' + JSON.stringify(lightAnsiAudit));
+    assert.equal(lightAnsiAudit.splitBg, 'rgb(43, 96, 180)', 'Expected refined Light accent #2B60B4 on .sidebar-new-split, got ' + JSON.stringify(lightAnsiAudit));
     await shot('37-Terminal-Light-ANSI');
 
     // 38: Warm Paper (warm-paper / Rosé Pine Dawn) terminal + pine-teal harmonized chrome
@@ -2510,7 +2512,7 @@ async function verifyFrontendUI() {
       el?.getAnimations?.().forEach(a => a.finish());
       return el ? getComputedStyle(el).backgroundColor : '';
     })()`);
-    assert.equal(darkNewHostBg, 'rgb(47, 129, 247)', 'Expected GitHub Dark accent #2F81F7 .sidebar-new-split in dark mode, got ' + darkNewHostBg);
+    assert.equal(darkNewHostBg, 'rgb(58, 107, 194)', 'Expected refined Dark accent #3A6BC2 .sidebar-new-split in dark mode, got ' + darkNewHostBg);
     await click('#addHostMenuBtn');
     await until(() => evaluate("!!document.querySelector('#addHostMenu #importSshBtn') && !!document.querySelector('#addHostMenu #exportHostsBtn') && !document.querySelector('#addHostMenu #sidebarLocalTermBtn')"), 'dark add-host split menu (import/export only)');
     await sleep(160);
@@ -2518,6 +2520,28 @@ async function verifyFrontendUI() {
     await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await until(() => evaluate("!document.querySelector('#addHostMenu')"), 'closed add-host split menu');
+
+    // Verify Dark Mode focused sidebar search input uses crisp neutral hairline instead of neon blue halo
+    await click('.sidebar .search-box .input');
+    await until(() => evaluate("document.activeElement === document.querySelector('.sidebar .search-box .input')"), 'focused dark sidebar search input');
+    await sleep(180);
+    const searchFocusStyle = await evaluate(`(() => {
+      const el = document.querySelector('.sidebar .search-box .input');
+      const cs = el ? getComputedStyle(el) : null;
+      return {
+        borderColor: cs?.borderTopColor || '',
+        boxShadow: cs?.boxShadow || '',
+      };
+    })()`);
+    assert.ok(
+      searchFocusStyle.borderColor &&
+        !searchFocusStyle.borderColor.includes('88, 166, 255') &&
+        !searchFocusStyle.boxShadow.includes('56, 139, 253'),
+      'Expected neutral crisp focus ring on dark sidebar search input (zero harsh blue halo), got ' + JSON.stringify(searchFocusStyle),
+    );
+    await shot('50-Sidebar-Search-Focus-Dark');
+    await evaluate(`document.querySelector('.sidebar .search-box .input')?.blur()`);
+    await sleep(120);
 
     await click('#addHost');
     await until(() => evaluate("!!document.querySelector('#connectDialog')"), 'dark host modal');

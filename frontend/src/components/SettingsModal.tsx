@@ -422,7 +422,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           >
                             <div className="theme-swatch-box theme-swatch-auto">
                               <span className="theme-swatch-half light">
-                                <span style={{ color: '#0969DA' }}>&gt;_</span>
+                                <span style={{ color: '#2B60B4' }}>&gt;_</span>
                                 <span style={{ fontSize: 9, opacity: 0.72 }}>浅色</span>
                               </span>
                               <span className="theme-swatch-half dark">

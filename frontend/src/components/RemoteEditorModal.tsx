@@ -171,15 +171,15 @@ function loadCodeMirrorRuntime(): Promise<CodeMirrorRuntime> {
             backgroundColor: 'var(--bg-app)',
           },
           '.cm-content': {
-            caretColor: 'var(--accent)',
+            caretColor: 'var(--accent-text)',
           },
           '.cm-cursor, .cm-dropCursor': {
-            borderLeftColor: 'var(--accent)',
+            borderLeftColor: 'var(--accent-text)',
             borderLeftWidth: '1.8px',
           },
           '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
             {
-              backgroundColor: 'color-mix(in srgb, var(--accent) 28%, transparent)',
+              backgroundColor: 'color-mix(in srgb, var(--accent-text) 22%, transparent)',
             },
           '.cm-activeLine': {
             backgroundColor: 'color-mix(in srgb, var(--ink-primary) 4.2%, transparent)',
@@ -194,7 +194,7 @@ function loadCodeMirrorRuntime(): Promise<CodeMirrorRuntime> {
             color: 'var(--ink-primary)',
           },
           '.cm-selectionMatch': {
-            backgroundColor: 'color-mix(in srgb, var(--accent) 22%, transparent)',
+            backgroundColor: 'color-mix(in srgb, var(--accent-text) 18%, transparent)',
             borderRadius: '2px',
           },
           '.cm-searchMatch': {
@@ -207,8 +207,8 @@ function loadCodeMirrorRuntime(): Promise<CodeMirrorRuntime> {
             outline: '1px solid var(--orange)',
           },
           '&.cm-focused .cm-matchingBracket, &.cm-focused .cm-nonmatchingBracket': {
-            backgroundColor: 'color-mix(in srgb, var(--accent) 22%, transparent)',
-            outline: '1px solid color-mix(in srgb, var(--accent) 55%, transparent)',
+            backgroundColor: 'color-mix(in srgb, var(--accent-text) 18%, transparent)',
+            outline: '1px solid color-mix(in srgb, var(--accent-text) 46%, transparent)',
             borderRadius: '2px',
           },
         },
@@ -232,7 +232,7 @@ function loadCodeMirrorRuntime(): Promise<CodeMirrorRuntime> {
         { tag: [tags.heading], color: 'var(--syn-func)', fontWeight: '600' },
         { tag: [tags.strong], fontWeight: '600', color: 'var(--ink-primary)' },
         { tag: [tags.emphasis], fontStyle: 'italic', color: 'var(--ink-primary)' },
-        { tag: [tags.link, tags.url], color: 'var(--accent)', textDecoration: 'underline' },
+        { tag: [tags.link, tags.url], color: 'var(--accent-text)', textDecoration: 'underline' },
         { tag: [tags.inserted], color: 'var(--syn-inserted)', backgroundColor: 'color-mix(in srgb, var(--syn-inserted) 14%, transparent)' },
         { tag: [tags.deleted], color: 'var(--syn-deleted)', backgroundColor: 'color-mix(in srgb, var(--syn-deleted) 14%, transparent)' },
         { tag: [tags.changed], color: 'var(--syn-changed)', backgroundColor: 'color-mix(in srgb, var(--syn-changed) 14%, transparent)' },

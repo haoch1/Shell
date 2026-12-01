@@ -135,8 +135,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
             <button
               key={c}
               type="button"
-              className={`pill-badge ${cat === c ? 'accent' : 'neutral'}`}
-              style={{ border: 'none', cursor: 'pointer', padding: '3px 9px' }}
+              className={`snippet-cat-pill ${cat === c ? 'active' : ''}`}
               onClick={() => setCat(c)}
             >
               {c}
@@ -176,7 +175,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                     </button>
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
+                      className="btn btn-accent-soft btn-sm"
                       disabled={!hasActiveSession}
                       title="直接发送到终端执行"
                       onClick={() => triggerSnippet(s, true)}

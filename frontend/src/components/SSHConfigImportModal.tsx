@@ -162,7 +162,7 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
               }}
               onClick={() => void pickFiles()}
             >
-              <FileUp size={20} style={{ color: 'var(--accent)' }} />
+              <FileUp size={20} style={{ color: 'var(--accent-text)' }} />
               <div style={{ fontWeight: 600, fontSize: 13 }}>选择或拖入文件</div>
             </button>
 

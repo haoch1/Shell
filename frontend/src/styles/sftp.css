@@ -46,7 +46,7 @@
 }
 
 .sftp-header-title svg {
-  color: var(--accent);
+  color: var(--accent-text);
   flex-shrink: 0;
 }
 
@@ -80,14 +80,9 @@
 }
 
 .sftp-tool-btn.active {
-  background: var(--bg-accent-soft);
-  color: var(--accent);
-}
-
-[data-theme="dark"] .sftp-tool-btn.active,
-[data-theme="dark"] .sftp-nav-btn.active,
-[data-theme="dark"] .sftp-bookmark-item.active {
-  color: var(--brand-accent);
+  background: var(--bg-active);
+  color: var(--ink-primary);
+  border-color: var(--border-card);
 }
 
 .sftp-tool-btn:disabled {
@@ -98,7 +93,7 @@
 .sftp-tool-btn:focus-visible {
   outline: none;
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 2.5px var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 /* Compact 26px variant for toolbar rows */
@@ -125,8 +120,9 @@
 }
 
 .sftp-nav-btn.active {
-  background: var(--bg-accent-soft);
-  color: var(--accent);
+  background: var(--bg-active);
+  color: var(--ink-primary);
+  border-color: var(--border-card);
 }
 
 .sftp-nav-btn:disabled {
@@ -137,7 +133,7 @@
 .sftp-nav-btn:focus-visible {
   outline: none;
   border-color: var(--border-focus);
-  box-shadow: 0 0 0 2.5px var(--focus-ring);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 /* Toolbar */
@@ -238,12 +234,13 @@
 }
 
 .sftp-bookmark-item.active {
-  background: var(--bg-accent-soft);
-  color: var(--accent);
+  background: var(--bg-active);
+  color: var(--ink-primary);
+  font-weight: 500;
 }
 
 .sftp-bookmark-item.pin-action {
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 500;
 }
 
@@ -389,7 +386,7 @@
 .sftp-batch-count {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-text);
   white-space: nowrap;
 }
 
@@ -465,11 +462,11 @@
 }
 
 #filesPane .sftp-row.selected {
-  background: var(--bg-accent-soft);
+  background: var(--bg-active);
 }
 
 #filesPane .sftp-row.active-focus {
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 2px 0 0 var(--border-focus);
 }
 
 .sftp-row-icon {
@@ -480,7 +477,7 @@
 }
 
 /* File-kind color palette (harmonized across all global palettes) */
-.sftp-kind-dir { color: var(--accent); }
+.sftp-kind-dir { color: var(--accent-text); }
 .sftp-kind-config { color: var(--orange); }
 .sftp-kind-shell { color: var(--green); }
 .sftp-kind-archive { color: var(--purple); }
@@ -694,7 +691,7 @@
   white-space: nowrap;
 }
 
-.sftp-transfer-dir-up { color: var(--accent); flex-shrink: 0; }
+.sftp-transfer-dir-up { color: var(--accent-text); flex-shrink: 0; }
 .sftp-transfer-dir-down { color: var(--green); flex-shrink: 0; }
 
 .sftp-transfer-actions {
@@ -710,7 +707,7 @@
   color: var(--ink-tertiary);
 }
 
-.sftp-transfer-status.running { color: var(--accent); }
+.sftp-transfer-status.running { color: var(--accent-text); }
 .sftp-transfer-status.done { color: var(--green); }
 .sftp-transfer-status.error { color: var(--red); }
 
@@ -794,7 +791,7 @@
   padding: 1px 6px;
   border-radius: var(--radius-full, 9999px);
   background: var(--bg-accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 500;
 }
 
@@ -937,14 +934,10 @@
 }
 
 .sftp-preset-pill.active {
-  background: var(--bg-accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-  color: var(--accent);
-}
-
-[data-theme="dark"] .sftp-preset-pill.active {
-  border-color: color-mix(in srgb, var(--brand-accent) 55%, transparent);
-  color: var(--brand-accent);
+  background: var(--bg-active);
+  border-color: var(--border-focus);
+  color: var(--ink-primary);
+  font-weight: 500;
 }
 
 /* Properties Detail Modal */

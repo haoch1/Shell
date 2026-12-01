@@ -537,7 +537,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               setQuery('');
             }}
           >
-            <Terminal size={14} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+            <Terminal size={14} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
             <div className="host-meta">
               <div className="host-name">快速连接</div>
               <div className="host-sub mono">

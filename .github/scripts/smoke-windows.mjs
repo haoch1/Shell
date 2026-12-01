@@ -1050,6 +1050,10 @@ async function verifyFrontendUI() {
     await sleep(100);
     await click('#authMode [data-auth="key"]');
     await until(() => evaluate("!!document.querySelector('#keyPath')"), 'private key form');
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 16, y: 16, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 16, y: 16, button: 'left', clickCount: 1 });
+    await sleep(80);
+    assert.equal(await evaluate("!!document.querySelector('#connectDialog')"), true, 'Clicking outside HostModal must keep it open');
     await click('#connectDialog [data-close]');
 
     // A stored password may follow an address change only if the user selects it.
@@ -2550,6 +2554,10 @@ async function verifyFrontendUI() {
     await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await until(() => evaluate("!document.querySelector('#confirmDeleteDialog')"), 'Escape closes delete host confirmation dialog');
     assert.equal(await evaluate("!!document.querySelector('#connectDialog')"), true, 'Escape on delete confirm must keep underlying HostModal open');
+    await call('Input.dispatchMouseEvent', { type: 'mousePressed', x: 16, y: 16, button: 'left', clickCount: 1 });
+    await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 16, y: 16, button: 'left', clickCount: 1 });
+    await sleep(80);
+    assert.equal(await evaluate("!!document.querySelector('#connectDialog')"), true, 'Clicking outside edit HostModal must keep it open');
     await click('#connectDialog [data-close]');
     await until(() => evaluate("!document.querySelector('#connectDialog')"), 'closed edit host modal');
 

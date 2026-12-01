@@ -165,12 +165,14 @@ export const HostModal: React.FC<HostModalProps> = ({
   const jumpCandidates = allProfiles.filter((p) => p.id !== profile?.id);
 
   return (
-    <div id="connectDialog" className="modal-backdrop" onClick={onClose}>
+    <div id="connectDialog" className="modal-backdrop">
       <form
         id="connectionForm"
         className="modal-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="profileTitle"
         autoComplete="off"
-        onClick={(e) => e.stopPropagation()}
         onSubmit={(e) => {
           e.preventDefault();
           void submit(true);

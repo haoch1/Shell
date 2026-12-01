@@ -307,7 +307,6 @@ const BRIDGE_MOCK_SCRIPT = `
     DeleteProfile: async (id) => { profiles = profiles.filter(x => x.id !== id); },
     DeleteProfiles: async (ids) => { const drop = new Set(ids); profiles = profiles.filter(x => !drop.has(x.id)); },
     SetProfilesGroup: async (ids, group) => { const set = new Set(ids); const g = (group || '').trim(); profiles = profiles.map(x => set.has(x.id) ? { ...x, group: g } : x); },
-    ClearRecentHosts: async () => { profiles = profiles.map(x => ({ ...x, lastUsedAt: 0 })); },
     ForgetSecret: async () => {},
     PickKey: async () => '',
     PickAndParseImportFiles: async () => ({
@@ -807,10 +806,10 @@ async function verifyFrontendUI() {
     await click('button[aria-label="切换深浅色外观"]');
     await until(() => evaluate("window.go.main.App.GetSettings().then(s => s.theme === 'light')"), 'persisted light theme');
 
-    // Verify IP privacy hiding toggle (#toggleHideIpBtn) omits IPs cleanly with zero layout jump
+    // Verify welcome screen omits recent hosts section and IP privacy toggle (#toggleHideIpBtn) omits IPs cleanly with zero layout jump
+    assert.equal(await evaluate("document.querySelectorAll('.recent-section, .recent-card').length"), 0, 'Expected welcome screen not to render recent hosts section');
     const beforeHideLayout = await evaluate(`(() => ({
       rowHeights: [...document.querySelectorAll('.host-row')].map(el => el.getBoundingClientRect().height),
-      cardHeights: [...document.querySelectorAll('.recent-card')].map(el => el.getBoundingClientRect().height),
     }))()`);
     await click('#toggleHideIpBtn');
     await until(() => evaluate("window.go.main.App.GetSettings().then(s => s.hideHostIp === true)"), 'persisted hideHostIp=true');
@@ -821,10 +820,8 @@ async function verifyFrontendUI() {
       const hideStyle = hideBtn ? getComputedStyle(hideBtn) : null;
       return {
         sidebarText: document.querySelector('.sidebar-list')?.textContent || '',
-        recentText: document.querySelector('.recent-grid')?.textContent || '',
         hiddenSubCount: document.querySelectorAll('.host-row .host-sub[data-ip-hidden="true"]').length,
         rowHeights: [...document.querySelectorAll('.host-row')].map(el => el.getBoundingClientRect().height),
-        cardHeights: [...document.querySelectorAll('.recent-card')].map(el => el.getBoundingClientRect().height),
         hideBtnHasActive: Boolean(hideBtn?.classList.contains('active')),
         hideBtnBg: hideStyle?.backgroundColor || '',
         hideBtnBorderWidth: hideStyle?.borderTopWidth || '',
@@ -850,20 +847,15 @@ async function verifyFrontendUI() {
         !hiddenPrivacy.sidebarText.includes('10.24.0.10') &&
         !hiddenPrivacy.sidebarText.includes('2406:da18') &&
         !hiddenPrivacy.sidebarText.includes('192.168.1.88') &&
-        !hiddenPrivacy.sidebarText.includes('•') &&
-        !hiddenPrivacy.recentText.includes('10.24.0.10') &&
-        !hiddenPrivacy.recentText.includes('2406:da18') &&
-        !hiddenPrivacy.recentText.includes('192.168.1.88') &&
-        !hiddenPrivacy.recentText.includes('•'),
-      'Expected sidebar & recent cards to omit IPs cleanly with zero dots when hideHostIp is enabled, got ' + JSON.stringify(hiddenPrivacy),
+        !hiddenPrivacy.sidebarText.includes('•'),
+      'Expected sidebar rows to omit IPs cleanly with zero dots when hideHostIp is enabled, got ' + JSON.stringify(hiddenPrivacy),
     );
     assert.ok(
-      hiddenPrivacy.rowHeights.every((h, i) => Math.abs(h - beforeHideLayout.rowHeights[i]) <= 2) &&
-        hiddenPrivacy.cardHeights.every((h, i) => Math.abs(h - beforeHideLayout.cardHeights[i]) <= 2),
-      'Expected stable row/card heights when hiding IPs (zero layout shift): before=' +
+      hiddenPrivacy.rowHeights.every((h, i) => Math.abs(h - beforeHideLayout.rowHeights[i]) <= 2),
+      'Expected stable row heights when hiding IPs (zero layout shift): before=' +
         JSON.stringify(beforeHideLayout) +
         ' after=' +
-        JSON.stringify({ rowHeights: hiddenPrivacy.rowHeights, cardHeights: hiddenPrivacy.cardHeights }),
+        JSON.stringify({ rowHeights: hiddenPrivacy.rowHeights }),
     );
     await shot('18-Privacy-HideIP');
     await click('#toggleHideIpBtn');

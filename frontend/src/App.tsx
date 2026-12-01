@@ -802,16 +802,6 @@ export const App: React.FC = () => {
     [openSession, setHostModal],
   );
 
-  const handleClearRecent = useCallback(async () => {
-    try {
-      await getApi().ClearRecentHosts();
-      setProfiles((prev) => prev.map((p) => ({ ...p, lastUsedAt: 0 })));
-      toast('已清空最近使用记录');
-    } catch (ex) {
-      toast(errorMessage(ex));
-    }
-  }, [toast]);
-
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
       if (!hasDesktopBridge()) return;
@@ -1984,15 +1974,9 @@ export const App: React.FC = () => {
               {tabs.length === 0 ? (
                 <WelcomeView
                   profiles={profiles}
-                  hideHostIp={Boolean(settings.hideHostIp)}
-                  onConnect={(p) => connectOrPromptProfile(p, false)}
                   onQuickConnect={handleQuickConnect}
                   onNewConnection={() => setHostModal({ open: true, profile: null })}
                   onImportSSH={() => setImportOpen(true)}
-                  onClearRecent={() => void handleClearRecent()}
-                  onOpenKeys={() => setSettingsModal({ open: true, tab: 'keys' })}
-                  onOpenSettings={() => setSettingsModal({ open: true, tab: 'appearance' })}
-                  onOpenPalette={() => setPaletteOpen(true)}
                 />
               ) : (
                 <SplitWorkspace

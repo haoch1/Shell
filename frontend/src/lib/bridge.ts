@@ -45,7 +45,6 @@ interface GoAppBindings {
   DeleteProfile(id: string): Promise<void>;
   DeleteProfiles(ids: string[]): Promise<void>;
   SetProfilesGroup?(ids: string[], group: string): Promise<void>;
-  ClearRecentHosts(): Promise<void>;
   ForgetSecret(id: string): Promise<void>;
   PickKey(): Promise<string>;
 

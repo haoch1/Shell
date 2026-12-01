@@ -606,14 +606,6 @@ func (a *App) SetProfilesGroup(ids []string, group string) error {
 	return err
 }
 
-func (a *App) ClearRecentHosts() error {
-	err := local.ClearRecentProfiles()
-	if err == nil {
-		a.invalidateProfileCache()
-	}
-	return err
-}
-
 func (a *App) ForgetSecret(id string) error {
 	err := local.ForgetSecret(id)
 	if err == nil {

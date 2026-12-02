@@ -13,10 +13,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -73,12 +75,19 @@ func (s *Session) fileClient() (*sftp.Client, error) {
 }
 
 func isSFTPConnectionBroken(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
+	// Winsock reports connection resets with a different errno than ECONNRESET.
+	const wsaECONNRESET = syscall.Errno(10054)
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
 		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF)
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		(runtime.GOOS == "windows" && errors.Is(err, wsaECONNRESET)) {
+		return true
+	}
+	var statusErr *sftp.StatusError
+	return errors.As(err, &statusErr) && statusErr != nil && statusErr.FxCode() == sftp.ErrSSHFxConnectionLost
 }
 
 // resetFileClientOnErr clears a dead SFTP subsystem client so subsequent operations reopen it cleanly.

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -810,16 +811,26 @@ func TestSFTPResetOnEOFAndOverwritePreservesModeAndDeleteContext(t *testing.T) {
 		t.Fatalf("expected context.Canceled from DeleteContext, got %v", err)
 	}
 
-	// 4. resetFileClientOnErr clears s.files on io.EOF, io.ErrUnexpectedEOF, and sftp.ErrSSHFxConnectionLost,
-	// and does NOT clear s.files on normal errors like os.ErrNotExist.
-	for _, brokenErr := range []error{sftp.ErrSSHFxConnectionLost, io.EOF, io.ErrUnexpectedEOF} {
-		s2 := newInMemSFTPSession(t, 0)
-		orig := s2.files
-		s2.resetFileClientOnErr(orig, os.ErrNotExist)
-		if s2.files == nil {
-			t.Fatalf("non-connection error must not reset s.files")
+	// 4. Application errors preserve s.files. Disconnect errors clear it.
+	orig := s.files
+	for _, normalErr := range []error{os.ErrNotExist, os.ErrPermission, &sftp.StatusError{Code: uint32(sftp.ErrSSHFxFailure)}} {
+		s.resetFileClientOnErr(orig, normalErr)
+		if s.files != orig {
+			t.Fatalf("application error %v must preserve s.files", normalErr)
 		}
-		s2.resetFileClientOnErr(orig, brokenErr)
+	}
+	for _, brokenErr := range []error{
+		sftp.ErrSSHFxConnectionLost,
+		&sftp.StatusError{Code: uint32(sftp.ErrSSHFxConnectionLost)},
+		io.EOF,
+		io.ErrUnexpectedEOF,
+		io.ErrClosedPipe,
+		net.ErrClosed,
+		&net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed},
+		&net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ECONNRESET)},
+	} {
+		s2 := newInMemSFTPSession(t, 0)
+		s2.resetFileClientOnErr(s2.files, brokenErr)
 		if s2.files != nil {
 			t.Fatalf("expected s.files to be reset on %v", brokenErr)
 		}

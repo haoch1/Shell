@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { connectedProfilePanes, detachPaneToTab, movePane, nearestEdge, paneGeometry } from '../src/lib/paneLayout.ts';
+import {
+  connectedProfilePanes,
+  detachPaneToTab,
+  equalizeSplitAt,
+  findAdjacentPane,
+  movePane,
+  nearestEdge,
+  paneGeometry,
+} from '../src/lib/paneLayout.ts';
 
 const leaf = paneId => ({type: 'leaf', paneId, sessionId: 'session-' + paneId});
 const branch = (first, second) => ({type: 'split', id: 'divider-' + first.paneId, direction: 'horizontal', ratio: 0.5, first, second});
@@ -94,4 +102,110 @@ test('detachPaneToTab preserves remaining split broadcast/focus and ignores inva
   assert.equal(detachPaneToTab(single, 'S', 's', 'D', 'Nope'), single);
   assert.equal(detachPaneToTab([three], 'missing', 'a', 'D', 'Nope')[0], three);
   assert.equal(detachPaneToTab([three], 'A', 'missing', 'D', 'Nope')[0], three);
+});
+
+const split = (id, direction, ratio, first, second) => ({type: 'split', id, direction, ratio, first, second});
+
+test('findAdjacentPane navigates all four directions across 2x2 grids, 3-column splits, and edges', () => {
+  assert.equal(findAdjacentPane(leaf('only'), 'only', 'right'), null);
+  assert.equal(findAdjacentPane(leaf('only'), 'missing', 'left'), null);
+
+  // 2x2 grid:
+  //   a | b
+  //   --+--
+  //   c | d
+  const grid = split(
+    'root-v',
+    'vertical',
+    0.5,
+    split('top-h', 'horizontal', 0.5, leaf('a'), leaf('b')),
+    split('bot-h', 'horizontal', 0.5, leaf('c'), leaf('d')),
+  );
+
+  assert.equal(findAdjacentPane(grid, 'a', 'right'), 'b');
+  assert.equal(findAdjacentPane(grid, 'a', 'down'), 'c');
+  assert.equal(findAdjacentPane(grid, 'a', 'left'), null);
+  assert.equal(findAdjacentPane(grid, 'a', 'up'), null);
+
+  assert.equal(findAdjacentPane(grid, 'b', 'left'), 'a');
+  assert.equal(findAdjacentPane(grid, 'b', 'down'), 'd');
+  assert.equal(findAdjacentPane(grid, 'b', 'right'), null);
+  assert.equal(findAdjacentPane(grid, 'b', 'up'), null);
+
+  assert.equal(findAdjacentPane(grid, 'c', 'up'), 'a');
+  assert.equal(findAdjacentPane(grid, 'c', 'right'), 'd');
+  assert.equal(findAdjacentPane(grid, 'c', 'left'), null);
+  assert.equal(findAdjacentPane(grid, 'c', 'down'), null);
+
+  assert.equal(findAdjacentPane(grid, 'd', 'up'), 'b');
+  assert.equal(findAdjacentPane(grid, 'd', 'left'), 'c');
+  assert.equal(findAdjacentPane(grid, 'd', 'right'), null);
+  assert.equal(findAdjacentPane(grid, 'd', 'down'), null);
+
+  // 3-column layout: a | b | c (never skips over immediate neighbor b)
+  const threeCols = split('c1', 'horizontal', 0.33, leaf('a'), split('c2', 'horizontal', 0.5, leaf('b'), leaf('c')));
+  assert.equal(findAdjacentPane(threeCols, 'a', 'right'), 'b');
+  assert.equal(findAdjacentPane(threeCols, 'b', 'right'), 'c');
+  assert.equal(findAdjacentPane(threeCols, 'c', 'left'), 'b');
+  assert.equal(findAdjacentPane(threeCols, 'b', 'left'), 'a');
+});
+
+test('findAdjacentPane resolves T-junction and asymmetric nested splits intuitively', () => {
+  // Tall left pane 'a', right column split unevenly into 'b' (top 30%) and 'c' (bottom 70%)
+  const asymT = split(
+    'root-h',
+    'horizontal',
+    0.5,
+    leaf('a'),
+    split('right-v', 'vertical', 0.3, leaf('b'), leaf('c')),
+  );
+  // a's vertical center (0.5) falls inside c [0.3, 1.0]
+  assert.equal(findAdjacentPane(asymT, 'a', 'right'), 'c');
+  assert.equal(findAdjacentPane(asymT, 'b', 'left'), 'a');
+  assert.equal(findAdjacentPane(asymT, 'c', 'left'), 'a');
+  assert.equal(findAdjacentPane(asymT, 'b', 'down'), 'c');
+  assert.equal(findAdjacentPane(asymT, 'c', 'up'), 'b');
+
+  // Symmetric T-junction breaks exact tie deterministically toward top-most pane 'b'
+  const symT = split(
+    'root-h',
+    'horizontal',
+    0.5,
+    leaf('a'),
+    split('right-v', 'vertical', 0.5, leaf('b'), leaf('c')),
+  );
+  assert.equal(findAdjacentPane(symT, 'a', 'right'), 'b');
+
+  // Nested 3-row right column: a's center (0.5) hits middle pane 'm'
+  const threeRowsRight = split(
+    'root-h',
+    'horizontal',
+    0.5,
+    leaf('a'),
+    split('r1', 'vertical', 0.33, leaf('top'), split('r2', 'vertical', 0.5, leaf('mid'), leaf('bot'))),
+  );
+  assert.equal(findAdjacentPane(threeRowsRight, 'a', 'right'), 'mid');
+});
+
+test('equalizeSplitAt resets only the targeted split ratio to 0.5', () => {
+  const tree = split(
+    'outer',
+    'horizontal',
+    0.72,
+    leaf('a'),
+    split('inner', 'vertical', 0.28, leaf('b'), leaf('c')),
+  );
+
+  const eqInner = equalizeSplitAt(tree, 'inner');
+  assert.equal(eqInner.ratio, 0.72);
+  assert.equal(eqInner.second.ratio, 0.5);
+  // Original tree is not mutated
+  assert.equal(tree.second.ratio, 0.28);
+
+  const eqOuter = equalizeSplitAt(tree, 'outer');
+  assert.equal(eqOuter.ratio, 0.5);
+  assert.equal(eqOuter.second.ratio, 0.28);
+
+  const eqLeaf = equalizeSplitAt(leaf('solo'), 'outer');
+  assert.deepEqual(eqLeaf, leaf('solo'));
 });

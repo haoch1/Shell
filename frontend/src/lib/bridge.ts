@@ -46,6 +46,9 @@ interface GoAppBindings {
   DeleteProfiles(ids: string[]): Promise<void>;
   SetProfilesGroup?(ids: string[], group: string): Promise<void>;
   ForgetSecret(id: string): Promise<void>;
+  SaveProxySecret?(profileId: string, secret: string): Promise<void>;
+  LoadProxySecret?(profileId: string): Promise<string>;
+  DeleteProxySecret?(profileId: string): Promise<void>;
   PickKey(): Promise<string>;
 
   PickAndParseImportFiles(): Promise<ImportPreviewResult>;
@@ -55,6 +58,7 @@ interface GoAppBindings {
   ExportHosts(ids: string[], format: HostExportFormat): Promise<HostExportResult>;
 
   Connect(id: string, p: Profile, secret: string, remember: boolean, cols: number, rows: number): Promise<void>;
+  TestConnection?(p: Profile, secret: string): Promise<number>;
   LocalShells?(): Promise<LocalShellProfile[]>;
   StartLocalTerminal?(id: string, shellId: string, cwd: string, cols: number, rows: number): Promise<LocalShellProfile>;
   Disconnect(id: string): Promise<void>;
@@ -145,16 +149,42 @@ declare global {
   }
 }
 
+function getOptionalApp(): GoAppBindings | undefined {
+  return typeof window !== 'undefined' ? window.go?.main?.App : undefined;
+}
+
 export function getApi(): GoAppBindings {
-  const api = window.go?.main?.App;
+  const api = getOptionalApp();
   if (!api) {
     throw new Error('桌面桥接不可用，请从 Shell.exe 启动应用。');
   }
   return api;
 }
 
+export async function TestConnection(p: Profile, secret: string): Promise<number> {
+  const fn = getOptionalApp()?.TestConnection;
+  if (!fn) {
+    throw new Error('桌面桥接不可用或当前版本不支持测试连接。');
+  }
+  return await fn(p, secret);
+}
+
+export async function SaveProxySecret(profileId: string, secret: string): Promise<void> {
+  await getOptionalApp()?.SaveProxySecret?.(profileId, secret);
+}
+
+export async function LoadProxySecret(profileId: string): Promise<string> {
+  const fn = getOptionalApp()?.LoadProxySecret;
+  if (!fn) return '';
+  return await fn(profileId);
+}
+
+export async function DeleteProxySecret(profileId: string): Promise<void> {
+  await getOptionalApp()?.DeleteProxySecret?.(profileId);
+}
+
 export function hasDesktopBridge(): boolean {
-  return Boolean(window.go?.main?.App && window.runtime);
+  return typeof window !== 'undefined' && Boolean(window.go?.main?.App && window.runtime);
 }
 
 export function getRuntime(): WailsRuntime | undefined {

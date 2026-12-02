@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, X } from 'lucide-react';
 import type { AuthMode, HostAgentAccess, HostIconId, Profile, ProfileColor, ProxyType, SystemProxyInfo } from '../types/shell';
 import { PROFILE_COLORS } from '../lib/themes';
-import { errorMessage, getApi } from '../lib/bridge';
+import { errorMessage, getApi, TestConnection } from '../lib/bridge';
+import { formatConnectError } from '../lib/connectError';
 import { HOST_ICONS, HostIcon } from './HostIcon';
 import { Checkbox } from './ui/Checkbox';
 import { ComboBox } from './ui/ComboBox';
@@ -12,6 +13,7 @@ interface HostModalProps {
   profile: Profile | null;
   allProfiles: Profile[];
   existingGroups: string[];
+  defaultKeepAlive?: number;
   onClose: () => void;
   onSave: (p: Profile, secret: string, remember: boolean, keepExisting: boolean, andConnect: boolean) => Promise<void>;
   onDelete?: (p: Profile) => void;
@@ -25,6 +27,7 @@ export const HostModal: React.FC<HostModalProps> = ({
   profile,
   allProfiles,
   existingGroups,
+  defaultKeepAlive,
   onClose,
   onSave,
   onDelete,
@@ -58,12 +61,38 @@ export const HostModal: React.FC<HostModalProps> = ({
   const [proxyUser, setProxyUser] = useState(profile?.proxyUser ?? '');
   const [agentAccess, setAgentAccess] = useState<HostAgentAccess>(profile?.agentAccess ?? '');
   const [forwardAgent, setForwardAgent] = useState(Boolean(profile?.forwardAgent));
-  const [keepAliveSec, setKeepAliveSec] = useState(String(profile?.keepAliveSec ?? 30));
+  const [keepAliveSec, setKeepAliveSec] = useState(
+    String(profile?.keepAliveSec ?? defaultKeepAlive ?? 30),
+  );
   const [startupCommand, setStartupCommand] = useState(profile?.startupCommand ?? '');
   const [notes, setNotes] = useState(profile?.notes ?? '');
   const [sysProxy, setSysProxy] = useState<SystemProxyInfo | null>(null);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; text: string; detail?: string } | null>(null);
   const [err, setErr] = useState('');
+  const testSeqRef = useRef(0);
+
+  // Clear stale connection test feedback whenever any connection-affecting field is edited
+  useEffect(() => {
+    testSeqRef.current++;
+    setTesting(false);
+    setTestResult(null);
+  }, [
+    host,
+    port,
+    user,
+    auth,
+    keyPath,
+    visibleSecret,
+    jumpHostId,
+    proxyType,
+    proxyHost,
+    proxyPort,
+    proxyUser,
+    forwardAgent,
+    keepAliveSec,
+  ]);
 
   useEffect(() => {
     void getApi().DetectSystemProxy?.().then(setSysProxy).catch(() => {});
@@ -106,50 +135,101 @@ export const HostModal: React.FC<HostModalProps> = ({
     }
   };
 
-  const submit = async (andConnect: boolean) => {
-    if (saving) return;
+  const validateAndBuildDraft = (): Profile | null => {
     const pNum = Number(port || 22);
     if (!host.trim() || !user.trim() || !Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+      if (tab !== 'basic') setTab('basic');
       setErr('请填写有效的主机地址、用户名与端口 (1-65535)。');
-      return;
+      return null;
     }
     if (auth === 'key' && !keyPath.trim()) {
+      if (tab !== 'basic') setTab('basic');
       setErr('私钥认证需要选择或填写私钥文件路径。');
-      return;
+      return null;
     }
+    const useCustomProxy = proxyType === 'socks5' || proxyType === 'http';
+    const proxyPNum = useCustomProxy ? Number(proxyPort) : 0;
+    if (useCustomProxy && (!proxyHost.trim() || !Number.isInteger(proxyPNum) || proxyPNum < 1 || proxyPNum > 65535)) {
+      if (tab !== 'advanced') setTab('advanced');
+      setErr('请填写有效的代理主机地址与端口 (1-65535)。');
+      return null;
+    }
+    return {
+      id: profile?.id ?? '',
+      name: name.trim(),
+      host: host.trim(),
+      port: pNum,
+      user: user.trim(),
+      auth,
+      keyPath: auth === 'key' ? keyPath.trim() : '',
+      group: group.trim(),
+      tags: tags
+        .split(/[,，]/)
+        .map((t) => t.trim())
+        .filter(Boolean),
+      color,
+      icon,
+      pinned,
+      jumpHostId,
+      proxyType,
+      proxyHost: useCustomProxy ? proxyHost.trim() : '',
+      proxyPort: useCustomProxy ? proxyPNum : 0,
+      proxyUser: useCustomProxy ? proxyUser.trim() : '',
+      agentAccess,
+      forwardAgent,
+      keepAliveSec: Math.max(0, Math.min(3600, Number(keepAliveSec) || 0)),
+      startupCommand: startupCommand.trim(),
+      notes: notes.trim(),
+      tunnels: profile?.tunnels,
+      lastUsedAt: profile?.lastUsedAt,
+      remembered: profile?.remembered,
+    };
+  };
+
+  const handleTestConnection = async () => {
+    if (saving || testing) return;
+    const draft = validateAndBuildDraft();
+    if (!draft) return;
+    const seq = ++testSeqRef.current;
+    setTesting(true);
+    setErr('');
+    setTestResult(null);
+    try {
+      let testSecret = '';
+      if (auth !== 'agent') {
+        if (secretTouched) {
+          testSecret = secret;
+        } else if (keepExisting) {
+          testSecret = secret || (profile?.id ? await getApi().GetProfileSecret(profile.id).catch(() => '') : '');
+        }
+      }
+      const rttMs = await TestConnection(draft, testSecret);
+      if (seq !== testSeqRef.current) return;
+      const ms = Math.max(0, Math.round(rttMs));
+      setTestResult({ ok: true, text: `✓ 连接成功 · ${ms} ms` });
+    } catch (e) {
+      if (seq !== testSeqRef.current) return;
+      const rawMsg = errorMessage(e);
+      const formatted = formatConnectError(rawMsg);
+      setTestResult({
+        ok: false,
+        text: formatted.title,
+        detail: formatted.detail || rawMsg,
+      });
+    } finally {
+      if (seq === testSeqRef.current) {
+        setTesting(false);
+      }
+    }
+  };
+
+  const submit = async (andConnect: boolean) => {
+    if (saving) return;
+    const payload = validateAndBuildDraft();
+    if (!payload) return;
     setSaving(true);
     setErr('');
     try {
-      const payload: Profile = {
-        id: profile?.id ?? '',
-        name: name.trim(),
-        host: host.trim(),
-        port: pNum,
-        user: user.trim(),
-        auth,
-        keyPath: auth === 'key' ? keyPath.trim() : '',
-        group: group.trim(),
-        tags: tags
-          .split(/[,，]/)
-          .map((t) => t.trim())
-          .filter(Boolean),
-        color,
-        icon,
-        pinned,
-        jumpHostId,
-        proxyType,
-        proxyHost: proxyType === 'socks5' || proxyType === 'http' ? proxyHost.trim() : '',
-        proxyPort: proxyType === 'socks5' || proxyType === 'http' ? Number(proxyPort) || 0 : 0,
-        proxyUser: proxyType === 'socks5' || proxyType === 'http' ? proxyUser.trim() : '',
-        agentAccess,
-        forwardAgent,
-        keepAliveSec: Math.max(0, Math.min(3600, Number(keepAliveSec) || 0)),
-        startupCommand: startupCommand.trim(),
-        notes: notes.trim(),
-        tunnels: profile?.tunnels,
-        lastUsedAt: profile?.lastUsedAt,
-        remembered: profile?.remembered,
-      };
       let submittedSecret = secretTouched ? secret : '';
       if (andConnect && keepExisting && !remember && profile) {
         submittedSecret = secret || await getApi().GetProfileSecret(profile.id);
@@ -278,6 +358,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                       id="password"
                       type={showSecret ? 'text' : 'password'}
                       className="input"
+                      autoFocus={Boolean(profile?.host)}
                       autoComplete="off"
                       placeholder={
                         keepExisting
@@ -309,6 +390,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                       <input
                         id="keyPath"
                         className="input mono"
+                        autoFocus={Boolean(profile?.host && !profile?.keyPath)}
                         placeholder="C:\Users\...\id_ed25519"
                         value={keyPath}
                         onChange={(e) => setKeyPath(e.target.value)}
@@ -325,6 +407,7 @@ export const HostModal: React.FC<HostModalProps> = ({
                         id="passphrase"
                         type={showSecret ? 'text' : 'password'}
                         className="input"
+                        autoFocus={Boolean(profile?.host && profile?.keyPath)}
                         autoComplete="off"
                         placeholder={
                           keepExisting ? '已加密保存，留空沿用' : '输入私钥解锁口令'
@@ -611,16 +694,35 @@ export const HostModal: React.FC<HostModalProps> = ({
               id="deleteProfile"
               type="button"
               className="btn btn-danger"
-              style={{ marginRight: 'auto' }}
               onClick={() => onDelete(profile)}
             >
               删除
             </button>
           )}
-          <button id="saveOnly" type="button" className="btn" disabled={saving} onClick={() => void submit(false)}>
+          <div style={{ marginRight: 'auto', minWidth: 0, display: 'flex', alignItems: 'center' }}>
+            {testResult && (
+              <span
+                className={`host-test-result ${testResult.ok ? 'is-ok' : 'is-err'}`}
+                role="status"
+                title={testResult.detail || testResult.text}
+              >
+                {testResult.text}
+              </span>
+            )}
+          </div>
+          <button
+            id="testConnection"
+            type="button"
+            className="btn"
+            disabled={saving || testing}
+            onClick={() => void handleTestConnection()}
+          >
+            {testing ? '测试中…' : '测试连接'}
+          </button>
+          <button id="saveOnly" type="button" className="btn" disabled={saving || testing} onClick={() => void submit(false)}>
             仅保存
           </button>
-          <button id="connect" type="submit" className="btn btn-primary" style={{ minWidth: 96 }} disabled={saving}>
+          <button id="connect" type="submit" className="btn btn-primary" style={{ minWidth: 96 }} disabled={saving || testing}>
             {saving ? '处理中…' : '保存并连接'}
           </button>
         </div>

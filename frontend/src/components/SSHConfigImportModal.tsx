@@ -32,6 +32,7 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
   const [showGroupOverride, setShowGroupOverride] = useState(false);
   const [busy, setBusy] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [dropActive, setDropActive] = useState(false);
   const [err, setErr] = useState('');
 
   const applyResult = (fmt: string, list: ImportedHost[]) => {
@@ -80,8 +81,20 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
   };
 
   useEffect(() => {
+    if (!dropActive) return;
+    const clear = () => setDropActive(false);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('blur', clear);
+    };
+  }, [dropActive]);
+
+  useEffect(() => {
     return onDesktopEvent<[{ paths: string[] }]>('shell:filedrop', async (payload) => {
-      if (!payload?.paths?.length) return;
+      setDropActive(false);
+      if (!payload?.paths?.length || importing) return;
       setBusy(true);
       setErr('');
       try {
@@ -95,15 +108,15 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
         setBusy(false);
       }
     });
-  }, []);
+  }, [importing]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !importing) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, importing]);
 
   const chosen = hosts.filter((_, idx) => selected[idx]);
   const allSelected = hosts.length > 0 && chosen.length === hosts.length;
@@ -133,15 +146,48 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
   };
 
   return (
-    <div id="importDialog" className="modal-backdrop" onClick={onClose}>
+    <div
+      id="importDialog"
+      className="modal-backdrop"
+      onClick={() => {
+        if (!importing) onClose();
+      }}
+    >
       <div
         className="modal-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="导入配置"
         style={{ width: 'min(600px, calc(100vw - 40px))', maxWidth: 600, ['--wails-drop-target' as string]: 'drop' }}
         onClick={(e) => e.stopPropagation()}
+        onDragOver={(e) => {
+          const types = e.dataTransfer?.types;
+          const hasFiles = Boolean(types && Array.from(types).includes('Files'));
+          if (!hasFiles || importing) return;
+          e.preventDefault();
+          if (!dropActive) setDropActive(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+            setDropActive(false);
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDropActive(false);
+        }}
       >
         <div className="modal-header">
           <h2>导入配置</h2>
-          <button type="button" className="icon-btn" aria-label="关闭" onClick={onClose}>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭"
+            disabled={importing}
+            onClick={() => {
+              if (!importing) onClose();
+            }}
+          >
             <X size={15} />
           </button>
         </div>
@@ -151,8 +197,8 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
             <button
               id="pickImportFilesBtn"
               type="button"
-              className="soft-card"
-              disabled={busy}
+              className={`soft-card import-drop-card ${dropActive ? 'is-drop-active' : ''}`.trim()}
+              disabled={busy || importing}
               style={{
                 cursor: 'pointer',
                 alignItems: 'center',
@@ -170,7 +216,7 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
               id="scanOpenSSHBtn"
               type="button"
               className="soft-card"
-              disabled={busy}
+              disabled={busy || importing}
               style={{
                 cursor: 'pointer',
                 alignItems: 'center',
@@ -272,7 +318,14 @@ export const SSHConfigImportModal: React.FC<SSHConfigImportModalProps> = ({ onCl
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn" onClick={onClose}>
+          <button
+            type="button"
+            className="btn"
+            disabled={importing}
+            onClick={() => {
+              if (!importing) onClose();
+            }}
+          >
             取消
           </button>
           <button

@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Terminal } from '@xterm/xterm';
+import { Terminal, type ILinkHandler } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
 import { WebLinksAddon } from '@xterm/addon-web-links';
@@ -8,6 +8,8 @@ import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebglAddon } from '@xterm/addon-webgl';
 import '@xterm/xterm/css/xterm.css';
 import {
+  Activity,
+  ArrowDown,
   ArrowRight,
   ArrowUpRight,
   Check,
@@ -16,16 +18,20 @@ import {
   Download,
   Eraser,
   FolderOpen,
+  FolderSync,
   Loader2,
+  Maximize2,
+  Minimize2,
   Pencil,
   RotateCw,
   Search,
   SplitSquareHorizontal,
   SplitSquareVertical,
+  TextSelect,
   X,
 } from 'lucide-react';
-import type { AppSettings, ConnectStage, SessionRecord } from '../types/shell';
-import { getTerminalTheme } from '../lib/themes';
+import type { AppSettings, ConnectStage, SessionRecord, TabProgressState } from '../types/shell';
+import { getTerminalTheme, profileColorHex } from '../lib/themes';
 import { resolveTerminalFontFamily } from '../lib/terminalFont';
 import { formatConnectError } from '../lib/connectError';
 import { TerminalHighlighter } from '../lib/terminalHighlight';
@@ -38,6 +44,31 @@ import { HostIcon } from './HostIcon';
 
 type MilestoneStage = Exclude<ConnectStage, 'error'>;
 type MilestoneState = 'pending' | 'active' | 'done' | 'error';
+
+const MAX_OSC52_BYTES = 512 * 1024;
+
+// Cancel incomplete escapes and preserve the cursor if the primary buffer is already active.
+const RECONNECT_MODE_RESET =
+  '\x18\x1b7\x1b[?1049l\x1b[!p' +
+  '\x1b[?2004l\x1b[?1004l' +
+  '\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1016l' +
+  '\x1b[0m\x1b[?25h';
+
+function isSafeExternalUri(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:';
+  } catch {
+    return false;
+  }
+}
+
+function truncateLinkUrl(uri: string, maxLen = 64): string {
+  if (uri.length <= maxLen) return uri;
+  const head = Math.floor(maxLen * 0.65);
+  const tail = maxLen - head - 1;
+  return `${uri.slice(0, head)}…${uri.slice(-tail)}`;
+}
 
 const MILESTONE_META: Record<
   MilestoneStage,
@@ -105,12 +136,20 @@ interface TerminalPaneProps {
   session: SessionRecord;
   jumpHostName?: string;
   settings: AppSettings;
+  visible?: boolean;
   focused: boolean;
   multiPane: boolean;
+  isZoomed?: boolean;
+  onToggleZoomPane?: (paneId: string) => void;
   onFocus: () => void;
   onInput: (data: string | Uint8Array) => void;
   onResize: (cols: number, rows: number) => void;
   onCwdChange?: (dir: string) => void;
+  onSyncSftpCwd?: (dir: string) => void;
+  onProbeSession?: (sessionId: string) => void;
+  onTerminalProgress?: (sessionId: string, progress: TabProgressState | null) => void;
+  onTerminalBell?: (sessionId: string) => void;
+  onTerminalTitle?: (sessionId: string, title: string) => void;
   onReconnect: () => void;
   onCancelAutoReconnect?: () => void;
   onEditProfile?: () => void;
@@ -130,12 +169,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
   session,
   jumpHostName,
   settings,
+  visible = true,
   focused,
   multiPane,
+  isZoomed = false,
+  onToggleZoomPane,
   onFocus,
   onInput,
   onResize,
   onCwdChange,
+  onSyncSftpCwd,
+  onProbeSession,
+  onTerminalProgress,
+  onTerminalBell,
+  onTerminalTitle,
   onReconnect,
   onCancelAutoReconnect,
   onEditProfile,
@@ -147,55 +194,126 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
   onExportLog,
   onFontZoom,
 }) => {
+  const paneKey = paneId || session.id;
+  const wrapRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<((options?: FitOptions) => void) | null>(null);
   const highlighterRef = useRef<TerminalHighlighter | null>(null);
+
+  const sessionIdRef = useRef(session.id);
+  const boundSessionIdRef = useRef<string | null>(null);
   const inputRef = useRef(onInput);
   const resizeRef = useRef(onResize);
   const cwdRef = useRef(onCwdChange);
+  const progressRef = useRef(onTerminalProgress);
+  const bellRef = useRef(onTerminalBell);
+  const titleRef = useRef(onTerminalTitle);
   const settingsRef = useRef(settings);
   const zoomRef = useRef(onFontZoom);
   const searchOpenRef = useRef(onOpenSearch);
   const reconnectRef = useRef(onReconnect);
   const stateRef = useRef(session.state);
+  const visibleRef = useRef(visible);
+  const focusedRef = useRef(focused);
+  const pasteEpochRef = useRef(0);
+
+  sessionIdRef.current = session.id;
   inputRef.current = onInput;
   resizeRef.current = onResize;
   cwdRef.current = onCwdChange;
+  progressRef.current = onTerminalProgress;
+  bellRef.current = onTerminalBell;
+  titleRef.current = onTerminalTitle;
   settingsRef.current = settings;
   zoomRef.current = onFontZoom;
   searchOpenRef.current = onOpenSearch;
   reconnectRef.current = onReconnect;
   stateRef.current = session.state;
+  visibleRef.current = visible;
+  focusedRef.current = focused;
+
+  const prevPaneKeyRef = useRef(paneKey);
+  const hadConnectedEverRef = useRef<boolean>(Boolean(session.hasConnected || session.state === 'connected'));
+  if (prevPaneKeyRef.current !== paneKey) {
+    prevPaneKeyRef.current = paneKey;
+    hadConnectedEverRef.current = Boolean(session.hasConnected || session.state === 'connected');
+  } else if (session.hasConnected || session.state === 'connected') {
+    hadConnectedEverRef.current = true;
+  }
+  const hadConnectedEver = hadConnectedEverRef.current;
+
+  const pendingReconnectBannerRef = useRef(false);
+  const prevStateRef = useRef(session.state);
 
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; selection: string } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const ctxMenuPos = useClampedMenuPos(ctxMenu, ctxMenuRef);
   const [connectElapsedMs, setConnectElapsedMs] = useState(0);
   const [copiedErr, setCopiedErr] = useState(false);
-  const [pendingPaste, setPendingPaste] = useState<string | null>(null);
+  const [pendingPaste, setPendingPaste] = useState<{ sessionId: string; text: string; bracketed: boolean } | null>(null);
   const [reconnectLeftSec, setReconnectLeftSec] = useState(0);
+  const [linkTooltip, setLinkTooltip] = useState<{ url: string; left: number; top: number } | null>(null);
+  const [scrollState, setScrollState] = useState<{ scrolledUp: boolean; hasUnread: boolean }>({
+    scrolledUp: false,
+    hasUnread: false,
+  });
+  const scrolledUpRef = useRef(false);
+  const hasUnreadRef = useRef(false);
 
-  const isMultilinePaste = (text: string) => {
-    if (!text) return false;
-    const stripped = text.replace(/\r?\n$/, '');
-    return /[\r\n]/.test(stripped);
+  const restoreTerminalFocus = () => {
+    requestAnimationFrame(() => termRef.current?.focus());
   };
 
-  const requestPaste = (text: string) => {
-    if (!text) return;
-    if (settingsRef.current.confirmMultilinePaste !== false && isMultilinePaste(text)) {
-      setPendingPaste(text);
-      return;
+  const needsPasteConfirm = (text: string): boolean => {
+    if (!text) return false;
+    const stripped = text.replace(/[\r\n]+$/, '');
+    if (/[\r\n]/.test(stripped)) return true;
+    // Also catch single-line pastes ending with \n/\r when terminal is not in bracketed paste mode
+    if (/[\r\n]/.test(text) && !termRef.current?.modes.bracketedPasteMode) return true;
+    return false;
+  };
+  const needsPasteConfirmRef = useRef(needsPasteConfirm);
+  needsPasteConfirmRef.current = needsPasteConfirm;
+
+  const requestPaste = (text: string): boolean => {
+    if (!text) return false;
+    if (settingsRef.current.confirmMultilinePaste !== false && needsPasteConfirm(text)) {
+      setPendingPaste({
+        sessionId: sessionIdRef.current,
+        text,
+        bracketed: Boolean(termRef.current?.modes.bracketedPasteMode),
+      });
+      return true;
     }
-    terminalBus.get(session.id)?.term.paste(text);
+    (termRef.current ?? terminalBus.get(sessionIdRef.current)?.term)?.paste(text);
+    return false;
   };
   const requestPasteRef = useRef(requestPaste);
   requestPasteRef.current = requestPaste;
+
+  const pasteFromClipboard = async (restoreFocus = false) => {
+    if (stateRef.current !== 'connected') return;
+    const epoch = pasteEpochRef.current;
+    const sessionId = sessionIdRef.current;
+    const text = await readFromClipboard();
+    if (
+      epoch !== pasteEpochRef.current ||
+      sessionId !== sessionIdRef.current ||
+      stateRef.current !== 'connected'
+    ) {
+      return;
+    }
+    const openedPrompt = text ? requestPasteRef.current(text) : false;
+    if (restoreFocus && !openedPrompt) restoreTerminalFocus();
+  };
 
   const isAppDark =
     settings.theme === 'dark' ||
     (settings.theme === 'system' && (window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false));
   const preset = getTerminalTheme(settings.terminalTheme, isAppDark);
 
+  // Key xterm lifecycle on paneKey so reconnects preserve the Terminal instance and scrollback buffer.
   useEffect(() => {
     const container = hostRef.current;
     if (!container) return;
@@ -204,6 +322,41 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       settingsRef.current.theme === 'dark' ||
       (settingsRef.current.theme === 'system' &&
         (window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false));
+
+    const showLinkTooltip = (event: MouseEvent, uri: string) => {
+      const wrap = wrapRef.current;
+      if (!wrap) return;
+      const rect = wrap.getBoundingClientRect();
+      const relX = event.clientX - rect.left;
+      const relY = event.clientY - rect.top;
+      const maxW = Math.min(360, Math.max(180, rect.width - 20));
+      const left = Math.max(8, Math.min(relX, rect.width - maxW - 8));
+      const placeBelow = relY < 48;
+      const top = placeBelow ? Math.min(rect.height - 34, relY + 18) : Math.max(8, relY - 36);
+      setLinkTooltip({ url: truncateLinkUrl(uri, 64), left, top });
+    };
+
+    const activateLink = (event: MouseEvent, uri: string) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      if (!isSafeExternalUri(uri)) return;
+      event.preventDefault();
+      void openExternalURL(uri);
+    };
+    const hoverLink = (event: MouseEvent, uri: string) => {
+      if (!isSafeExternalUri(uri)) return;
+      showLinkTooltip(event, uri);
+    };
+    const leaveLink = () => {
+      setLinkTooltip(null);
+    };
+
+    const linkHandler: ILinkHandler = {
+      allowNonHttpProtocols: true,
+      activate: activateLink,
+      hover: hoverLink,
+      leave: leaveLink,
+    };
+
     const term = new Terminal({
       fontFamily: resolveTerminalFontFamily(settingsRef.current.fontFamily),
       fontSize: settingsRef.current.fontSize,
@@ -220,11 +373,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       drawBoldTextInBrightColors: true,
       allowProposedApi: true,
       macOptionIsMeta: true,
+      linkHandler,
     });
+    termRef.current = term;
 
     const fit = new FitAddon();
     const search = new SearchAddon();
-    const links = new WebLinksAddon((_ev, uri) => openExternalURL(uri));
+    const links = new WebLinksAddon(activateLink, {
+      hover: hoverLink,
+      leave: leaveLink,
+    });
     const unicode11 = new Unicode11Addon();
 
     term.loadAddon(fit);
@@ -238,7 +396,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     const onCapturePaste = (ev: ClipboardEvent) => {
       if (stateRef.current !== 'connected' || settingsRef.current.confirmMultilinePaste === false) return;
       const text = ev.clipboardData?.getData('text') ?? '';
-      if (text && /[\r\n]/.test(text.replace(/\r?\n$/, ''))) {
+      if (text && needsPasteConfirmRef.current(text)) {
         ev.preventDefault();
         ev.stopPropagation();
         requestPasteRef.current(text);
@@ -246,19 +404,10 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     };
     container.addEventListener('paste', onCapturePaste, true);
 
-    let webgl: WebglAddon | null = null;
-    if (settingsRef.current.webglEnabled) {
-      try {
-        webgl = new WebglAddon();
-        webgl.onContextLoss(() => {
-          webgl?.dispose();
-          webgl = null;
-        });
-        term.loadAddon(webgl);
-      } catch {
-        webgl = null;
-      }
-    }
+    const onContainerMouseLeave = () => {
+      setLinkTooltip(null);
+    };
+    container.addEventListener('mouseleave', onContainerMouseLeave);
 
     let resizeTimer: number | null = null;
     let settleAnim: Animation | null = null;
@@ -295,6 +444,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         // Ignore transient layout measurements while hidden
       }
     };
+    fitRef.current = doFit;
 
     const debouncedFit = () => {
       if (terminalBus.isLayoutTransitioning()) {
@@ -324,6 +474,35 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       lastRows = rows;
       resizeRef.current(cols, rows);
     });
+
+    const syncScrollState = (fromWrite: boolean) => {
+      const buf = term.buffer.active;
+      const isScrolledUp = buf.type === 'normal' && buf.baseY - buf.viewportY > 2;
+      let nextUnread = hasUnreadRef.current;
+      if (!isScrolledUp) {
+        nextUnread = false;
+      } else if (fromWrite) {
+        nextUnread = true;
+      }
+      if (isScrolledUp !== scrolledUpRef.current || nextUnread !== hasUnreadRef.current) {
+        scrolledUpRef.current = isScrolledUp;
+        hasUnreadRef.current = nextUnread;
+        setScrollState({ scrolledUp: isScrolledUp, hasUnread: nextUnread });
+      }
+    };
+    const scrollDisp = term.onScroll(() => {
+      setLinkTooltip(null);
+      syncScrollState(false);
+    });
+    const writeParsedDisp = term.onWriteParsed(() => syncScrollState(true));
+
+    const bellDisp = term.onBell(() => {
+      bellRef.current?.(sessionIdRef.current);
+    });
+    const titleDisp = term.onTitleChange((title) => {
+      titleRef.current?.(sessionIdRef.current, title);
+    });
+
     // Track OSC 7 working directory updates emitted by modern shells (bash/zsh/fish) so SFTP opens directly in CWD
     const osc7Disp = term.parser.registerOscHandler(7, (data) => {
       try {
@@ -338,7 +517,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       }
       return false;
     });
-    // Track Windows Terminal standard OSC 9;9 working directory updates (\x1b]9;9;<cwd>\x07)
+
+    // Track OSC 9;9 CWD updates and OSC 9;4 task progress updates (\x1b]9;4;<state>[;<pct>]\x07)
     const osc9Disp = term.parser.registerOscHandler(9, (data) => {
       if (data.startsWith('9;')) {
         const rawPath = data.slice(2).replace(/^"(.*)"$/, '$1').trim();
@@ -347,57 +527,214 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         }
         return true;
       }
+      if (data === '4') {
+        progressRef.current?.(sessionIdRef.current, null);
+        return true;
+      }
+      if (data.startsWith('4;')) {
+        const parts = data.slice(2).split(';');
+        const st = Number.parseInt(parts[0] ?? '', 10);
+        if (st === 0) {
+          progressRef.current?.(sessionIdRef.current, null);
+          return true;
+        }
+        if (st === 1 || st === 2 || st === 3 || st === 4) {
+          const rawStr = (parts[1] ?? '').trim();
+          const defaultPct = st === 2 ? 100 : 0;
+          const parsed = rawStr ? Number.parseInt(rawStr, 10) : defaultPct;
+          const progress = st === 3 ? 0 : Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : defaultPct;
+          progressRef.current?.(sessionIdRef.current, { state: st, progress });
+          return true;
+        }
+      }
       return false;
     });
-    const selDisp = term.onSelectionChange(() => {
-      if (settingsRef.current.copyOnSelect && term.hasSelection()) {
-        const text = term.getSelection();
+
+    // OSC 52 remote clipboard (write-only, max 512 KiB decoded UTF-8, explicitly ignoring '?' read queries)
+    const osc52Disp = term.parser.registerOscHandler(52, (data) => {
+      if (!visibleRef.current || !focusedRef.current) return true;
+      const sep = data.indexOf(';');
+      if (sep < 0) return true;
+      const payload = data.slice(sep + 1).trim();
+      if (!payload || payload === '?') return true;
+      const cleanB64 = payload.replace(/\s+/g, '');
+      if (!cleanB64) return true;
+      if (Math.floor((cleanB64.length * 3) / 4) > MAX_OSC52_BYTES + 3) return true;
+      try {
+        const padded =
+          cleanB64.length % 4 === 0 ? cleanB64 : cleanB64 + '='.repeat(4 - (cleanB64.length % 4));
+        const bin = atob(padded);
+        if (bin.length > MAX_OSC52_BYTES) return true;
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
         if (text) {
           void copyToClipboard(text);
         }
+      } catch {
+        // Ignore malformed base64 OSC 52 payloads
+      }
+      return true;
+    });
+
+    // Defer copyOnSelect until pointer release so drag-selecting does not hammer Win32 clipboard at 60Hz.
+    let pointerDown = false;
+    let lastCopied = '';
+    const copyCurrentSelection = () => {
+      if (!settingsRef.current.copyOnSelect || !term.hasSelection()) return;
+      const text = term.getSelection();
+      if (text && text !== lastCopied) {
+        lastCopied = text;
+        void copyToClipboard(text);
+      }
+    };
+    const onPointerDown = () => {
+      pointerDown = true;
+    };
+    const onWindowMouseUp = () => {
+      if (!pointerDown) return;
+      pointerDown = false;
+      copyCurrentSelection();
+    };
+    const onWindowBlur = () => {
+      pointerDown = false;
+    };
+    container.addEventListener('mousedown', onPointerDown, true);
+    window.addEventListener('mouseup', onWindowMouseUp, true);
+    window.addEventListener('blur', onWindowBlur);
+
+    const selDisp = term.onSelectionChange(() => {
+      if (!settingsRef.current.copyOnSelect) return;
+      if (!term.hasSelection()) {
+        lastCopied = '';
+        return;
+      }
+      if (!pointerDown) {
+        copyCurrentSelection();
       }
     });
 
     term.attachCustomKeyEventHandler((e) => {
-      if (e.type !== 'keydown') return true;
-      if (stateRef.current === 'closed' && e.key === 'Enter' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (e.type !== 'keydown' && e.type !== 'keypress') return true;
+      const isKeyDown = e.type === 'keydown';
+      const mod = e.ctrlKey || e.metaKey;
+
+      // Return false for all app-level chords so xterm never emits stray control bytes (e.g. Ctrl+4 -> SIGQUIT)
+      // and chords never double-fire.
+      if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === 'Tab') {
+        return false;
+      }
+      if (
+        (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) ||
+        (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey)
+      ) {
+        if (/^Digit[1-9]$/.test(e.code) || /^[1-9]$/.test(e.key)) {
+          return false;
+        }
+      }
+      if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'ArrowUp' || e.key === 'ArrowDown')
+      ) {
+        return false;
+      }
+      if (mod && !e.altKey && !e.shiftKey) {
+        if (
+          e.key === ',' ||
+          e.code === 'Comma' ||
+          e.code === 'KeyK' ||
+          e.code === 'KeyB' ||
+          e.code === 'KeyN'
+        ) {
+          return false;
+        }
+      }
+      if (mod && e.shiftKey && !e.altKey) {
+        if (
+          e.code === 'KeyT' ||
+          e.code === 'KeyD' ||
+          e.code === 'KeyE' ||
+          e.code === 'KeyW' ||
+          e.key === 'Enter' ||
+          e.code === 'Enter'
+        ) {
+          return false;
+        }
+        if (e.code === 'KeyF') {
+          if (isKeyDown) {
+            e.preventDefault();
+            e.stopPropagation();
+            searchOpenRef.current();
+          }
+          return false;
+        }
+      }
+
+      if (!isKeyDown) return true;
+
+      if (
+        stateRef.current === 'closed' &&
+        e.key === 'Enter' &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.shiftKey
+      ) {
         e.preventDefault();
         reconnectRef.current();
         return false;
       }
-      if (e.ctrlKey && e.shiftKey && e.code === 'KeyC') {
+      if (
+        e.ctrlKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        e.code === 'KeyC' &&
+        settingsRef.current.ctrlCCopyOnSelection &&
+        term.hasSelection()
+      ) {
+        e.preventDefault();
+        const sel = term.getSelection();
+        if (sel) {
+          void copyToClipboard(sel);
+        }
+        term.clearSelection();
+        return false;
+      }
+      if (
+        (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyC') ||
+        (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === 'Insert' || e.code === 'Insert'))
+      ) {
         e.preventDefault();
         if (term.hasSelection()) {
           void copyToClipboard(term.getSelection());
         }
         return false;
       }
-      if (e.ctrlKey && e.shiftKey && e.code === 'KeyV') {
+      if (
+        (e.ctrlKey && e.shiftKey && !e.altKey && e.code === 'KeyV') ||
+        (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'Insert' || e.code === 'Insert'))
+      ) {
         e.preventDefault();
-        void readFromClipboard().then((t) => {
-          if (t) requestPasteRef.current(t);
-        });
+        void pasteFromClipboard();
         return false;
       }
-      if (e.ctrlKey && e.shiftKey && e.code === 'KeyF') {
-        e.preventDefault();
-        searchOpenRef.current();
-        return false;
-      }
-      if (e.ctrlKey && e.shiftKey && e.code === 'KeyT') {
-        return false;
-      }
-      if (e.ctrlKey && !e.shiftKey && (e.key === '=' || e.key === '+')) {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
         zoomRef.current(1);
         return false;
       }
-      if (e.ctrlKey && !e.shiftKey && e.key === '-') {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === '-') {
         e.preventDefault();
         zoomRef.current(-1);
         return false;
       }
-      if (e.ctrlKey && !e.shiftKey && e.key === '0') {
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === '0') {
         e.preventDefault();
         zoomRef.current(0);
         return false;
@@ -422,7 +759,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     let wasHighlightEnabled =
       (settingsRef.current as AppSettings & { syntaxHighlight?: boolean }).syntaxHighlight !== false;
 
-    terminalBus.register(session.id, {
+    const initialSessionId = sessionIdRef.current;
+    boundSessionIdRef.current = initialSessionId;
+    terminalBus.register(initialSessionId, {
       term,
       search,
       fit: doFit,
@@ -466,40 +805,171 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     const initialFrame = requestAnimationFrame(() => {
       doFit();
       resizeRef.current(term.cols, term.rows);
-      term.focus();
+      if (focusedRef.current) {
+        term.focus();
+      }
     });
 
     return () => {
+      pasteEpochRef.current++;
       cancelAnimationFrame(initialFrame);
       settleAnim?.cancel();
       container.removeEventListener('paste', onCapturePaste, true);
+      container.removeEventListener('mouseleave', onContainerMouseLeave);
+      container.removeEventListener('mousedown', onPointerDown, true);
+      window.removeEventListener('mouseup', onWindowMouseUp, true);
+      window.removeEventListener('blur', onWindowBlur);
       if (resizeTimer !== null) window.clearTimeout(resizeTimer);
       observer.disconnect();
       dataDisp.dispose();
       binDisp.dispose();
       resizeDisp.dispose();
+      scrollDisp.dispose();
+      writeParsedDisp.dispose();
+      bellDisp.dispose();
+      titleDisp.dispose();
       osc7Disp.dispose();
       osc9Disp.dispose();
+      osc52Disp.dispose();
       selDisp.dispose();
-      webgl?.dispose();
       highlighter.reset();
       if (highlighterRef.current === highlighter) {
         highlighterRef.current = null;
       }
-      terminalBus.unregister(session.id);
+      const registeredId = boundSessionIdRef.current ?? initialSessionId;
+      boundSessionIdRef.current = null;
+      termRef.current = null;
+      fitRef.current = null;
+      scrolledUpRef.current = false;
+      hasUnreadRef.current = false;
+      setScrollState({ scrolledUp: false, hasUnread: false });
+      setLinkTooltip(null);
+      terminalBus.unregister(registeredId);
       term.dispose();
     };
-  }, [session.id]);
+  }, [paneKey]);
 
-  // Reset highlighter parser state on reconnect so stale alt-screen/SGR state never leaks across sessions.
-  useEffect(() => {
+  // Rebind an existing mounted Terminal when session.id changes on reconnect, preserving scrollback.
+  useLayoutEffect(() => {
+    const prevId = boundSessionIdRef.current;
+    if (!prevId || prevId === session.id) return;
+    pasteEpochRef.current++;
+    setPendingPaste(null);
+    highlighterRef.current?.reset();
+    const term = termRef.current;
+    term?.write(RECONNECT_MODE_RESET);
+    if (term && hadConnectedEverRef.current) {
+      if (stateRef.current === 'connecting') {
+        term.write('\r\n\x1b[90m── 正在重新连接… ──\x1b[0m\r\n');
+        pendingReconnectBannerRef.current = true;
+      } else if (stateRef.current === 'connected') {
+        term.write('\r\n\x1b[90m── 已重新连接 ──\x1b[0m\r\n');
+        pendingReconnectBannerRef.current = false;
+      }
+    }
+    terminalBus.rebind(prevId, session.id);
+    boundSessionIdRef.current = session.id;
+    if (term) {
+      fitRef.current?.();
+      resizeRef.current(term.cols, term.rows);
+    }
+  }, [paneKey, session.id]);
+
+  // Emit subtle ANSI connected divider and reset highlighter parser state across reconnect state transitions.
+  useLayoutEffect(() => {
+    const prevState = prevStateRef.current;
+    prevStateRef.current = session.state;
     if (session.state === 'connecting') {
       highlighterRef.current?.reset();
+      if (prevState === 'closed' && hadConnectedEverRef.current && !pendingReconnectBannerRef.current) {
+        termRef.current?.write('\r\n\x1b[90m── 正在重新连接… ──\x1b[0m\r\n');
+        pendingReconnectBannerRef.current = true;
+      }
+    } else if (session.state === 'connected') {
+      if (pendingReconnectBannerRef.current) {
+        pendingReconnectBannerRef.current = false;
+        termRef.current?.write('\x1b[90m── 已重新连接 ──\x1b[0m\r\n');
+      }
+    } else if (session.state === 'closed') {
+      pendingReconnectBannerRef.current = false;
     }
-  }, [session.state]);
+  }, [session.state, session.id]);
+
+  // Live-toggle WebGL renderer without reconnecting and release contexts when hidden.
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || !settings.webglEnabled || !visible) return;
+    let webgl: WebglAddon | null = null;
+    let contextLossDisp: { dispose: () => void } | null = null;
+    let disposed = false;
+
+    try {
+      webgl = new WebglAddon();
+      contextLossDisp = webgl.onContextLoss(() => {
+        if (disposed) return;
+        disposed = true;
+        contextLossDisp?.dispose();
+        contextLossDisp = null;
+        try {
+          webgl?.dispose();
+        } catch {
+          // Ignore double-dispose errors
+        }
+        webgl = null;
+        if (termRef.current === term && term.rows > 0) {
+          try {
+            term.refresh(0, term.rows - 1);
+          } catch {
+            // Ignore refresh errors if terminal already disposed
+          }
+        }
+      });
+      term.loadAddon(webgl);
+    } catch {
+      contextLossDisp?.dispose();
+      contextLossDisp = null;
+      webgl = null;
+    }
+
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      contextLossDisp?.dispose();
+      contextLossDisp = null;
+      if (termRef.current === term) {
+        if (webgl) {
+          try {
+            webgl.dispose();
+          } catch {
+            // Ignore dispose errors
+          }
+          webgl = null;
+        }
+        if (term.rows > 0) {
+          try {
+            term.refresh(0, term.rows - 1);
+          } catch {
+            // Ignore refresh errors
+          }
+        }
+      }
+    };
+  }, [paneKey, settings.webglEnabled, visible]);
+
+  // Re-fit crisply when a hidden tab or zoomed pane becomes visible.
+  useEffect(() => {
+    if (!visible) {
+      setLinkTooltip(null);
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      fitRef.current?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [visible, isZoomed]);
 
   const isLocal = session.kind === 'local';
-  const showConnectOverlay = !isLocal && !session.hasConnected && session.state !== 'connected';
+  const showConnectOverlay = !isLocal && !hadConnectedEver && !session.hasConnected && session.state !== 'connected';
 
   useEffect(() => {
     if (!showConnectOverlay || session.state !== 'connecting') {
@@ -533,12 +1003,15 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     return () => window.clearInterval(id);
   }, [session.reconnectAt, session.state]);
 
-  // Focus xterm crisply right as the connection succeeds while this pane is focused.
+  // Focus xterm crisply right as the connection succeeds or focus enters this pane.
   useEffect(() => {
-    if (session.state === 'connected' && focused) {
-      terminalBus.get(session.id)?.focus();
+    if (!focused || !visible || showConnectOverlay) return;
+    if (document.querySelector('.modal-backdrop, .spotlight-backdrop, dialog[open]')) return;
+    if (document.activeElement?.closest('.term-search-pill')) return;
+    if (session.state === 'connected') {
+      (termRef.current ?? terminalBus.get(session.id)?.term)?.focus();
     }
-  }, [session.id, session.state, focused]);
+  }, [session.id, session.state, focused, visible, showConnectOverlay]);
 
   // Allow pressing Enter on the initial connection error overlay to trigger reconnect immediately.
   useEffect(() => {
@@ -564,24 +1037,24 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
 
   // Live-update xterm options when user changes appearance settings.
   useEffect(() => {
-    const ctrl = terminalBus.get(session.id);
-    if (!ctrl) return;
-    ctrl.term.options.fontFamily = resolveTerminalFontFamily(settings.fontFamily);
-    ctrl.term.options.fontSize = settings.fontSize;
-    ctrl.term.options.fontWeight = '400';
-    ctrl.term.options.fontWeightBold = '500';
-    ctrl.term.options.lineHeight = settings.lineHeight;
-    ctrl.term.options.cursorStyle = settings.cursorStyle;
-    ctrl.term.options.cursorBlink = settings.cursorBlink;
-    ctrl.term.options.scrollback = settings.scrollback;
-    ctrl.term.options.theme = getTerminalTheme(settings.terminalTheme, isAppDark).theme;
-    ctrl.term.options.minimumContrastRatio = 4.5;
-    ctrl.term.options.customGlyphs = true;
-    ctrl.term.options.rescaleOverlappingGlyphs = true;
-    ctrl.term.options.drawBoldTextInBrightColors = true;
-    requestAnimationFrame(() => ctrl.fit());
+    const term = termRef.current ?? terminalBus.get(sessionIdRef.current)?.term;
+    if (!term) return;
+    term.options.fontFamily = resolveTerminalFontFamily(settings.fontFamily);
+    term.options.fontSize = settings.fontSize;
+    term.options.fontWeight = '400';
+    term.options.fontWeightBold = '500';
+    term.options.lineHeight = settings.lineHeight;
+    term.options.cursorStyle = settings.cursorStyle;
+    term.options.cursorBlink = settings.cursorBlink;
+    term.options.scrollback = settings.scrollback;
+    term.options.theme = getTerminalTheme(settings.terminalTheme, isAppDark).theme;
+    term.options.minimumContrastRatio = 4.5;
+    term.options.customGlyphs = true;
+    term.options.rescaleOverlappingGlyphs = true;
+    term.options.drawBoldTextInBrightColors = true;
+    requestAnimationFrame(() => fitRef.current?.());
   }, [
-    session.id,
+    paneKey,
     settings.theme,
     settings.fontFamily,
     settings.fontSize,
@@ -600,6 +1073,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         e.preventDefault();
         e.stopPropagation();
         setPendingPaste(null);
+        restoreTerminalFocus();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -614,6 +1088,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         e.preventDefault();
         e.stopPropagation();
         setCtxMenu(null);
+        restoreTerminalFocus();
       }
     };
     const offWindowDismiss = subscribeWindowDismiss(dismiss);
@@ -631,15 +1106,14 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     e.preventDefault();
     onFocus();
     const ctrl = terminalBus.get(session.id);
-    const sel = ctrl?.getSelection() ?? '';
-    if (settings.rightClickPaste) {
+    const sel = termRef.current?.getSelection() ?? ctrl?.getSelection() ?? '';
+    // Allow Shift+RightClick as an escape hatch to open the context menu even when rightClickPaste is enabled.
+    if (settings.rightClickPaste && !e.shiftKey) {
       if (sel) {
         void copyToClipboard(sel);
-        ctrl?.term.clearSelection();
+        (termRef.current ?? ctrl?.term)?.clearSelection();
       } else {
-        void readFromClipboard().then((t) => {
-          if (t && session.state === 'connected') requestPaste(t);
-        });
+        void pasteFromClipboard();
       }
       return;
     }
@@ -648,6 +1122,8 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
 
   const hideHostIp = Boolean(settings.hideHostIp);
   const localCwd = isLocal && session.dir && session.dir !== '.' ? session.dir : '';
+  const sshSyncCwd = !isLocal ? session.termCwd || session.dir : '';
+  const hasProfileColor = Boolean(session.profile.color);
   const paneDisplayName = isLocal
     ? session.localShell?.name || session.profile.name || '本地终端'
     : session.profile.name && (!hideHostIp || session.profile.name !== session.profile.host)
@@ -655,6 +1131,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       : hideHostIp
         ? session.profile.user || 'SSH 主机'
         : formatHostDisplay(session.profile.host, session.profile.port);
+
+  const showClosedBar =
+    !showConnectOverlay &&
+    (session.state === 'closed' || (session.state === 'connecting' && hadConnectedEver));
+
+  const showCtxReconnect = session.state === 'closed' || !isLocal;
+  const showCtxProbe = !isLocal && session.state === 'connected' && Boolean(onProbeSession);
+  const showCtxSftp = !isLocal && session.state === 'connected';
+  const showCtxSyncSftp = !isLocal && session.state === 'connected' && Boolean(sshSyncCwd) && Boolean(onSyncSftpCwd);
+  const hasCtxSessionSection = showCtxReconnect || showCtxProbe || showCtxSftp || showCtxSyncSftp;
 
   return (
     <div
@@ -665,11 +1151,38 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       onContextMenu={handleContextMenu}
     >
       {multiPane && (
-        <div className="pane-mini-bar" draggable onDragStart={onDragPane} title="拖动此会话到终端边缘分屏">
+        <div
+          className={`pane-mini-bar ${hasProfileColor ? 'has-color' : ''}`.trim()}
+          style={
+            hasProfileColor
+              ? ({ '--host-accent-color': profileColorHex(session.profile.color) } as React.CSSProperties)
+              : undefined
+          }
+          draggable
+          onDragStart={onDragPane}
+          onClick={(e) => {
+            if (!(e.target as HTMLElement).closest('button')) {
+              termRef.current?.focus();
+            }
+          }}
+          title="拖动此会话到终端边缘分屏"
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
             <span className={`tab-dot ${session.state}`} />
-            <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', minWidth: 0 }}>
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: isLocal && localCwd ? 0 : 1 }}>{paneDisplayName}</span>
+            <span
+              className="mono"
+              style={{
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                display: 'inline-flex',
+                alignItems: 'center',
+                minWidth: 0,
+              }}
+            >
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', flexShrink: isLocal && localCwd ? 0 : 1 }}>
+                {paneDisplayName}
+              </span>
               {isLocal ? (
                 localCwd ? (
                   <span
@@ -694,8 +1207,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
                 </span>
               )}
             </span>
+            {isZoomed && <span className="pane-zoom-badge">已缩放</span>}
           </div>
           <div className="pane-mini-actions">
+            {onToggleZoomPane && (
+              <button
+                type="button"
+                className="host-action-btn"
+                style={{ width: 20, height: 20 }}
+                title={isZoomed ? '恢复分屏 (Ctrl+Shift+Enter)' : '放大此分屏 (Ctrl+Shift+Enter)'}
+                aria-label={isZoomed ? '恢复分屏' : '放大此分屏'}
+                aria-pressed={isZoomed}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleZoomPane(paneId);
+                }}
+              >
+                {isZoomed ? <Minimize2 size={11.5} /> : <Maximize2 size={11.5} />}
+              </button>
+            )}
             {onDetachPane && (
               <button
                 type="button"
@@ -729,10 +1259,54 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       )}
 
       <div
+        ref={wrapRef}
         className="pane-xterm-wrap"
         style={{ background: preset.theme.background ?? '#161B22', position: 'relative' }}
+        onMouseDown={(e) => {
+          if (
+            !showConnectOverlay &&
+            (e.target === e.currentTarget || e.target === hostRef.current)
+          ) {
+            restoreTerminalFocus();
+          }
+        }}
       >
         <div ref={hostRef} className={`pane-xterm-host ${showConnectOverlay ? 'is-hidden' : ''}`} />
+
+        {linkTooltip && !showConnectOverlay && (
+          <div
+            className="term-link-tooltip xterm-hover"
+            style={{ left: linkTooltip.left, top: linkTooltip.top }}
+            role="tooltip"
+          >
+            <span className="term-link-tooltip-hint">Ctrl + 点击打开链接</span>
+            <span className="term-link-tooltip-url mono">{linkTooltip.url}</span>
+          </div>
+        )}
+
+        {scrollState.scrolledUp && !showConnectOverlay && (
+          <button
+            type="button"
+            className={`term-scroll-bottom-btn ${scrollState.hasUnread ? 'has-unread' : ''}`.trim()}
+            title="回到底部"
+            aria-label="回到底部"
+            onClick={(e) => {
+              e.stopPropagation();
+              const t = termRef.current;
+              if (t) {
+                t.scrollToBottom();
+                t.focus();
+              }
+              scrolledUpRef.current = false;
+              hasUnreadRef.current = false;
+              setScrollState({ scrolledUp: false, hasUnread: false });
+            }}
+          >
+            <ArrowDown size={12.5} />
+            <span>回到底部</span>
+          </button>
+        )}
+
         {showConnectOverlay && (() => {
           const hasJump = Boolean(
             session.profile.jumpHostId ||
@@ -818,6 +1392,11 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
                       {errInfo.detail && <div className="pane-connect-raw mono">{errInfo.detail}</div>}
                     </div>
                     <div className="pane-connect-actions">
+                      {session.reconnectAt && reconnectLeftSec > 0 && onCancelAutoReconnect && (
+                        <button type="button" className="btn btn-sm" onClick={onCancelAutoReconnect}>
+                          取消自动重连 ({reconnectLeftSec}s)
+                        </button>
+                      )}
                       {errInfo.canEditProfile && onEditProfile && session.profile.id && (
                         <button type="button" className="btn btn-sm" onClick={onEditProfile}>
                           <Pencil size={12.5} />
@@ -826,7 +1405,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
                       )}
                       <button type="button" className="btn btn-primary btn-sm" onClick={onReconnect}>
                         <RotateCw size={12.5} />
-                        重新连接
+                        {session.reconnectAt ? '立即重连' : '重新连接'}
                       </button>
                     </div>
                   </>
@@ -837,79 +1416,145 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         })()}
       </div>
 
-      {!showConnectOverlay && session.state === 'closed' && (
-        <div className="pane-closed-bar">
-          <span>
-            {session.reconnectAt && reconnectLeftSec > 0
-              ? `${session.endMessage || '连接中断'} · ${reconnectLeftSec}s 后自动重连 (${session.reconnectAttempt ?? 1}/3)`
-              : session.endMessage || (isLocal ? '本地终端已退出' : '会话已断开')}
-          </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            {session.reconnectAt && onCancelAutoReconnect && (
-              <button type="button" className="btn btn-sm" onClick={onCancelAutoReconnect}>
-                取消自动重连
+      {showClosedBar && (() => {
+        if (session.state === 'connecting') {
+          const activeStep = [...(session.connectSteps ?? [])].reverse().find((s) => s.status === 'active');
+          const msg =
+            activeStep?.text ||
+            ((session.reconnectAttempt ?? 0) > 0
+              ? `正在自动重连 (${session.reconnectAttempt}/3)…`
+              : '正在重新连接…');
+          return (
+            <div className="pane-closed-bar" role="status" aria-live="polite">
+              <Loader2 size={13} className="pane-step-icon active" style={{ flexShrink: 0 }} aria-hidden="true" />
+              <span title={msg}>{msg}</span>
+              {onCancelAutoReconnect && (session.reconnectAt || (session.reconnectAttempt ?? 0) > 0) && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                  <button type="button" className="btn btn-sm" onClick={onCancelAutoReconnect}>
+                    取消自动重连
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        }
+        const msg =
+          session.reconnectAt && reconnectLeftSec > 0
+            ? `${session.endMessage || '连接中断'} · ${reconnectLeftSec}s 后自动重连 (${session.reconnectAttempt ?? 1}/3)`
+            : session.endMessage || (isLocal ? '本地终端已退出' : '会话已断开');
+        return (
+          <div className="pane-closed-bar">
+            <span title={msg}>{msg}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              {session.reconnectAt && onCancelAutoReconnect && (
+                <button type="button" className="btn btn-sm" onClick={onCancelAutoReconnect}>
+                  取消自动重连
+                </button>
+              )}
+              {!isLocal && !session.reconnectAt && onEditProfile && session.profile.id && (
+                <button type="button" className="btn btn-sm" onClick={onEditProfile}>
+                  编辑配置
+                </button>
+              )}
+              <button type="button" className="btn btn-primary btn-sm" onClick={onReconnect}>
+                {isLocal ? '重新打开' : session.reconnectAt ? '立即重连' : '重新连接'}
               </button>
-            )}
-            {!isLocal && !session.reconnectAt && onEditProfile && session.profile.id && (
-              <button type="button" className="btn btn-sm" onClick={onEditProfile}>
-                编辑配置
-              </button>
-            )}
-            <button type="button" className="btn btn-primary btn-sm" onClick={onReconnect}>
-              {isLocal ? '重新打开' : session.reconnectAt ? '立即重连' : '重新连接'}
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
-      {pendingPaste !== null && createPortal(
-        <div className="modal-backdrop" onClick={() => setPendingPaste(null)}>
-          <form
-            id="multilinePasteDialog"
-            className="modal-sheet"
-            role="dialog"
-            aria-modal="true"
-            aria-label="确认粘贴多行文本"
-            style={{ maxWidth: 460 }}
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => {
-              e.preventDefault();
-              const text = pendingPaste;
-              setPendingPaste(null);
-              terminalBus.get(session.id)?.term.paste(text);
-              terminalBus.get(session.id)?.focus();
-            }}
-          >
-            <div className="modal-header">
-              <h2>确认粘贴多行文本 · 共 {pendingPaste.replace(/\r?\n$/, '').split(/\r?\n/).length} 行</h2>
-              <button type="button" className="icon-btn" aria-label="关闭" onClick={() => setPendingPaste(null)}>
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <div className="code-block paste-preview-box">{pendingPaste}</div>
-            </div>
-            <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setPendingPaste(null)}>
-                取消
-              </button>
-              <button type="submit" className="btn btn-primary" autoFocus>
-                确认粘贴
-              </button>
-            </div>
-          </form>
-        </div>,
-        document.body,
-      )}
+      {pendingPaste !== null && (() => {
+        const strippedTrailing = pendingPaste.text.replace(/[\r\n]+$/, '');
+        const hasTrailingNewline = strippedTrailing !== pendingPaste.text;
+        const lineCount = strippedTrailing ? strippedTrailing.split(/\r\n|\r|\n/).length : 1;
+        const isSingleLineTrailing = lineCount === 1 && hasTrailingNewline;
+        const dismissPaste = () => {
+          setPendingPaste(null);
+          restoreTerminalFocus();
+        };
+        const executePaste = (textToPaste: string) => {
+          setPendingPaste(null);
+          if (pendingPaste.sessionId !== sessionIdRef.current || stateRef.current !== 'connected') return;
+          const t = termRef.current ?? terminalBus.get(sessionIdRef.current)?.term;
+          t?.paste(textToPaste);
+          t?.focus();
+        };
+        return createPortal(
+          <div className="modal-backdrop" onClick={dismissPaste}>
+            <form
+              id="multilinePasteDialog"
+              className="modal-sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-label={isSingleLineTrailing ? '确认粘贴含末尾换行的命令' : '确认粘贴多行文本'}
+              style={{ maxWidth: 480 }}
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => {
+                e.preventDefault();
+                executePaste(pendingPaste.text);
+              }}
+            >
+              <div className="modal-header">
+                <h2>
+                  {isSingleLineTrailing
+                    ? '确认粘贴含末尾换行的命令'
+                    : `确认粘贴多行文本 · 共 ${lineCount} 行`}
+                </h2>
+                <button type="button" className="icon-btn" aria-label="关闭" onClick={dismissPaste}>
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="modal-body">
+                <div
+                  style={{
+                    fontSize: 12,
+                    color: 'var(--ink-secondary)',
+                    marginBottom: 8,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {pendingPaste.bracketed
+                    ? '终端已启用括号粘贴模式（Bracketed Paste），粘贴内容通常不会自动执行。'
+                    : '当前终端未启用括号粘贴模式，包含的换行符可能会立即执行命令。'}
+                </div>
+                <div className="code-block paste-preview-box">{pendingPaste.text}</div>
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn" onClick={dismissPaste}>
+                  取消
+                </button>
+                {hasTrailingNewline && strippedTrailing.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => executePaste(strippedTrailing)}
+                  >
+                    去除末尾换行粘贴
+                  </button>
+                )}
+                <button type="submit" className="btn btn-primary" autoFocus>
+                  直接粘贴
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body,
+        );
+      })()}
 
       {ctxMenu && createPortal(
         <>
           <div
             style={{ position: 'fixed', inset: 0, zIndex: 139 }}
-            onClick={() => setCtxMenu(null)}
+            onClick={() => {
+              setCtxMenu(null);
+              restoreTerminalFocus();
+            }}
             onContextMenu={(e) => {
               e.preventDefault();
               setCtxMenu(null);
+              restoreTerminalFocus();
             }}
           />
           <div
@@ -932,6 +1577,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
                   void copyToClipboard(ctxMenu.selection);
                 }
                 setCtxMenu(null);
+                restoreTerminalFocus();
               }}
             >
               <Copy size={13} />
@@ -943,14 +1589,25 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               className="context-menu-item"
               disabled={session.state !== 'connected'}
               onClick={() => {
-                void readFromClipboard().then((t) => {
-                  if (t) requestPaste(t);
-                });
                 setCtxMenu(null);
+                void pasteFromClipboard(true);
               }}
             >
               <Clipboard size={13} />
               粘贴
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                termRef.current?.selectAll();
+                setCtxMenu(null);
+                restoreTerminalFocus();
+              }}
+            >
+              <TextSelect size={13} />
+              全选
             </button>
             <div className="context-menu-sep" />
             <button
@@ -970,8 +1627,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               role="menuitem"
               className="context-menu-item"
               onClick={() => {
-                terminalBus.get(session.id)?.clear();
+                (termRef.current ?? terminalBus.get(session.id)?.term)?.clear();
+                scrolledUpRef.current = false;
+                hasUnreadRef.current = false;
+                setScrollState({ scrolledUp: false, hasUnread: false });
                 setCtxMenu(null);
+                restoreTerminalFocus();
               }}
             >
               <Eraser size={13} />
@@ -985,6 +1646,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
                 const text = terminalBus.get(session.id)?.getTranscript() ?? '';
                 onExportLog(text);
                 setCtxMenu(null);
+                restoreTerminalFocus();
               }}
             >
               <Download size={13} />
@@ -998,6 +1660,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               onClick={() => {
                 onSplit('horizontal');
                 setCtxMenu(null);
+                restoreTerminalFocus();
               }}
             >
               <SplitSquareHorizontal size={13} />
@@ -1010,6 +1673,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               onClick={() => {
                 onSplit('vertical');
                 setCtxMenu(null);
+                restoreTerminalFocus();
               }}
             >
               <SplitSquareVertical size={13} />
@@ -1023,13 +1687,45 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
                 onClick={() => {
                   onDetachPane();
                   setCtxMenu(null);
+                  restoreTerminalFocus();
                 }}
               >
                 <ArrowUpRight size={13} />
                 移出为独立标签页
               </button>
             )}
-            {!isLocal && session.state === 'connected' && (
+            {hasCtxSessionSection && <div className="context-menu-sep" />}
+            {showCtxReconnect && (
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  onReconnect();
+                  setCtxMenu(null);
+                  restoreTerminalFocus();
+                }}
+              >
+                <RotateCw size={13} />
+                重新连接
+              </button>
+            )}
+            {showCtxProbe && onProbeSession && (
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  onProbeSession(session.id);
+                  setCtxMenu(null);
+                  restoreTerminalFocus();
+                }}
+              >
+                <Activity size={13} />
+                探测连接
+              </button>
+            )}
+            {showCtxSftp && (
               <button
                 type="button"
                 role="menuitem"
@@ -1037,10 +1733,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
                 onClick={() => {
                   onOpenSFTP();
                   setCtxMenu(null);
+                  restoreTerminalFocus();
                 }}
               >
                 <FolderOpen size={13} />
                 打开 SFTP 文件
+              </button>
+            )}
+            {showCtxSyncSftp && onSyncSftpCwd && (
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  onSyncSftpCwd(sshSyncCwd);
+                  setCtxMenu(null);
+                  restoreTerminalFocus();
+                }}
+              >
+                <FolderSync size={13} />
+                同步当前目录到 SFTP
               </button>
             )}
           </div>

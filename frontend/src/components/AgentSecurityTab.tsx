@@ -36,6 +36,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
   const [mcpClient, setMcpClient] = useState<'json' | 'claude' | 'codex' | 'antigravity'>('json');
   const [status, setStatus] = useState<AgentStatusView | null>(null);
   const [portInput, setPortInput] = useState('17822');
+  const [portHint, setPortHint] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -177,26 +178,36 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
           : mcpHttpConfig;
 
   const runPolicyTest = async () => {
-    const res = await getApi().TestCommandPolicy(
-      policyCmd,
-      {
-        ...status.policy,
-        allowPatterns: splitLines(allowText),
-        denyPatterns: splitLines(denyText),
-        deniedPaths: splitLines(deniedPathsText),
-      },
-      '',
-    );
-    setPolicyEval(res);
+    setErr('');
+    try {
+      const res = await getApi().TestCommandPolicy(
+        policyCmd,
+        {
+          ...status.policy,
+          allowPatterns: splitLines(allowText),
+          denyPatterns: splitLines(denyText),
+          deniedPaths: splitLines(deniedPathsText),
+        },
+        '',
+      );
+      setPolicyEval(res);
+    } catch (e) {
+      setErr(errorMessage(e));
+    }
   };
 
   const runRedactTest = async () => {
-    const res = await getApi().TestRedaction(redactSample, {
-      ...status.redaction,
-      customPatterns: splitLines(customRegexText),
-      allowlist: splitLines(allowRegexText),
-    });
-    setRedactOut(res);
+    setErr('');
+    try {
+      const res = await getApi().TestRedaction(redactSample, {
+        ...status.redaction,
+        customPatterns: splitLines(customRegexText),
+        allowlist: splitLines(allowRegexText),
+      });
+      setRedactOut(res);
+    } catch (e) {
+      setErr(errorMessage(e));
+    }
   };
 
   return (
@@ -303,10 +314,26 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                   min={1024}
                   max={65535}
                   value={portInput}
-                  onChange={(e) => setPortInput(e.target.value)}
+                  onChange={(e) => {
+                    setPortInput(e.target.value);
+                    if (portHint) setPortHint('');
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                    }
+                  }}
                   onBlur={() => {
-                    const p = Number(portInput);
-                    if (p >= 1024 && p <= 65535 && p !== status.port) {
+                    const trimmed = portInput.trim();
+                    const p = Number(trimmed);
+                    if (!trimmed || !Number.isInteger(p) || p < 1024 || p > 65535) {
+                      setPortInput(String(status.port || 17822));
+                      setPortHint('端口须为 1024–65535 之间的整数，已恢复原端口');
+                      return;
+                    }
+                    setPortHint('');
+                    if (p !== status.port) {
                       void saveConfig({ ...status, port: p }, `端口已更新为 ${p}`);
                     }
                   }}
@@ -348,6 +375,11 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                 </div>
               </div>
             </div>
+            {portHint && (
+              <div style={{ fontSize: 11.5, color: 'var(--orange)' }} role="status">
+                {portHint}
+              </div>
+            )}
           </div>
 
           <div className="pref-group-pad">
@@ -456,26 +488,34 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
               { key: 'maskSecrets' as const, title: '保护密钥、令牌与密码' },
               { key: 'maskPII' as const, title: '保护邮箱、手机与证件号' },
               { key: 'maskIPs' as const, title: '隐藏 IPv4 地址' },
-            ].map((item) => (
-              <div key={item.key} className="pref-row">
-                <span className="pref-row-label">{item.title}</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={status.redaction[item.key]}
-                  className="apple-switch accent"
-                  onClick={() =>
-                    void saveConfig(
-                      {
-                        ...status,
-                        redaction: { ...status.redaction, [item.key]: !status.redaction[item.key] },
-                      },
-                      '脱敏设置已保存',
-                    )
-                  }
-                />
-              </div>
-            ))}
+            ].map((item) => {
+              const subDisabled = item.key !== 'enabled' && !status.redaction.enabled;
+              return (
+                <div
+                  key={item.key}
+                  className="pref-row"
+                  style={subDisabled ? { opacity: 0.48 } : undefined}
+                >
+                  <span className="pref-row-label">{item.title}</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={status.redaction[item.key]}
+                    disabled={busy || subDisabled}
+                    className="apple-switch accent"
+                    onClick={() =>
+                      void saveConfig(
+                        {
+                          ...status,
+                          redaction: { ...status.redaction, [item.key]: !status.redaction[item.key] },
+                        },
+                        '脱敏设置已保存',
+                      )
+                    }
+                  />
+                </div>
+              );
+            })}
           </div>
 
           <details id="advancedGuardFold" className="advanced-fold">

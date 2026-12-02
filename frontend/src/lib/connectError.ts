@@ -13,6 +13,11 @@ const REDUNDANT_PREFIXES: RegExp[] = [
   /^ssh:\s*handshake failed:\s*/i,
 ];
 
+const JUMP_ERROR_RE = /跳板机|\b(?:jump\s+host|jump\s+tunnel|proxyjump|via\s+jump)\b/i;
+
+const PROXY_ERROR_RE =
+  /(?:^|[\s:：(（])socks5?(?:[\s:：)）]|$)|\b(?:proxy\s*connect|proxy\s+authentication|http\s+proxy|http\s+connect)\b|http\s*代理|socks5?\s*代理|代理服务器|代理配置|代理协议|代理拒绝|代理响应/i;
+
 function cleanDetail(raw: string): string | undefined {
   let text = String(raw ?? '')
     .replace(/[\r\n\t]+/g, ' ')
@@ -65,12 +70,12 @@ export function formatConnectError(raw: string): FormattedConnectError {
   }
 
   // 2. ProxyJump / bastion failures (checked before generic network/auth errors so jump issues stay obvious)
-  if (source.includes('跳板机') || /\bjump\b/.test(lower)) {
+  if (JUMP_ERROR_RE.test(source)) {
     return buildResult('跳板机连接失败', detail, true);
   }
 
   // 3. SOCKS5 / HTTP proxy failures (checked before generic connection refused / timeout)
-  if (lower.includes('proxy') || lower.includes('socks') || source.includes('代理')) {
+  if (PROXY_ERROR_RE.test(source)) {
     return buildResult('代理连接失败：请检查代理配置', detail, true);
   }
 

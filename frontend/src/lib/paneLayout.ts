@@ -1,8 +1,9 @@
 import type { Profile, ProfileColor, SessionRecord, SplitNode, WorkspaceTab } from '../types/shell';
 import { sameSessionTarget } from './sessionAttempt.ts';
-import { collectLeaves, removePaneNode } from './utils.ts';
+import { collectLeaves, removePaneNode, updateSplitRatio } from './utils.ts';
 
 export type Edge = 'left' | 'right' | 'top' | 'bottom';
+export type FocusDirection = 'left' | 'right' | 'up' | 'down';
 export type PaneSource = { tabId: string; paneId: string };
 export type Bounds = { x: number; y: number; width: number; height: number };
 type Leaf = Extract<SplitNode, {type: 'leaf'}>;
@@ -130,4 +131,88 @@ export function paneGeometry(root: SplitNode) {
   };
   walk(root, {x: 0, y: 0, width: 1, height: 1});
   return {panes, dividers};
+}
+
+export function findAdjacentPane(
+  root: SplitNode,
+  currentPaneId: string,
+  dir: FocusDirection,
+): string | null {
+  const {panes} = paneGeometry(root);
+  const current = panes.find(p => p.leaf.paneId === currentPaneId);
+  if (!current || panes.length <= 1) return null;
+
+  const EPS = 1e-6;
+  const cur = current.bounds;
+  const horizontal = dir === 'left' || dir === 'right';
+  const curCrossStart = horizontal ? cur.y : cur.x;
+  const curCrossEnd = horizontal ? cur.y + cur.height : cur.x + cur.width;
+  const curCrossCenter = (curCrossStart + curCrossEnd) / 2;
+
+  let bestId: string | null = null;
+  let bestGap = Infinity;
+  let bestSpanDist = Infinity;
+  let bestCenterDist = Infinity;
+  let bestOverlap = -1;
+  let bestCrossStart = Infinity;
+
+  for (const p of panes) {
+    if (p.leaf.paneId === currentPaneId) continue;
+    const b = p.bounds;
+
+    let gap: number;
+    if (dir === 'right') {
+      gap = b.x - (cur.x + cur.width);
+    } else if (dir === 'left') {
+      gap = cur.x - (b.x + b.width);
+    } else if (dir === 'down') {
+      gap = b.y - (cur.y + cur.height);
+    } else {
+      gap = cur.y - (b.y + b.height);
+    }
+
+    if (gap < -EPS) continue;
+    const normGap = gap < EPS ? 0 : gap;
+
+    const candCrossStart = horizontal ? b.y : b.x;
+    const candCrossEnd = horizontal ? b.y + b.height : b.x + b.width;
+    const overlap = Math.min(curCrossEnd, candCrossEnd) - Math.max(curCrossStart, candCrossStart);
+    if (overlap <= EPS) continue;
+
+    const candCrossCenter = (candCrossStart + candCrossEnd) / 2;
+    const spanDist =
+      curCrossCenter < candCrossStart
+        ? candCrossStart - curCrossCenter
+        : curCrossCenter > candCrossEnd
+          ? curCrossCenter - candCrossEnd
+          : 0;
+    const centerDist = Math.abs(candCrossCenter - curCrossCenter);
+
+    const isBetter =
+      bestId === null ||
+      normGap < bestGap - EPS ||
+      (Math.abs(normGap - bestGap) <= EPS &&
+        (spanDist < bestSpanDist - EPS ||
+          (Math.abs(spanDist - bestSpanDist) <= EPS &&
+            (centerDist < bestCenterDist - EPS ||
+              (Math.abs(centerDist - bestCenterDist) <= EPS &&
+                (overlap > bestOverlap + EPS ||
+                  (Math.abs(overlap - bestOverlap) <= EPS &&
+                    candCrossStart < bestCrossStart - EPS)))))));
+
+    if (isBetter) {
+      bestId = p.leaf.paneId;
+      bestGap = normGap;
+      bestSpanDist = spanDist;
+      bestCenterDist = centerDist;
+      bestOverlap = overlap;
+      bestCrossStart = candCrossStart;
+    }
+  }
+
+  return bestId;
+}
+
+export function equalizeSplitAt(root: SplitNode, splitId: string): SplitNode {
+  return updateSplitRatio(root, splitId, 0.5);
 }

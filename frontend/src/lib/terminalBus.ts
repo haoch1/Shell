@@ -38,6 +38,25 @@ class TerminalBus {
     this.pendingOutput.delete(sessionId);
   }
 
+  rebind(oldSessionId: string, newSessionId: string): boolean {
+    if (!oldSessionId || !newSessionId) return false;
+    const ctrl = this.controllers.get(oldSessionId);
+    if (!ctrl) return false;
+    if (oldSessionId !== newSessionId) {
+      this.controllers.delete(oldSessionId);
+      this.pendingOutput.delete(oldSessionId);
+      this.controllers.set(newSessionId, ctrl);
+    }
+    const queued = this.pendingOutput.get(newSessionId);
+    if (queued?.length) {
+      this.pendingOutput.delete(newSessionId);
+      for (const chunk of queued) {
+        ctrl.writeData(chunk);
+      }
+    }
+    return true;
+  }
+
   get(sessionId: string): TerminalController | undefined {
     return this.controllers.get(sessionId);
   }

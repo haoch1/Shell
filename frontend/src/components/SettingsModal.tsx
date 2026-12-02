@@ -127,6 +127,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [uninstallRemoveData, setUninstallRemoveData] = useState(true);
   const [uninstalling, setUninstalling] = useState(false);
 
+  // Known hosts clear-all confirmation state
+  const [clearKnownOpen, setClearKnownOpen] = useState(false);
+  const [clearingKnown, setClearingKnown] = useState(false);
+
+  // Draft states for numeric & proxy text inputs (commit clamped values on blur/Enter)
+  const [keepAliveDraft, setKeepAliveDraft] = useState(String(settings.defaultKeepAlive));
+  const [scrollbackDraft, setScrollbackDraft] = useState(String(settings.scrollback));
+  const [proxyHostDraft, setProxyHostDraft] = useState(settings.proxyHost || '');
+  const [proxyPortDraft, setProxyPortDraft] = useState(settings.proxyPort ? String(settings.proxyPort) : '');
+  const [proxyUserDraft, setProxyUserDraft] = useState(settings.proxyUser || '');
+
+  useEffect(() => {
+    setKeepAliveDraft(String(settings.defaultKeepAlive));
+  }, [settings.defaultKeepAlive]);
+
+  useEffect(() => {
+    setScrollbackDraft(String(settings.scrollback));
+  }, [settings.scrollback]);
+
+  useEffect(() => {
+    setProxyHostDraft(settings.proxyHost || '');
+  }, [settings.proxyHost]);
+
+  useEffect(() => {
+    setProxyPortDraft(settings.proxyPort ? String(settings.proxyPort) : '');
+  }, [settings.proxyPort]);
+
+  useEffect(() => {
+    setProxyUserDraft(settings.proxyUser || '');
+  }, [settings.proxyUser]);
+
   useEffect(() => {
     if (
       document.activeElement instanceof HTMLElement &&
@@ -151,6 +182,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (e.defaultPrevented || document.querySelector('[data-radix-select-viewport]')) {
           return;
         }
+        if (clearKnownOpen) {
+          if (!clearingKnown) {
+            e.stopPropagation();
+            setClearKnownOpen(false);
+          }
+          return;
+        }
         if (uninstallOpen) {
           if (!uninstalling) {
             e.stopPropagation();
@@ -163,10 +201,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, uninstallOpen, uninstalling]);
+  }, [onClose, uninstallOpen, uninstalling, clearKnownOpen, clearingKnown]);
 
   const patch = (partial: Partial<AppSettings>) => {
     void onUpdateSettings(partial);
+  };
+
+  const commitKeepAlive = () => {
+    const trimmed = keepAliveDraft.trim();
+    const parsed = trimmed === '' ? settings.defaultKeepAlive : Number(trimmed);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(0, Math.min(3600, Math.round(parsed)))
+      : settings.defaultKeepAlive;
+    setKeepAliveDraft(String(clamped));
+    if (clamped !== settings.defaultKeepAlive) {
+      patch({ defaultKeepAlive: clamped });
+    }
+  };
+
+  const commitScrollback = () => {
+    const trimmed = scrollbackDraft.trim();
+    const parsed = trimmed === '' ? settings.scrollback : Number(trimmed);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(500, Math.min(100000, Math.round(parsed)))
+      : settings.scrollback;
+    setScrollbackDraft(String(clamped));
+    if (clamped !== settings.scrollback) {
+      patch({ scrollback: clamped });
+    }
+  };
+
+  const commitProxyHost = () => {
+    const next = proxyHostDraft.trim();
+    setProxyHostDraft(next);
+    if (next !== (settings.proxyHost || '')) {
+      patch({ proxyHost: next });
+    }
+  };
+
+  const commitProxyPort = () => {
+    const trimmed = proxyPortDraft.trim();
+    if (!trimmed) {
+      setProxyPortDraft('');
+      if ((settings.proxyPort || 0) !== 0) {
+        patch({ proxyPort: 0 });
+      }
+      return;
+    }
+    const parsed = Number(trimmed);
+    const clamped = Number.isFinite(parsed)
+      ? Math.max(1, Math.min(65535, Math.round(parsed)))
+      : (settings.proxyPort || 0);
+    setProxyPortDraft(clamped ? String(clamped) : '');
+    if (clamped !== (settings.proxyPort || 0)) {
+      patch({ proxyPort: clamped });
+    }
+  };
+
+  const commitProxyUser = () => {
+    const next = proxyUserDraft.trim();
+    setProxyUserDraft(next);
+    if (next !== (settings.proxyUser || '')) {
+      patch({ proxyUser: next });
+    }
   };
 
   const filteredKnownHosts = useMemo(() => {
@@ -208,11 +305,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const clearAllKnown = async () => {
-    if (!knownHosts.length) return;
-    await getApi().ClearKnownHosts();
-    setSelectedLines({});
-    setKnownHosts([]);
-    onToast('已清空所有主机指纹');
+    if (!knownHosts.length || clearingKnown) return;
+    setClearingKnown(true);
+    try {
+      await getApi().ClearKnownHosts();
+      setSelectedLines({});
+      setKnownHosts([]);
+      setClearKnownOpen(false);
+      onToast('已清空所有主机指纹');
+    } catch (ex) {
+      onToast(errorMessage(ex));
+    } finally {
+      setClearingKnown(false);
+    }
   };
 
   const handleGenerateKey = async (e: React.FormEvent) => {
@@ -304,7 +409,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <>
     <div id="settingsDialog" className="modal-backdrop" onClick={onClose}>
-      <div className="modal-sheet wide" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-sheet wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label="偏好设置"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <h2>偏好设置</h2>
           <button type="button" className="icon-btn" aria-label="关闭设置" onClick={onClose}>
@@ -534,14 +645,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         ))}
                       </div>
                     </div>
+                    <div className="pref-row">
+                      <span className="pref-row-label">光标闪烁</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.cursorBlink}
+                        className="apple-switch accent"
+                        onClick={() => patch({ cursorBlink: !settings.cursorBlink })}
+                      />
+                    </div>
                   </div>
                 </div>
 
                 <div className="pref-section">
                   <div className="pref-section-title">交互与渲染</div>
                   <div className="pref-group">
+                    <div className="pref-row">
+                      <span className="pref-row-label">选中即复制</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.copyOnSelect}
+                        className="apple-switch accent"
+                        onClick={() => patch({ copyOnSelect: !settings.copyOnSelect })}
+                      />
+                    </div>
+                    <div className="pref-row">
+                      <span className="pref-row-label">有选区时 Ctrl+C 复制</span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(settings.ctrlCCopyOnSelection)}
+                        className="apple-switch accent"
+                        onClick={() => patch({ ctrlCCopyOnSelection: !settings.ctrlCCopyOnSelection })}
+                      />
+                    </div>
                     {[
-                      { key: 'copyOnSelect' as const, title: '选中即复制' },
                       { key: 'rightClickPaste' as const, title: '右键快捷复制 / 粘贴' },
                       { key: 'showTelemetry' as const, title: '状态栏性能监控' },
                     ].map((opt) => (
@@ -595,8 +735,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           type="number"
                           min={0}
                           max={3600}
-                          value={settings.defaultKeepAlive}
-                          onChange={(e) => patch({ defaultKeepAlive: Number(e.target.value) || 0 })}
+                          value={keepAliveDraft}
+                          onChange={(e) => setKeepAliveDraft(e.target.value)}
+                          onBlur={commitKeepAlive}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitKeepAlive();
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setKeepAliveDraft(String(settings.defaultKeepAlive));
+                              e.currentTarget.blur();
+                            }
+                          }}
                         />
                         <span style={{ fontSize: 12, color: 'var(--ink-tertiary)', width: 16 }}>秒</span>
                       </div>
@@ -611,8 +764,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           min={500}
                           max={100000}
                           step={1000}
-                          value={settings.scrollback}
-                          onChange={(e) => patch({ scrollback: Number(e.target.value) || 10000 })}
+                          value={scrollbackDraft}
+                          onChange={(e) => setScrollbackDraft(e.target.value)}
+                          onBlur={commitScrollback}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitScrollback();
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setScrollbackDraft(String(settings.scrollback));
+                              e.currentTarget.blur();
+                            }
+                          }}
                         />
                         <span style={{ fontSize: 12, color: 'var(--ink-tertiary)', width: 16 }}>行</span>
                       </div>
@@ -689,23 +855,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           className="input input-sm mono"
                           style={{ flex: 1 }}
                           placeholder="代理地址，如 127.0.0.1"
-                          value={settings.proxyHost || ''}
-                          onChange={(e) => patch({ proxyHost: e.target.value })}
+                          value={proxyHostDraft}
+                          onChange={(e) => setProxyHostDraft(e.target.value)}
+                          onBlur={commitProxyHost}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitProxyHost();
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setProxyHostDraft(settings.proxyHost || '');
+                              e.currentTarget.blur();
+                            }
+                          }}
                         />
                         <input
                           className="input input-sm mono"
                           style={{ width: 84 }}
                           type="number"
+                          min={1}
+                          max={65535}
                           placeholder="端口"
-                          value={settings.proxyPort || ''}
-                          onChange={(e) => patch({ proxyPort: Number(e.target.value) || 0 })}
+                          value={proxyPortDraft}
+                          onChange={(e) => setProxyPortDraft(e.target.value)}
+                          onBlur={commitProxyPort}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitProxyPort();
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setProxyPortDraft(settings.proxyPort ? String(settings.proxyPort) : '');
+                              e.currentTarget.blur();
+                            }
+                          }}
                         />
                         <input
                           className="input input-sm mono"
                           style={{ width: 100 }}
                           placeholder="用户名（可选）"
-                          value={settings.proxyUser || ''}
-                          onChange={(e) => patch({ proxyUser: e.target.value })}
+                          value={proxyUserDraft}
+                          onChange={(e) => setProxyUserDraft(e.target.value)}
+                          onBlur={commitProxyUser}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitProxyUser();
+                              e.currentTarget.blur();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setProxyUserDraft(settings.proxyUser || '');
+                              e.currentTarget.blur();
+                            }
+                          }}
                         />
                       </div>
                     )}
@@ -764,7 +971,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               移除所选 ({chosenKnownLines.length})
                             </button>
                           )}
-                          <button type="button" className="btn btn-sm btn-key-action" onClick={() => void clearAllKnown()}>
+                          <button type="button" className="btn btn-sm btn-key-action" onClick={() => setClearKnownOpen(true)}>
                             清空全部
                           </button>
                         </div>
@@ -1212,6 +1419,61 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
       </div>
     </div>
+
+    {clearKnownOpen && (
+      <div
+        id="clearKnownHostsDialog"
+        className="modal-backdrop"
+        style={{ zIndex: 140 }}
+        onClick={() => {
+          if (!clearingKnown) setClearKnownOpen(false);
+        }}
+      >
+        <div
+          className="modal-sheet"
+          role="dialog"
+          aria-modal="true"
+          style={{ maxWidth: 420 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="modal-header">
+            <h2>清空所有主机指纹</h2>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="关闭确认窗口"
+              disabled={clearingKnown}
+              onClick={() => setClearKnownOpen(false)}
+            >
+              <X size={15} />
+            </button>
+          </div>
+          <div className="modal-body">
+            <p style={{ margin: 0, lineHeight: 1.5, fontSize: 13 }}>
+              确定要清空全部 <strong>{knownHosts.length}</strong> 条已信任主机指纹（<span className="mono">known_hosts</span>）？清空后再次连接各主机时需要重新核对并信任指纹。
+            </p>
+          </div>
+          <div className="modal-footer">
+            <button
+              type="button"
+              className="btn"
+              disabled={clearingKnown}
+              onClick={() => setClearKnownOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger-solid"
+              disabled={clearingKnown}
+              onClick={() => void clearAllKnown()}
+            >
+              {clearingKnown ? '清空中…' : '确认清空'}
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
 
     {uninstallOpen && (
       <div

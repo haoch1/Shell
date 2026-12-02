@@ -31,6 +31,8 @@ interface RemoteEditorModalProps {
 const MIN_FONT_SIZE = 12;
 const MAX_FONT_SIZE = 20;
 const DEFAULT_FONT_SIZE = 13;
+const UTF8_ENCODER = new TextEncoder();
+const BYTE_CALC_DEBOUNCE_MS = 250;
 
 interface CodeMirrorRuntime {
   Compartment: typeof import('@codemirror/state').Compartment;
@@ -374,8 +376,10 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
   onToast,
 }) => {
   const [cmRuntime, setCmRuntime] = useState<CodeMirrorRuntime | null>(null);
-  const [content, setContent] = useState('');
-  const [original, setOriginal] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [docDirty, setDocDirty] = useState(false);
+  const [docLength, setDocLength] = useState(0);
+  const [exactBytes, setExactBytes] = useState<number | null>(null);
   const [lineEnding, setLineEnding] = useState<LineEnding>('LF');
   const [originalLineEnding, setOriginalLineEnding] = useState<LineEnding>('LF');
   const [loading, setLoading] = useState(true);
@@ -396,6 +400,9 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
   const editorHostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const runtimeRef = useRef<CodeMirrorRuntime | null>(null);
+  const originalRef = useRef<string | null>(null);
+  const lineEndingRef = useRef<LineEnding>(lineEnding);
+  const byteCalcTimerRef = useRef<number | null>(null);
   const loadSeqRef = useRef(0);
   const savingRef = useRef(false);
 
@@ -406,7 +413,30 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     fontSize: Compartment;
   } | null>(null);
 
-  const dirty = original !== null && (content !== original || lineEnding !== originalLineEnding);
+  const dirty = loaded && (docDirty || lineEnding !== originalLineEnding);
+
+  const clearByteCalcTimer = useCallback(() => {
+    if (byteCalcTimerRef.current !== null) {
+      window.clearTimeout(byteCalcTimerRef.current);
+      byteCalcTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearByteCalcTimer, [clearByteCalcTimer]);
+
+  const scheduleExactStats = useCallback(() => {
+    clearByteCalcTimer();
+    byteCalcTimerRef.current = window.setTimeout(() => {
+      byteCalcTimerRef.current = null;
+      const view = viewRef.current;
+      const rt = runtimeRef.current;
+      if (!view || !rt) return;
+      const text = view.state.doc.toString();
+      setDocDirty(originalRef.current !== null && text !== originalRef.current);
+      const serialized = rt.applyLineEnding(text, lineEndingRef.current);
+      setExactBytes(UTF8_ENCODER.encode(serialized).length);
+    }, BYTE_CALC_DEBOUNCE_MS);
+  }, [clearByteCalcTimer]);
 
   // Sync live theme changes from document.documentElement[data-theme] when not explicitly controlled
   useEffect(() => {
@@ -437,9 +467,14 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
   const save = useCallback(
     async (closeAfter = false): Promise<boolean> => {
       const rt = runtimeRef.current;
-      if (savingRef.current || loading || reloading || original === null || !rt) return false;
-      const isDirtyNow = content !== original || lineEnding !== originalLineEnding;
+      if (savingRef.current || loading || reloading || !loaded || originalRef.current === null || !rt) {
+        return false;
+      }
+      const savedSnapshot = viewRef.current?.state.doc.toString() ?? originalRef.current;
+      const savedEol = lineEndingRef.current;
+      const isDirtyNow = savedSnapshot !== originalRef.current || savedEol !== originalLineEnding;
       if (!isDirtyNow) {
+        setDocDirty(false);
         if (closeAfter) onClose();
         return true;
       }
@@ -447,14 +482,23 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
       setSaving(true);
       setErr('');
       try {
-        const serialized = rt.applyLineEnding(content, lineEnding);
+        const serialized = rt.applyLineEnding(savedSnapshot, savedEol);
         await getApi().WriteRemoteText(sessionId, remotePath, serialized);
-        setOriginal(content);
-        setOriginalLineEnding(lineEnding);
-        setPendingAction(null);
+        originalRef.current = savedSnapshot;
+        setOriginalLineEnding(savedEol);
+
+        const liveText = viewRef.current?.state.doc.toString() ?? savedSnapshot;
+        const liveEol = lineEndingRef.current;
+        const liveDocDirty = liveText !== savedSnapshot;
+        const stillDirty = liveDocDirty || liveEol !== savedEol;
+        clearByteCalcTimer();
+        setDocDirty(liveDocDirty);
+        setDocLength(liveText.length);
+        setExactBytes(UTF8_ENCODER.encode(stillDirty ? rt.applyLineEnding(liveText, liveEol) : serialized).length);
+        if (!closeAfter || !stillDirty) setPendingAction(null);
         onSaved();
         onToast('已保存到远端服务器');
-        if (closeAfter) {
+        if (closeAfter && !stillDirty) {
           onClose();
         }
         return true;
@@ -466,7 +510,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         setSaving(false);
       }
     },
-    [content, lineEnding, loading, onClose, onSaved, onToast, original, originalLineEnding, reloading, remotePath, sessionId],
+    [clearByteCalcTimer, loaded, loading, onClose, onSaved, onToast, originalLineEnding, reloading, remotePath, sessionId],
   );
 
   const saveRef = useRef(save);
@@ -554,8 +598,10 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
           comps.fontSize.of(getFontSizeExtension(rt.EditorView, size)),
           rt.EditorView.updateListener.of((update) => {
             if (update.docChanged) {
-              setContent(update.state.doc.toString());
+              setDocDirty(true);
+              setDocLength(update.state.doc.length);
               setLineCount(update.state.doc.lines);
+              scheduleExactStats();
             }
             if (update.selectionSet || update.docChanged) {
               const sel = update.state.selection.main;
@@ -572,7 +618,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         ],
       });
     },
-    [ensureCompartments],
+    [ensureCompartments, scheduleExactStats],
   );
 
   // Refs to read latest visual preferences when resetting state on load/reload without re-triggering fetch
@@ -582,10 +628,14 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
   const loadFile = useCallback(
     async (mode: 'initial' | 'reload') => {
       const seq = ++loadSeqRef.current;
+      clearByteCalcTimer();
       if (mode === 'initial') {
         setLoading(true);
-        setOriginal(null);
-        setContent('');
+        originalRef.current = null;
+        setLoaded(false);
+        setDocDirty(false);
+        setDocLength(0);
+        setExactBytes(0);
         setPendingAction(null);
       } else {
         setReloading(true);
@@ -605,11 +655,15 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         const normalized = rt.normalizeToLF(raw);
         const nextLang = mode === 'initial' ? rt.detectLanguageId(remotePath) : prefsRef.current.langId;
 
+        originalRef.current = normalized;
+        lineEndingRef.current = detectedEol;
         setLangId(nextLang);
         setLineEnding(detectedEol);
         setOriginalLineEnding(detectedEol);
-        setContent(normalized);
-        setOriginal(normalized);
+        setLoaded(true);
+        setDocDirty(false);
+        setDocLength(normalized.length);
+        setExactBytes(UTF8_ENCODER.encode(rt.applyLineEnding(normalized, detectedEol)).length);
         setLineCount(normalized.split('\n').length);
         setCursor({ line: 1, col: 1, selected: 0 });
         setPendingAction(null);
@@ -634,7 +688,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         }
       }
     },
-    [buildEditorState, onToast, remotePath, sessionId],
+    [buildEditorState, clearByteCalcTimer, onToast, remotePath, sessionId],
   );
 
   // Initial load on sessionId / remotePath change
@@ -643,14 +697,14 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
   }, [loadFile]);
 
   // Mount CodeMirror EditorView once runtime and file content are ready
-  const editorReady = !loading && original !== null && cmRuntime !== null;
+  const editorReady = !loading && loaded && originalRef.current !== null && cmRuntime !== null;
   useEffect(() => {
-    if (!editorReady || !editorHostRef.current || !cmRuntime || original === null) return;
+    if (!editorReady || !editorHostRef.current || !cmRuntime || originalRef.current === null) return;
     if (viewRef.current) return;
 
     const { langId: activeLang, isDark: dark, wordWrap: wrap, fontSize: size } = prefsRef.current;
     const view = new cmRuntime.EditorView({
-      state: buildEditorState(cmRuntime, original, activeLang, dark, wrap, size),
+      state: buildEditorState(cmRuntime, originalRef.current, activeLang, dark, wrap, size),
       parent: editorHostRef.current,
     });
     viewRef.current = view;
@@ -728,9 +782,19 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
   }, []);
 
   const toggleLineEnding = useCallback(() => {
-    if (loading || reloading || original === null) return;
-    setLineEnding((prev) => (prev === 'LF' ? 'CRLF' : 'LF'));
-  }, [loading, original, reloading]);
+    if (loading || reloading || !loaded) return;
+    const next = lineEndingRef.current === 'LF' ? 'CRLF' : 'LF';
+    lineEndingRef.current = next;
+    setLineEnding(next);
+    const view = viewRef.current;
+    const rt = runtimeRef.current;
+    if (view && rt) {
+      clearByteCalcTimer();
+      const text = view.state.doc.toString();
+      setDocDirty(originalRef.current !== null && text !== originalRef.current);
+      setExactBytes(UTF8_ENCODER.encode(rt.applyLineEnding(text, next)).length);
+    }
+  }, [clearByteCalcTimer, loaded, loading, reloading]);
 
   // Window-level keyboard fallback (Ctrl+S, Ctrl+F, Ctrl+H, Esc)
   useEffect(() => {
@@ -798,14 +862,15 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     [cmRuntime],
   );
   const formattedBytes = useMemo(() => {
-    const serialized = cmRuntime ? cmRuntime.applyLineEnding(content, lineEnding) : content;
-    return formatBytes(new TextEncoder().encode(serialized).length);
-  }, [cmRuntime, content, lineEnding]);
+    return formatBytes(exactBytes ?? docLength);
+  }, [exactBytes, docLength]);
 
   return (
     <div className="modal-backdrop remote-editor-backdrop" onClick={requestClose}>
       <div
         className={`modal-sheet editor remote-editor-sheet ${maximized ? 'is-maximized' : ''}`}
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="remote-editor-header">
@@ -939,7 +1004,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
                   <button
                     type="button"
                     className="btn btn-danger"
-                    disabled={reloading}
+                    disabled={saving || reloading}
                     onClick={() => {
                       setPendingAction(null);
                       void loadFile('reload');

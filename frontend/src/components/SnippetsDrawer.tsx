@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Code2, CornerDownLeft, Pencil, Play, Plus, Search, Trash2, X } from 'lucide-react';
+import { Check, Code2, Copy, CornerDownLeft, Pencil, Pin, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import type { Snippet } from '../types/shell';
-import { applySnippetVars, extractSnippetVars } from '../lib/utils';
+import { copyToClipboard, errorMessage } from '../lib/bridge';
+import { applySnippetVars, extractSnippetVarSpecs, type SnippetVarSpec } from '../lib/utils';
 
 interface SnippetsDrawerProps {
   snippets: Snippet[];
@@ -11,6 +12,7 @@ interface SnippetsDrawerProps {
   onInsertCommand: (cmd: string, execute: boolean) => void;
   onSaveSnippet: (s: Snippet) => Promise<void>;
   onDeleteSnippet: (id: string) => Promise<void>;
+  onToast?: (msg: string) => void;
 }
 
 export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
@@ -20,30 +22,56 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
   onInsertCommand,
   onSaveSnippet,
   onDeleteSnippet,
+  onToast,
 }) => {
   const [query, setQuery] = useState('');
   const [cat, setCat] = useState('全部');
   const [editing, setEditing] = useState<Snippet | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveErr, setSaveErr] = useState('');
+  const [pinningId, setPinningId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<Snippet | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteErr, setDeleteErr] = useState('');
   const [varPrompt, setVarPrompt] = useState<{
     snippet: Snippet;
-    vars: string[];
+    vars: SnippetVarSpec[];
     values: Record<string, string>;
     execute: boolean;
   } | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!editing && !varPrompt) return;
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!editing && !varPrompt && !confirmDelete) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        if (varPrompt) setVarPrompt(null);
-        else setEditing(null);
+        if (confirmDelete) {
+          if (!deleting) {
+            setConfirmDelete(null);
+            setDeleteErr('');
+          }
+        } else if (varPrompt) {
+          setVarPrompt(null);
+        } else if (editing && !saving) {
+          setEditing(null);
+          setSaveErr('');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [editing, varPrompt]);
+  }, [editing, varPrompt, confirmDelete, saving, deleting]);
 
   const categories = useMemo(() => {
     const set = new Set<string>(['全部']);
@@ -59,10 +87,10 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
   }, [snippets, cat, query]);
 
   const triggerSnippet = (s: Snippet, execute: boolean) => {
-    const vars = extractSnippetVars(s.command);
+    const vars = extractSnippetVarSpecs(s.command);
     if (vars.length > 0) {
       const initial: Record<string, string> = {};
-      for (const v of vars) initial[v] = '';
+      for (const spec of vars) initial[spec.name] = spec.defaultValue;
       setVarPrompt({ snippet: s, vars, values: initial, execute });
       return;
     }
@@ -71,9 +99,55 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editing) return;
-    await onSaveSnippet(editing);
-    setEditing(null);
+    if (!editing || saving) return;
+    setSaving(true);
+    setSaveErr('');
+    try {
+      await onSaveSnippet(editing);
+      setEditing(null);
+    } catch (ex) {
+      setSaveErr(errorMessage(ex));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTogglePin = async (s: Snippet) => {
+    if (pinningId) return;
+    setPinningId(s.id);
+    try {
+      await onSaveSnippet({ ...s, pinned: !s.pinned });
+      onToast?.(!s.pinned ? `已置顶「${s.name}」` : `已取消置顶「${s.name}」`);
+    } catch (ex) {
+      onToast?.(errorMessage(ex));
+    } finally {
+      setPinningId(null);
+    }
+  };
+
+  const handleCopyCommand = async (s: Snippet) => {
+    const ok = await copyToClipboard(s.command);
+    if (!ok) return;
+    setCopiedId(s.id);
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopiedId((cur) => (cur === s.id ? null : cur));
+    }, 1500);
+    onToast?.('已复制命令');
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDelete || deleting) return;
+    setDeleting(true);
+    setDeleteErr('');
+    try {
+      await onDeleteSnippet(confirmDelete.id);
+      setConfirmDelete(null);
+    } catch (ex) {
+      setDeleteErr(errorMessage(ex));
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -89,9 +163,10 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
             className="icon-btn"
             title="新建片段"
             aria-label="新建片段"
-            onClick={() =>
-              setEditing({ id: '', name: '', category: '通用', command: '', description: '', pinned: false })
-            }
+            onClick={() => {
+              setSaveErr('');
+              setEditing({ id: '', name: '', category: '通用', command: '', description: '', pinned: false });
+            }}
           >
             <Plus size={15} />
           </button>
@@ -188,9 +263,34 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                     <button
                       type="button"
                       className="host-action-btn"
+                      title={s.pinned ? '取消置顶' : '置顶片段'}
+                      aria-label={s.pinned ? `取消置顶 ${s.name}` : `置顶片段 ${s.name}`}
+                      aria-pressed={Boolean(s.pinned)}
+                      disabled={pinningId === s.id}
+                      style={s.pinned ? { color: 'var(--accent-text)' } : undefined}
+                      onClick={() => void handleTogglePin(s)}
+                    >
+                      <Pin size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="host-action-btn"
+                      title={copiedId === s.id ? '已复制命令' : '复制命令'}
+                      aria-label={`复制命令 ${s.name}`}
+                      style={copiedId === s.id ? { color: 'var(--green)' } : undefined}
+                      onClick={() => void handleCopyCommand(s)}
+                    >
+                      {copiedId === s.id ? <Check size={12} /> : <Copy size={12} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="host-action-btn"
                       title="编辑"
                       aria-label={`编辑片段 ${s.name}`}
-                      onClick={() => setEditing(s)}
+                      onClick={() => {
+                        setSaveErr('');
+                        setEditing(s);
+                      }}
                     >
                       <Pencil size={12} />
                     </button>
@@ -200,7 +300,10 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                       title="删除"
                       aria-label={`删除片段 ${s.name}`}
                       style={{ color: 'var(--red)' }}
-                      onClick={() => void onDeleteSnippet(s.id)}
+                      onClick={() => {
+                        setDeleteErr('');
+                        setConfirmDelete(s);
+                      }}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -213,11 +316,29 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
       </div>
 
       {editing && createPortal(
-        <div id="snippetEditDialog" className="modal-backdrop" onClick={() => setEditing(null)}>
+        <div
+          id="snippetEditDialog"
+          className="modal-backdrop"
+          onClick={() => {
+            if (!saving) {
+              setEditing(null);
+              setSaveErr('');
+            }
+          }}
+        >
           <form className="modal-sheet" role="dialog" aria-modal="true" style={{ maxWidth: 440 }} onClick={(e) => e.stopPropagation()} onSubmit={handleSave}>
             <div className="modal-header">
               <h2>{editing.id ? '编辑命令片段' : '新建命令片段'}</h2>
-              <button type="button" className="icon-btn" aria-label="关闭" onClick={() => setEditing(null)}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                disabled={saving}
+                onClick={() => {
+                  setEditing(null);
+                  setSaveErr('');
+                }}
+              >
                 <X size={15} />
               </button>
             </div>
@@ -253,7 +374,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                   style={{ resize: 'none' }}
                   value={editing.command}
                   onChange={(e) => setEditing({ ...editing, command: e.target.value })}
-                  placeholder="tail -n {{lines}} /var/log/nginx/error.log"
+                  placeholder="tail -n {{lines:100}} /var/log/nginx/error.log"
                 />
               </div>
               <div className="field-group">
@@ -264,13 +385,22 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                   onChange={(e) => setEditing({ ...editing, description: e.target.value })}
                 />
               </div>
+              {saveErr && <p className="error-text" role="alert">{saveErr}</p>}
             </div>
             <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setEditing(null)}>
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => {
+                  setEditing(null);
+                  setSaveErr('');
+                }}
+              >
                 取消
               </button>
-              <button type="submit" className="btn btn-primary">
-                保存片段
+              <button type="submit" className="btn btn-primary" disabled={saving}>
+                {saving ? '保存中…' : '保存片段'}
               </button>
             </div>
           </form>
@@ -300,18 +430,26 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
               </button>
             </div>
             <div className="modal-body">
-              {varPrompt.vars.map((v, idx) => (
-                <div key={v} className="field-group">
-                  <label className="field-label mono">{`{{${v}}}`}</label>
+              {varPrompt.vars.map((spec, idx) => (
+                <div key={spec.name} className="field-group">
+                  <label className="field-label mono">
+                    {`{{${spec.name}}}`}
+                    {spec.defaultValue ? (
+                      <span style={{ fontWeight: 400, color: 'var(--ink-tertiary)', marginLeft: 6 }}>
+                        默认：{spec.defaultValue}
+                      </span>
+                    ) : null}
+                  </label>
                   <input
                     className="input mono"
                     autoFocus={idx === 0}
-                    required
-                    value={varPrompt.values[v] ?? ''}
+                    required={!spec.defaultValue}
+                    placeholder={spec.defaultValue || undefined}
+                    value={varPrompt.values[spec.name] ?? ''}
                     onChange={(e) =>
                       setVarPrompt({
                         ...varPrompt,
-                        values: { ...varPrompt.values, [v]: e.target.value },
+                        values: { ...varPrompt.values, [spec.name]: e.target.value },
                       })
                     }
                   />
@@ -328,6 +466,72 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
               </button>
             </div>
           </form>
+        </div>,
+        document.body,
+      )}
+
+      {confirmDelete && createPortal(
+        <div
+          id="snippetDeleteDialog"
+          className="modal-backdrop"
+          onClick={() => {
+            if (!deleting) {
+              setConfirmDelete(null);
+              setDeleteErr('');
+            }
+          }}
+        >
+          <div
+            className="modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            style={{ maxWidth: 400 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2>删除命令片段</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                disabled={deleting}
+                onClick={() => {
+                  setConfirmDelete(null);
+                  setDeleteErr('');
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ margin: 0, lineHeight: 1.5, fontSize: 13 }}>
+                确定要删除命令片段「<strong>{confirmDelete.name}</strong>」？此操作不可撤销。
+              </p>
+              <div className="code-block">{confirmDelete.command}</div>
+              {deleteErr && <p className="error-text" role="alert">{deleteErr}</p>}
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                disabled={deleting}
+                onClick={() => {
+                  setConfirmDelete(null);
+                  setDeleteErr('');
+                }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger-solid"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+              >
+                {deleting ? '删除中…' : '确认删除'}
+              </button>
+            </div>
+          </div>
         </div>,
         document.body,
       )}

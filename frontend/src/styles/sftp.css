@@ -579,8 +579,14 @@
   margin-left: 12px;
 }
 
-.context-menu-item:hover .sftp-ctx-shortcut {
-  color: rgba(255, 255, 255, 0.82);
+.context-menu-item:hover .sftp-ctx-shortcut,
+.context-menu-item:focus-visible .sftp-ctx-shortcut {
+  color: var(--ink-secondary);
+}
+
+.context-menu-item.danger:hover .sftp-ctx-shortcut,
+.context-menu-item.danger:focus-visible .sftp-ctx-shortcut {
+  color: var(--red);
 }
 
 /* Transfer Manager Dock */

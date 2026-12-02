@@ -5,6 +5,7 @@ import type {
   AgentStatusView,
   AppSettings,
   ChallengeRequest,
+  ClosedTabSnapshot,
   ConnectStage,
   ConnectStep,
   DrawerMode,
@@ -14,6 +15,7 @@ import type {
   ServerStats,
   SessionRecord,
   Snippet,
+  TabProgressState,
   TransferProgress,
   TunnelRule,
   UpdateInfo,
@@ -25,18 +27,21 @@ import { resolveTerminalTheme, syncTerminalThemeForAppearance } from './lib/them
 import { decodeBase64, encodeBase64, terminalBus } from './lib/terminalBus';
 import { connectIfOpen, reconnectSecret, sameSessionTarget } from './lib/sessionAttempt';
 import {
+  applySnippetVars,
   collectLeaves,
+  extractSnippetVarSpecs,
   randomId,
   removePaneNode,
   replacePaneSession,
   splitPaneNode,
   updateSplitRatio,
+  type SnippetVarSpec,
 } from './lib/utils';
-import { Titlebar } from './components/Titlebar';
+import { Titlebar, type TabVisualMeta } from './components/Titlebar';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
 import { SplitWorkspace } from './components/SplitWorkspace';
-import { detachPaneToTab, movePane } from './lib/paneLayout';
+import { detachPaneToTab, equalizeSplitAt, findAdjacentPane, movePane, type FocusDirection } from './lib/paneLayout';
 import { usePaneDrag } from './lib/usePaneDrag';
 import { StatusBar } from './components/StatusBar';
 import { SftpDrawer } from './components/SftpDrawer';
@@ -83,6 +88,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   cursorBlink: true,
   scrollback: 10000,
   copyOnSelect: false,
+  ctrlCCopyOnSelection: false,
   rightClickPaste: false,
   showTelemetry: true,
   hideHostIp: false,
@@ -140,6 +146,23 @@ function getInitialSettings(): AppSettings {
   return cached ? { ...DEFAULT_SETTINGS, ...cached } : DEFAULT_SETTINGS;
 }
 
+function isNonRetryableReconnectError(msg: string): boolean {
+  return /认证|密码|私钥|指纹|口令|主机密钥|用户取消|已取消|拒绝信任|permission denied|unable to authenticate|host key|user cancel/i.test(
+    msg,
+  );
+}
+
+function normalizeZoomedTabs(list: WorkspaceTab[], forceClearTabIds?: Set<string>): WorkspaceTab[] {
+  return list.map((t) => {
+    if (!t.zoomedPaneId) return t;
+    if (forceClearTabIds?.has(t.id) || t.root.type !== 'split') {
+      return { ...t, zoomedPaneId: null };
+    }
+    const stillExists = collectLeaves(t.root).some((l) => l.paneId === t.zoomedPaneId);
+    return stillExists ? t : { ...t, zoomedPaneId: null };
+  });
+}
+
 export const App: React.FC = () => {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
@@ -193,6 +216,15 @@ export const App: React.FC = () => {
   });
   const [editorTarget, setEditorTarget] = useState<{ sessionId: string; remotePath: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<Profile | null>(null);
+  const [closedTabs, setClosedTabs] = useState<ClosedTabSnapshot[]>([]);
+  const [sftpRefreshToken, setSftpRefreshToken] = useState(0);
+  const [sftpNavNonce, setSftpNavNonce] = useState(0);
+  const [snippetVarPrompt, setSnippetVarPrompt] = useState<{
+    snippet: Snippet;
+    vars: SnippetVarSpec[];
+    values: Record<string, string>;
+    execute: boolean;
+  } | null>(null);
 
   // Security & Agent Approval dialogs
   const [verifyQueue, setVerifyQueue] = useState<HostVerifyRequest[]>([]);
@@ -227,6 +259,8 @@ export const App: React.FC = () => {
   sessionsRef.current = sessions;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const activeTabIdRef = useRef(activeTabId);
+  activeTabIdRef.current = activeTabId;
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const localShellsRef = useRef(localShells);
@@ -366,12 +400,97 @@ export const App: React.FC = () => {
       window.clearTimeout(timer);
       reconnectTimersRef.current.delete(sessionId);
     }
+    const curSnap = sessionsRef.current[sessionId];
+    const inFlightRetry = Boolean(
+      curSnap && curSnap.state === 'connecting' && (curSnap.reconnectAttempt ?? 0) > 0,
+    );
+    if (inFlightRetry) {
+      const attempt = connectingRef.current.get(sessionId);
+      attempt?.controller.abort();
+      connectingRef.current.delete(sessionId);
+      const ws = wsMapRef.current.get(sessionId);
+      if (ws) {
+        ws.close();
+        wsMapRef.current.delete(sessionId);
+      }
+      if (hasDesktopBridge()) {
+        void getApi().Disconnect(sessionId).catch(() => {});
+      }
+    }
     setSessions((prev) => {
       const cur = prev[sessionId];
-      if (!cur || !cur.reconnectAt) return prev;
-      return { ...prev, [sessionId]: { ...cur, reconnectAt: undefined } };
+      if (!cur) return prev;
+      if (!cur.reconnectAt && !cur.reconnectAttempt && !inFlightRetry) return prev;
+      return {
+        ...prev,
+        [sessionId]: {
+          ...cur,
+          ...(inFlightRetry ? { state: 'closed' as const, endMessage: '已取消自动重连' } : {}),
+          reconnectAt: undefined,
+          reconnectAttempt: 0,
+        },
+      };
     });
   }, []);
+
+  useEffect(() => {
+    if (settings.autoReconnect !== false) return;
+    for (const sessionId of reconnectTimersRef.current.keys()) {
+      cancelAutoReconnect(sessionId);
+    }
+  }, [settings.autoReconnect, cancelAutoReconnect]);
+
+  const scheduleAutoReconnect = useCallback(
+    (sessionId: string, cleanMsg: string, nextAttempt: number, failedSteps?: ConnectStep[]): boolean => {
+      if (nextAttempt < 1 || nextAttempt > 3) return false;
+      const curSnap = sessionsRef.current[sessionId];
+      if (
+        !curSnap ||
+        curSnap.kind === 'local' ||
+        settingsRef.current.autoReconnect === false ||
+        isNonRetryableReconnectError(cleanMsg)
+      ) {
+        return false;
+      }
+      const delayMs = nextAttempt === 1 ? 2000 : nextAttempt === 2 ? 4000 : 8000;
+      const reconnectAt = Date.now() + delayMs;
+      setSessions((prev) => {
+        const cur = prev[sessionId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [sessionId]: {
+            ...cur,
+            state: 'closed',
+            endMessage: cleanMsg,
+            reconnectAt,
+            reconnectAttempt: nextAttempt,
+            ...(failedSteps ? { connectSteps: failedSteps } : {}),
+          },
+        };
+      });
+      const existing = reconnectTimersRef.current.get(sessionId);
+      if (existing !== undefined) window.clearTimeout(existing);
+      const timer = window.setTimeout(() => {
+        if (settingsRef.current.autoReconnect === false || reconnectTimersRef.current.get(sessionId) !== timer) {
+          return;
+        }
+        reconnectTimersRef.current.delete(sessionId);
+        const liveCur = sessionsRef.current[sessionId];
+        if (!liveCur || liveCur.state !== 'closed' || !liveCur.reconnectAt) return;
+        for (const tab of tabsRef.current) {
+          const leaf = collectLeaves(tab.root).find((l) => l.sessionId === sessionId);
+          if (leaf) {
+            reconnectPaneRef.current(tab.id, leaf.paneId, sessionId, nextAttempt);
+            return;
+          }
+        }
+      }, delayMs);
+      reconnectTimersRef.current.set(sessionId, timer);
+      return true;
+    },
+    [],
+  );
 
   const scheduleAfterPaint = useCallback((fn: () => void) => {
     let ran = false;
@@ -454,37 +573,50 @@ export const App: React.FC = () => {
             ws.close();
             wsMapRef.current.delete(sessionId);
           }
-          setSessions((prev) => {
-            const cur = prev[sessionId];
-            if (!cur) return prev;
-            const prevSteps = cur.connectSteps ?? [];
-            let marked = false;
-            const failedSteps: ConnectStep[] = prevSteps.map((step) => {
-              if (step.status === 'active') {
-                marked = true;
-                return { ...step, status: 'error' as const };
-              }
-              return step;
-            });
-            if (!marked) {
-              if (failedSteps.length > 0) {
-                const lastIdx = failedSteps.length - 1;
-                failedSteps[lastIdx] = { ...failedSteps[lastIdx], status: 'error' };
-              } else {
-                failedSteps.push({ stage: 'error', text: '建立连接失败', status: 'error' });
-              }
+          const curSnap = sessionsRef.current[sessionId];
+          const prevSteps = curSnap?.connectSteps ?? [];
+          let marked = false;
+          const failedSteps: ConnectStep[] = prevSteps.map((step) => {
+            if (step.status === 'active') {
+              marked = true;
+              return { ...step, status: 'error' as const };
             }
-            return {
-              ...prev,
-              [sessionId]: {
-                ...cur,
-                state: 'closed',
-                endMessage: msg,
-                connectSteps: failedSteps,
-              },
-            };
+            return step;
           });
-          if (sessionsRef.current[sessionId]?.hasConnected) {
+          if (!marked) {
+            if (failedSteps.length > 0) {
+              const lastIdx = failedSteps.length - 1;
+              failedSteps[lastIdx] = { ...failedSteps[lastIdx], status: 'error' };
+            } else {
+              failedSteps.push({ stage: 'error', text: '建立连接失败', status: 'error' });
+            }
+          }
+          const attemptNum = curSnap?.reconnectAttempt ?? 0;
+          const scheduledRetry = Boolean(
+            curSnap &&
+              !curSnap.reconnectAt &&
+              attemptNum > 0 &&
+              attemptNum < 3 &&
+              scheduleAutoReconnect(sessionId, msg, attemptNum + 1, failedSteps),
+          );
+          if (!scheduledRetry) {
+            setSessions((prev) => {
+              const cur = prev[sessionId];
+              if (!cur) return prev;
+              return {
+                ...prev,
+                [sessionId]: {
+                  ...cur,
+                  state: 'closed',
+                  endMessage: msg,
+                  reconnectAt: undefined,
+                  reconnectAttempt: 0,
+                  connectSteps: failedSteps,
+                },
+              };
+            });
+          }
+          if (curSnap?.hasConnected) {
             terminalBus.writeln(sessionId, `\r\n\x1b[31m连接失败：${msg}\x1b[0m`);
           }
         } finally {
@@ -492,7 +624,7 @@ export const App: React.FC = () => {
         }
       });
     },
-    [attachSessionWS],
+    [attachSessionWS, scheduleAutoReconnect],
   );
 
   const openSession = useCallback(
@@ -532,6 +664,7 @@ export const App: React.FC = () => {
           ...t,
           root: splitPaneNode(t.root, split.paneId, split.direction, paneId, sessionId),
           activePaneId: paneId,
+          zoomedPaneId: null,
         } : t));
       } else {
         setTabs(prev => [...prev, {
@@ -740,6 +873,7 @@ export const App: React.FC = () => {
                   ...t,
                   root: splitPaneNode(t.root, split.paneId, split.direction, paneId, sessionId),
                   activePaneId: paneId,
+                  zoomedPaneId: null,
                 }
               : t,
           ),
@@ -916,58 +1050,39 @@ export const App: React.FC = () => {
         const curSnap = sessionsRef.current[id];
         const cleanMsg = String(message || '连接已关闭').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
         const isCleanExit = !message || cleanMsg === '连接已关闭' || cleanMsg.includes('exit status 0');
-        const isAuthOrTrustFail = /认证|密码|私钥|指纹|口令|permission denied|unable to authenticate/i.test(cleanMsg);
         const nextAttempt = (curSnap?.reconnectAttempt ?? 0) + 1;
-        const shouldAutoReconnect = Boolean(
+        const canAutoReconnect = Boolean(
           curSnap &&
             curSnap.kind !== 'local' &&
             curSnap.state !== 'closed' &&
             curSnap.hasConnected &&
-            settingsRef.current.autoReconnect !== false &&
             !isCleanExit &&
-            !isAuthOrTrustFail &&
             nextAttempt <= 3,
         );
-        const delayMs = nextAttempt === 1 ? 2000 : nextAttempt === 2 ? 4000 : 8000;
-        const reconnectAt = shouldAutoReconnect ? Date.now() + delayMs : undefined;
+        const scheduled = canAutoReconnect && scheduleAutoReconnect(id, cleanMsg, nextAttempt);
 
-        setSessions((prev) => {
-          const cur = prev[id];
-          if (!cur || cur.state === 'closed') return prev;
-          return {
-            ...prev,
-            [id]: {
-              ...cur,
-              state: 'closed',
-              endMessage: cleanMsg,
-              reconnectAt,
-              reconnectAttempt: shouldAutoReconnect ? nextAttempt : cur.reconnectAttempt,
-            },
-          };
-        });
+        if (!scheduled) {
+          setSessions((prev) => {
+            const cur = prev[id];
+            if (!cur || cur.state === 'closed') return prev;
+            return {
+              ...prev,
+              [id]: {
+                ...cur,
+                state: 'closed',
+                endMessage: cleanMsg,
+                reconnectAt: undefined,
+                reconnectAttempt: 0,
+              },
+            };
+          });
+        }
         const writeEnd = () => terminalBus.writeln(id, `\r\n\x1b[90m[${cleanMsg}]\x1b[0m`);
         const ws = wsMapRef.current.get(id);
         if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CLOSING)) {
           ws.addEventListener('close', writeEnd, { once: true });
         } else {
           writeEnd();
-        }
-        if (shouldAutoReconnect) {
-          const existing = reconnectTimersRef.current.get(id);
-          if (existing !== undefined) window.clearTimeout(existing);
-          const timer = window.setTimeout(() => {
-            reconnectTimersRef.current.delete(id);
-            const liveCur = sessionsRef.current[id];
-            if (!liveCur || liveCur.state !== 'closed' || !liveCur.reconnectAt) return;
-            for (const tab of tabsRef.current) {
-              const leaf = collectLeaves(tab.root).find((l) => l.sessionId === id);
-              if (leaf) {
-                reconnectPaneRef.current(tab.id, leaf.paneId, id, nextAttempt);
-                return;
-              }
-            }
-          }, delayMs);
-          reconnectTimersRef.current.set(id, timer);
         }
       }),
       onDesktopEvent<[string, string, string]>('ssh:status', (id, stage, message) => {
@@ -1085,7 +1200,7 @@ export const App: React.FC = () => {
       }),
     ];
     return () => offs.forEach((off) => off());
-  }, [connectOrPromptProfile, toast]);
+  }, [connectOrPromptProfile, scheduleAutoReconnect, toast]);
 
   // Immediately probe live SSH sessions when OS regains network connectivity (e.g. wake from sleep / Wi-Fi switch).
   useEffect(() => {
@@ -1110,6 +1225,8 @@ export const App: React.FC = () => {
     () => activeLeaves.find((l) => l.paneId === activeTab?.activePaneId) ?? activeLeaves[0] ?? null,
     [activeLeaves, activeTab?.activePaneId],
   );
+  const activeLeafRef = useRef(activeLeaf);
+  activeLeafRef.current = activeLeaf;
   const activeSession = activeLeaf ? sessions[activeLeaf.sessionId] : undefined;
   const activeProfile = useMemo(
     () => profiles.find((p) => p.id === activeSession?.profile.id),
@@ -1120,6 +1237,60 @@ export const App: React.FC = () => {
     if (!jid) return undefined;
     return profiles.find((p) => p.id === jid)?.name;
   }, [profiles, activeSession?.profile.jumpHostId]);
+
+  // Clear unfocused bell markers whenever a tab becomes active.
+  useEffect(() => {
+    if (!activeTabId) return;
+    const tab = tabsRef.current.find((t) => t.id === activeTabId);
+    if (!tab) return;
+    const sids = collectLeaves(tab.root).map((l) => l.sessionId);
+    if (!sids.some((sid) => sessionsRef.current[sid]?.hasBell)) return;
+    setSessions((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const sid of sids) {
+        const cur = next[sid];
+        if (cur?.hasBell) {
+          next[sid] = { ...cur, hasBell: false };
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [activeTabId]);
+
+  const tabMetaById = useMemo<Record<string, TabVisualMeta>>(() => {
+    const meta: Record<string, TabVisualMeta> = {};
+    for (const tab of tabs) {
+      const leaves = collectLeaves(tab.root);
+      const focusedLeaf = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
+      const focusedSess = focusedLeaf ? sessions[focusedLeaf.sessionId] : undefined;
+      let progress: TabProgressState | null = null;
+      let hasBell = false;
+      let connectedCount = 0;
+      let closedCount = 0;
+      for (const leaf of leaves) {
+        const s = sessions[leaf.sessionId];
+        if (!s) {
+          closedCount++;
+          continue;
+        }
+        if (s.state === 'connected') connectedCount++;
+        else if (s.state === 'closed') closedCount++;
+        if (s.hasBell) hasBell = true;
+        if (!progress && s.tabProgress && s.tabProgress.state !== 0) {
+          progress = s.tabProgress;
+        }
+      }
+      meta[tab.id] = {
+        progress,
+        hasBell: tab.id !== activeTabId && hasBell,
+        hasPartialClosed: leaves.length > 1 && connectedCount >= 1 && closedCount >= 1,
+        dynamicTitle: focusedSess?.dynamicTitle,
+      };
+    }
+    return meta;
+  }, [tabs, sessions, activeTabId]);
 
   // Automatically reset SSH-only drawers when switching to a local terminal or disconnected session.
   useEffect(() => {
@@ -1394,10 +1565,173 @@ export const App: React.FC = () => {
   const handlePaneCwdChange = useCallback((sessionId: string, dir: string) => {
     setSessions((prev) => {
       const cur = prev[sessionId];
-      if (!cur || cur.dir === dir) return prev;
-      return { ...prev, [sessionId]: { ...cur, dir } };
+      if (!cur || (cur.termCwd === dir && cur.dir === dir)) return prev;
+      return { ...prev, [sessionId]: { ...cur, termCwd: dir, dir } };
     });
   }, []);
+
+  const handleSftpDirChange = useCallback((sessionId: string, dir: string) => {
+    setSessions((prev) => {
+      const cur = prev[sessionId];
+      if (!cur || cur.sftpDir === dir) return prev;
+      return { ...prev, [sessionId]: { ...cur, sftpDir: dir } };
+    });
+  }, []);
+
+  const openSftpAtDir = useCallback(
+    (dir: string) => {
+      const leaf = activeLeafRef.current;
+      const targetSession = leaf ? sessionsRef.current[leaf.sessionId] : undefined;
+      if (!targetSession || targetSession.kind === 'local' || targetSession.state !== 'connected') {
+        return;
+      }
+      const cleanDir = dir.trim();
+      if (cleanDir) {
+        setSessions((prev) => {
+          const cur = prev[targetSession.id];
+          if (!cur || cur.sftpDir === cleanDir) return prev;
+          return { ...prev, [targetSession.id]: { ...cur, sftpDir: cleanDir } };
+        });
+      }
+      if (renderedDrawer === 'sftp') {
+        setSftpNavNonce((n) => n + 1);
+      }
+      setDrawer('sftp');
+    },
+    [renderedDrawer],
+  );
+
+  const handleTerminalProgress = useCallback((sessionId: string, progress: TabProgressState | null) => {
+    setSessions((prev) => {
+      const cur = prev[sessionId];
+      if (!cur) return prev;
+      const next = progress && progress.state !== 0 ? progress : null;
+      if (
+        cur.tabProgress?.state === next?.state &&
+        cur.tabProgress?.progress === next?.progress
+      ) {
+        return prev;
+      }
+      return { ...prev, [sessionId]: { ...cur, tabProgress: next } };
+    });
+  }, []);
+
+  const handleTerminalBell = useCallback((sessionId: string) => {
+    const ownerTab = tabsRef.current.find((t) =>
+      collectLeaves(t.root).some((l) => l.sessionId === sessionId),
+    );
+    if (!ownerTab || ownerTab.id === activeTabIdRef.current) return;
+    setSessions((prev) => {
+      const cur = prev[sessionId];
+      if (!cur || cur.hasBell) return prev;
+      return { ...prev, [sessionId]: { ...cur, hasBell: true } };
+    });
+  }, []);
+
+  const handleTerminalTitle = useCallback((sessionId: string, title: string) => {
+    const clean = title.trim();
+    setSessions((prev) => {
+      const cur = prev[sessionId];
+      if (!cur || cur.dynamicTitle === clean) return prev;
+      return { ...prev, [sessionId]: { ...cur, dynamicTitle: clean } };
+    });
+  }, []);
+
+  const handleProbeSession = useCallback(
+    async (sessionId: string) => {
+      if (!hasDesktopBridge()) return;
+      const sess = sessionsRef.current[sessionId];
+      if (!sess || sess.kind === 'local' || sess.state !== 'connected') return;
+      const api = getApi();
+      if (typeof api.ProbeSession !== 'function') return;
+      try {
+        const ms = await api.ProbeSession(sessionId);
+        const rounded = Math.max(0, Math.round(ms));
+        setSessions((prev) => {
+          const cur = prev[sessionId];
+          if (!cur) return prev;
+          return { ...prev, [sessionId]: { ...cur, latencyMs: rounded } };
+        });
+        toast(`连接正常 · 延迟 ${rounded} ms`);
+      } catch (ex) {
+        toast(`连接探测失败：${errorMessage(ex)}`);
+      }
+    },
+    [toast],
+  );
+
+  const handleProbeTab = useCallback(
+    (tabId: string) => {
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tab) return;
+      const leaves = collectLeaves(tab.root);
+      const activeLeafForTab = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
+      const activeSess = activeLeafForTab ? sessionsRef.current[activeLeafForTab.sessionId] : undefined;
+      const targetLeaf =
+        activeSess && activeSess.kind !== 'local' && activeSess.state === 'connected'
+          ? activeLeafForTab
+          : leaves.find((l) => {
+              const s = sessionsRef.current[l.sessionId];
+              return s && s.kind !== 'local' && s.state === 'connected';
+            });
+      if (targetLeaf) {
+        void handleProbeSession(targetLeaf.sessionId);
+      }
+    },
+    [handleProbeSession],
+  );
+
+  const recordClosedTab = useCallback((tab: WorkspaceTab) => {
+    const leaves = collectLeaves(tab.root);
+    const leaf = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
+    const sess = leaf ? sessionsRef.current[leaf.sessionId] : undefined;
+    if (!sess) return;
+    if (sess.kind === 'local') {
+      const shellId = sess.localShell?.id;
+      if (!shellId) return;
+      const snap: ClosedTabSnapshot = {
+        id: randomId(),
+        title: sess.localShell?.name || tab.title || '本地终端',
+        kind: 'local',
+        localShellId: shellId,
+        closedAt: Date.now(),
+      };
+      setClosedTabs((prev) =>
+        [snap, ...prev.filter((item) => !(item.kind === 'local' && item.localShellId === shellId))].slice(0, 5),
+      );
+    } else if (sess.profile.id) {
+      const profileId = sess.profile.id;
+      const snap: ClosedTabSnapshot = {
+        id: randomId(),
+        title: sess.profile.name || sess.profile.host || tab.title,
+        kind: 'ssh',
+        profileId,
+        closedAt: Date.now(),
+      };
+      setClosedTabs((prev) =>
+        [snap, ...prev.filter((item) => !(item.kind === 'ssh' && item.profileId === profileId))].slice(0, 5),
+      );
+    }
+  }, []);
+
+  const handleReopenClosedTab = useCallback(
+    (snap: ClosedTabSnapshot) => {
+      setClosedTabs((prev) => prev.filter((item) => item.id !== snap.id));
+      if (snap.kind === 'local') {
+        openLocalTerminal(snap.localShellId);
+        return;
+      }
+      if (snap.profileId) {
+        const profile = profilesRef.current.find((p) => p.id === snap.profileId);
+        if (profile) {
+          connectOrPromptProfile(profile, true);
+        } else {
+          toast('该主机配置已不存在');
+        }
+      }
+    },
+    [connectOrPromptProfile, openLocalTerminal, toast],
+  );
 
   const closeSessionBackend = useCallback((sessionId: string) => {
     const rTimer = reconnectTimersRef.current.get(sessionId);
@@ -1434,6 +1768,7 @@ export const App: React.FC = () => {
       const idx = curTabs.findIndex((t) => t.id === tabId);
       if (idx < 0) return;
       const tab = curTabs[idx];
+      recordClosedTab(tab);
       for (const leaf of collectLeaves(tab.root)) {
         closeSessionBackend(leaf.sessionId);
       }
@@ -1448,13 +1783,14 @@ export const App: React.FC = () => {
         }
       }
     },
-    [activeTabId, closeSessionBackend, drawer],
+    [activeTabId, closeSessionBackend, drawer, recordClosedTab],
   );
 
   const handleCloseOtherTabs = useCallback(
     (keepTabId: string) => {
       for (const tab of tabsRef.current) {
         if (tab.id !== keepTabId) {
+          recordClosedTab(tab);
           for (const leaf of collectLeaves(tab.root)) {
             closeSessionBackend(leaf.sessionId);
           }
@@ -1463,11 +1799,12 @@ export const App: React.FC = () => {
       setTabs((prev) => prev.filter((t) => t.id === keepTabId));
       setActiveTabId(keepTabId);
     },
-    [closeSessionBackend],
+    [closeSessionBackend, recordClosedTab],
   );
 
   const handleCloseAllTabs = useCallback(() => {
     for (const tab of tabsRef.current) {
+      recordClosedTab(tab);
       for (const leaf of collectLeaves(tab.root)) {
         closeSessionBackend(leaf.sessionId);
       }
@@ -1476,7 +1813,7 @@ export const App: React.FC = () => {
     setActiveTabId(null);
     setSearchOpen(false);
     setDrawer((cur) => (cur === 'sftp' || cur === 'tunnels' ? 'none' : cur));
-  }, [closeSessionBackend]);
+  }, [closeSessionBackend, recordClosedTab]);
 
   const handleCloneTab = useCallback(
     (tabId: string) => {
@@ -1559,6 +1896,8 @@ export const App: React.FC = () => {
                 root: nextRoot,
                 activePaneId: t.activePaneId === paneId ? nextLeaves[0].paneId : t.activePaneId,
                 broadcast: nextLeaves.length > 1 ? t.broadcast : false,
+                zoomedPaneId:
+                  nextLeaves.length <= 1 || t.zoomedPaneId === paneId ? null : t.zoomedPaneId,
               }
             : t,
         ),
@@ -1578,10 +1917,44 @@ export const App: React.FC = () => {
     const title = sess ? sess.profile.name || sess.profile.host : tab.title;
     const color = sess?.profile.color;
     const newTabId = randomId();
-    setTabs((prev) => detachPaneToTab(prev, tabId, paneId, newTabId, title, color));
+    setTabs((prev) => normalizeZoomedTabs(detachPaneToTab(prev, tabId, paneId, newTabId, title, color)));
     setActiveTabId(newTabId);
     setSearchOpen(false);
     requestAnimationFrame(() => terminalBus.get(target.sessionId)?.focus());
+  }, []);
+
+  const handleToggleZoomPane = useCallback((paneId: string) => {
+    let focusSessionId: string | null = null;
+    setTabs((prev) =>
+      prev.map((t) => {
+        const leaves = collectLeaves(t.root);
+        const leaf = leaves.find((l) => l.paneId === paneId);
+        if (!leaf) return t;
+        if (leaves.length <= 1) {
+          return t.zoomedPaneId ? { ...t, zoomedPaneId: null } : t;
+        }
+        const nextZoom = t.zoomedPaneId === paneId ? null : paneId;
+        focusSessionId = leaf.sessionId;
+        return {
+          ...t,
+          activePaneId: paneId,
+          zoomedPaneId: nextZoom,
+        };
+      }),
+    );
+    requestAnimationFrame(() => {
+      terminalBus.fitAll();
+      if (focusSessionId) terminalBus.get(focusSessionId)?.focus();
+    });
+  }, []);
+
+  const handleEqualizeSplit = useCallback((splitId: string) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === activeTabIdRef.current ? { ...t, root: equalizeSplitAt(t.root, splitId) } : t,
+      ),
+    );
+    requestAnimationFrame(() => terminalBus.fitAll());
   }, []);
 
   const handleReconnectPane = useCallback(
@@ -1609,6 +1982,7 @@ export const App: React.FC = () => {
           state: 'connected',
           startedAt: Date.now(),
           dir: cwd,
+          termCwd: cwd || undefined,
           cols: old.cols,
           rows: old.rows,
           hasConnected: true,
@@ -1630,6 +2004,7 @@ export const App: React.FC = () => {
         return;
       }
       const remember = Boolean(latestProfile.remembered);
+      const sameTarget = sameSessionTarget(old.profile, latestProfile);
       const newSessionId = randomId();
       closeSessionBackend(oldSessionId);
       const rec: SessionRecord = {
@@ -1638,11 +2013,13 @@ export const App: React.FC = () => {
         profile: latestProfile,
         state: 'connecting',
         startedAt: Date.now(),
-        dir: sameSessionTarget(old.profile, latestProfile) ? old.dir : '.',
+        dir: sameTarget ? old.dir : '.',
+        termCwd: sameTarget ? old.termCwd : undefined,
+        sftpDir: sameTarget ? old.sftpDir : undefined,
         cols: old.cols,
         rows: old.rows,
         endMessage: undefined,
-        hasConnected: false,
+        hasConnected: Boolean(old.hasConnected),
         reconnectAttempt: attemptCount,
         connectSteps: [
           {
@@ -1664,6 +2041,24 @@ export const App: React.FC = () => {
   );
   reconnectPaneRef.current = handleReconnectPane;
 
+  const handleReconnectTab = useCallback(
+    (tabId: string) => {
+      const tab = tabsRef.current.find((t) => t.id === tabId);
+      if (!tab) return;
+      const leaves = collectLeaves(tab.root);
+      const activeLeafForTab = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
+      const activeSess = activeLeafForTab ? sessionsRef.current[activeLeafForTab.sessionId] : undefined;
+      const targetLeaf =
+        activeSess && activeSess.kind !== 'local'
+          ? activeLeafForTab
+          : leaves.find((l) => sessionsRef.current[l.sessionId]?.kind !== 'local') ?? activeLeafForTab;
+      if (targetLeaf) {
+        handleReconnectPane(tab.id, targetLeaf.paneId, targetLeaf.sessionId, 0);
+      }
+    },
+    [handleReconnectPane],
+  );
+
   const sendCommandToActive = useCallback(
     (cmd: string, execute: boolean) => {
       if (!activeTab || !activeLeaf) return;
@@ -1674,6 +2069,28 @@ export const App: React.FC = () => {
       terminalBus.get(activeLeaf.sessionId)?.focus();
     },
     [activeLeaf, activeTab, handlePaneInput],
+  );
+
+  const restoreActiveTerminalFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (document.querySelector('.modal-backdrop, .spotlight-backdrop, dialog[open]')) return;
+      const leaf = activeLeafRef.current;
+      if (leaf) terminalBus.get(leaf.sessionId)?.focus();
+    });
+  }, []);
+
+  const handleRunPaletteSnippet = useCallback(
+    (snippet: Snippet, execute = false) => {
+      const vars = extractSnippetVarSpecs(snippet.command);
+      if (vars.length > 0) {
+        const initial: Record<string, string> = {};
+        for (const spec of vars) initial[spec.name] = spec.defaultValue;
+        setSnippetVarPrompt({ snippet, vars, values: initial, execute: Boolean(execute) });
+        return;
+      }
+      sendCommandToActive(snippet.command, Boolean(execute));
+    },
+    [sendCommandToActive],
   );
 
   const updateSettings = useCallback(async (changes: Partial<AppSettings>) => {
@@ -1710,13 +2127,52 @@ export const App: React.FC = () => {
     [settings, toast, updateSettings],
   );
 
-  // Global keyboard shortcuts (including Ctrl+1..9 & Ctrl+Tab)
+  // Global keyboard shortcuts (Ctrl/Alt+1..9, Ctrl+Tab, split-pane ergonomics & directional focus)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
       if (document.querySelector('.modal-backdrop, dialog[open]')) return;
+      const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+
+      if (e.altKey && !mod && !e.shiftKey) {
+        if (document.querySelector('.spotlight-backdrop')) return;
+        const digitMatch = /^Digit([1-9])$/.exec(e.code) ?? /^([1-9])$/.exec(e.key);
+        if (digitMatch) {
+          const idx = Number(digitMatch[1]) - 1;
+          if (tabsRef.current[idx]) {
+            e.preventDefault();
+            activateTab(tabsRef.current[idx]);
+          }
+          return;
+        }
+        const dirMap: Record<string, FocusDirection> = {
+          ArrowLeft: 'left',
+          ArrowRight: 'right',
+          ArrowUp: 'up',
+          ArrowDown: 'down',
+        };
+        const dir = dirMap[e.key];
+        if (dir) {
+          const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+          if (tab && tab.root.type === 'split' && !tab.zoomedPaneId) {
+            const nextPaneId = findAdjacentPane(tab.root, tab.activePaneId, dir);
+            if (nextPaneId) {
+              e.preventDefault();
+              setTabs((prev) =>
+                prev.map((t) => (t.id === tab.id ? { ...t, activePaneId: nextPaneId } : t)),
+              );
+              const targetLeaf = collectLeaves(tab.root).find((l) => l.paneId === nextPaneId);
+              if (targetLeaf) {
+                requestAnimationFrame(() => terminalBus.get(targetLeaf.sessionId)?.focus());
+              }
+            }
+          }
+          return;
+        }
+        return;
+      }
+
+      if (!mod || e.altKey) return;
       if (!e.shiftKey && key === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
@@ -1738,8 +2194,32 @@ export const App: React.FC = () => {
       } else if (e.shiftKey && key === 'f' && activeSession) {
         e.preventDefault();
         openTerminalSearch();
-      } else if (!e.shiftKey && e.key >= '1' && e.key <= '9') {
-        const idx = Number(e.key) - 1;
+      } else if (e.shiftKey && (key === 'd' || e.code === 'KeyD')) {
+        const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (tab) {
+          e.preventDefault();
+          handleSplitPane(tab.id, tab.activePaneId, 'horizontal');
+        }
+      } else if (e.shiftKey && (key === 'e' || e.code === 'KeyE')) {
+        const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (tab) {
+          e.preventDefault();
+          handleSplitPane(tab.id, tab.activePaneId, 'vertical');
+        }
+      } else if (e.shiftKey && (key === 'w' || e.code === 'KeyW')) {
+        const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (tab) {
+          e.preventDefault();
+          handleClosePane(tab.id, tab.activePaneId);
+        }
+      } else if (e.shiftKey && (e.key === 'Enter' || e.code === 'Enter')) {
+        const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (tab && tab.root.type === 'split') {
+          e.preventDefault();
+          handleToggleZoomPane(tab.zoomedPaneId ?? tab.activePaneId);
+        }
+      } else if (!e.shiftKey && (/^Digit[1-9]$/.test(e.code) || (e.key >= '1' && e.key <= '9'))) {
+        const idx = Number(e.code.startsWith('Digit') ? e.code.slice(5) : e.key) - 1;
         if (tabsRef.current[idx]) {
           e.preventDefault();
           activateTab(tabsRef.current[idx]);
@@ -1747,14 +2227,38 @@ export const App: React.FC = () => {
       } else if (e.key === 'Tab' && tabsRef.current.length > 1) {
         e.preventDefault();
         const list = tabsRef.current;
-        const curIdx = list.findIndex((t) => t.id === activeTabId);
+        const curIdx = list.findIndex((t) => t.id === activeTabIdRef.current);
         const nextIdx = (curIdx + (e.shiftKey ? -1 : 1) + list.length) % list.length;
         activateTab(list[nextIdx]);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeSession, activeTabId, activateTab, openLocalTerminal, openTerminalSearch, setHostModal, toggleSidebar]);
+  }, [
+    activeSession,
+    activateTab,
+    handleClosePane,
+    handleSplitPane,
+    handleToggleZoomPane,
+    openLocalTerminal,
+    openTerminalSearch,
+    setHostModal,
+    toggleSidebar,
+  ]);
+
+  useEffect(() => {
+    if (!snippetVarPrompt) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSnippetVarPrompt(null);
+        restoreActiveTerminalFocus();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [snippetVarPrompt, restoreActiveTerminalFocus]);
 
   useEffect(() => {
     if (!confirmDelete) return;
@@ -1840,7 +2344,7 @@ export const App: React.FC = () => {
 
   const paneDrag = usePaneDrag(tabs, (source, target, edge) => {
     const splitId = randomId();
-    setTabs(prev => movePane(prev, source, target, edge, splitId));
+    setTabs(prev => normalizeZoomedTabs(movePane(prev, source, target, edge, splitId), new Set([target.tabId])));
     setActiveTabId(target.tabId);
     const from = tabs.find(tab => tab.id === source.tabId);
     const moved = from && collectLeaves(from.root).find(leaf => leaf.paneId === source.paneId);
@@ -1888,6 +2392,9 @@ export const App: React.FC = () => {
         onCloseOtherTabs={handleCloseOtherTabs}
         onCloseAllTabs={handleCloseAllTabs}
         onCloneTab={handleCloneTab}
+        onReconnectTab={handleReconnectTab}
+        onProbeTab={handleProbeTab}
+        tabMetaById={tabMetaById}
         onDetachPane={handleDetachPane}
         onNewConnection={() => setHostModal({ open: true, profile: null })}
         onSplit={(dir, tabId) => {
@@ -1986,15 +2493,23 @@ export const App: React.FC = () => {
                   profiles={profiles}
                   sessions={sessions}
                   settings={workspaceSettings}
+                  zoomedPaneId={activeTab?.zoomedPaneId ?? null}
                   onFocusPane={(tabId, paneId) =>
                     setTabs(prev => prev.map(t => t.id === tabId && t.activePaneId !== paneId ? {...t, activePaneId: paneId} : t))
                   }
                   onRatioChange={(tabId, splitId, ratio) =>
                     setTabs(prev => prev.map(t => t.id === tabId ? {...t, root: updateSplitRatio(t.root, splitId, ratio)} : t))
                   }
+                  onEqualizeSplit={handleEqualizeSplit}
+                  onToggleZoomPane={handleToggleZoomPane}
                   onPaneInput={handlePaneInput}
                   onPaneResize={handlePaneResize}
                   onPaneCwdChange={handlePaneCwdChange}
+                  onSyncSftpCwd={openSftpAtDir}
+                  onProbeSession={(sid) => void handleProbeSession(sid)}
+                  onTerminalProgress={handleTerminalProgress}
+                  onTerminalBell={handleTerminalBell}
+                  onTerminalTitle={handleTerminalTitle}
                   onReconnectPane={handleReconnectPane}
                   onCancelAutoReconnect={cancelAutoReconnect}
                   onEditProfile={(profile) => {
@@ -2024,6 +2539,7 @@ export const App: React.FC = () => {
               <TerminalSearchBar
                 sessionId={activeSession.id}
                 focusNonce={searchFocusNonce}
+                themeIsDark={effectiveDark}
                 onClose={() => setSearchOpen(false)}
               />
             )}
@@ -2041,15 +2557,18 @@ export const App: React.FC = () => {
                 <div key={renderedDrawer} className="right-drawer-inner">
                   {renderedDrawer === 'sftp' && activeSession && activeSession.kind !== 'local' && (
                     <SftpDrawer
-                      key={activeSession.id}
+                      key={`${activeSession.id}:${sftpNavNonce}`}
                       session={activeSession}
                       transfers={transfers}
+                      termCwd={activeSession.termCwd}
+                      refreshToken={sftpRefreshToken}
                       onClose={() => setDrawer('none')}
-                      onUpdateDir={(dir) => handlePaneCwdChange(activeSession.id, dir)}
+                      onUpdateDir={(dir) => handleSftpDirChange(activeSession.id, dir)}
                       onCdInTerminal={(dir) => {
                         const quoted = `'${dir.replace(/'/g, `'\\''`)}'`;
                         sendCommandToActive(`cd ${quoted}`, true);
                       }}
+                      onInsertPathToTerminal={(quoted) => sendCommandToActive(quoted, false)}
                       onEditFile={(remotePath) => setEditorTarget({ sessionId: activeSession.id, remotePath })}
                       onToast={toast}
                     />
@@ -2085,6 +2604,7 @@ export const App: React.FC = () => {
                         setSnippets(await getApi().Snippets());
                         toast('已删除命令片段');
                       }}
+                      onToast={toast}
                     />
                   )}
                 </div>
@@ -2103,6 +2623,8 @@ export const App: React.FC = () => {
             agentStatus={agentStatus}
             onOpenTunnels={() => toggleDrawer('tunnels')}
             onOpenAgentSettings={() => setSettingsModal({ open: true, tab: 'agent' })}
+            onOpenSftpAtDir={openSftpAtDir}
+            onProbeSession={(sid) => void handleProbeSession(sid)}
           />
         </main>
       </div>
@@ -2113,6 +2635,7 @@ export const App: React.FC = () => {
           profile={hostModal.profile}
           allProfiles={profiles}
           existingGroups={existingGroups}
+          defaultKeepAlive={settings.defaultKeepAlive}
           onClose={() => setHostModal({ open: false, profile: null })}
           onSave={handleSaveHost}
           onDelete={(p) => setConfirmDelete(p)}
@@ -2124,6 +2647,14 @@ export const App: React.FC = () => {
           key={splitPicker ? `split-${splitPicker.target.paneId}` : 'commands'}
           splitSource={splitPicker?.source}
           splitSourceLocalShell={splitPicker?.sourceLocalShell}
+          tabs={tabs}
+          activeTabId={activeTabId}
+          onSelectTab={(id) => {
+            const target = tabsRef.current.find((t) => t.id === id);
+            if (target) activateTab(target);
+          }}
+          closedTabs={closedTabs}
+          onReopenClosedTab={handleReopenClosedTab}
           profiles={profiles}
           localShells={localShells}
           defaultLocalShellId={settings.defaultLocalShell}
@@ -2133,10 +2664,11 @@ export const App: React.FC = () => {
           isDark={effectiveDark}
           hideHostIp={Boolean(settings.hideHostIp)}
           onClose={() => { setPaletteOpen(false); setSplitPicker(null); }}
+          onCloseRestoreFocus={restoreActiveTerminalFocus}
           onConnectProfile={splitPicker ? chooseSplitProfile : connectOrPromptProfile}
           onQuickConnect={(target) => handleQuickConnect(target, splitPicker?.target)}
           onOpenLocalTerminal={(shellId) => openLocalTerminal(shellId, splitPicker?.target)}
-          onRunSnippet={(s) => sendCommandToActive(s.command, false)}
+          onRunSnippet={handleRunPaletteSnippet}
           onNewHost={() => setHostModal({ open: true, profile: null, split: splitPicker?.target })}
           onImportSSH={() => setImportOpen(true)}
           onSplit={(dir) => activeTab && activeLeaf && handleSplitPane(activeTab.id, activeLeaf.paneId, dir)}
@@ -2201,9 +2733,95 @@ export const App: React.FC = () => {
           remotePath={editorTarget.remotePath}
           isDark={effectiveDark}
           onClose={() => setEditorTarget(null)}
-          onSaved={() => {}}
+          onSaved={() => setSftpRefreshToken((n) => n + 1)}
           onToast={toast}
         />
+      )}
+
+      {snippetVarPrompt && (
+        <div
+          id="paletteSnippetVarDialog"
+          className="modal-backdrop"
+          onClick={() => {
+            setSnippetVarPrompt(null);
+            restoreActiveTerminalFocus();
+          }}
+        >
+          <form
+            className="modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            style={{ maxWidth: 440 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              const resolved = applySnippetVars(snippetVarPrompt.snippet.command, snippetVarPrompt.values);
+              const execNow = snippetVarPrompt.execute;
+              setSnippetVarPrompt(null);
+              sendCommandToActive(resolved, execNow);
+            }}
+          >
+            <div className="modal-header">
+              <h2>填写变量 · {snippetVarPrompt.snippet.name}</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                onClick={() => {
+                  setSnippetVarPrompt(null);
+                  restoreActiveTerminalFocus();
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {snippetVarPrompt.vars.map((spec, idx) => (
+                <div key={spec.name} className="field-group">
+                  <label className="field-label mono">
+                    {`{{${spec.name}}}`}
+                    {spec.defaultValue ? (
+                      <span style={{ fontWeight: 400, color: 'var(--ink-tertiary)', marginLeft: 6 }}>
+                        默认：{spec.defaultValue}
+                      </span>
+                    ) : null}
+                  </label>
+                  <input
+                    className="input mono"
+                    autoFocus={idx === 0}
+                    required={!spec.defaultValue}
+                    placeholder={spec.defaultValue || undefined}
+                    value={snippetVarPrompt.values[spec.name] ?? ''}
+                    onChange={(e) =>
+                      setSnippetVarPrompt({
+                        ...snippetVarPrompt,
+                        values: { ...snippetVarPrompt.values, [spec.name]: e.target.value },
+                      })
+                    }
+                  />
+                </div>
+              ))}
+              <div className="code-block">
+                {applySnippetVars(snippetVarPrompt.snippet.command, snippetVarPrompt.values)}
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setSnippetVarPrompt(null);
+                  restoreActiveTerminalFocus();
+                }}
+              >
+                取消
+              </button>
+              <button type="submit" className="btn btn-primary">
+                {snippetVarPrompt.execute ? '执行命令' : '插入终端'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       {confirmDelete && (

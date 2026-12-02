@@ -20,8 +20,10 @@ import {
   Folder,
   FolderPlus,
   FolderSearch,
+  FolderSync,
   FolderUp,
   Home,
+  Link2,
   Loader2,
   RefreshCw,
   Search,
@@ -74,12 +76,17 @@ import '../styles/sftp.css';
 export interface SftpDrawerProps {
   session: SessionRecord;
   transfers: TransferProgress[];
+  termCwd?: string;
+  refreshToken?: number;
   onClose: () => void;
   onUpdateDir: (dir: string) => void;
   onCdInTerminal: (dir: string) => void;
+  onInsertPathToTerminal?: (quotedPaths: string) => void;
   onEditFile: (remotePath: string) => void;
   onToast: (msg: string) => void;
 }
+
+const FOLLOW_TERM_CWD_KEY = 'shell:sftp:followTermCwd';
 
 type ActionModalState =
   | null
@@ -113,14 +120,18 @@ const CHMOD_WHO: readonly { key: keyof ChmodBits; label: string }[] = [
 export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   session,
   transfers,
+  termCwd,
+  refreshToken,
   onClose,
   onUpdateDir,
   onCdInTerminal,
+  onInsertPathToTerminal,
   onEditFile,
   onToast,
 }) => {
-  const [dir, setDir] = useState(session.dir || '.');
-  const [pathInput, setPathInput] = useState(session.dir || '.');
+  const initialSessionDir = session.sftpDir || session.dir || '.';
+  const [dir, setDir] = useState(initialSessionDir);
+  const [pathInput, setPathInput] = useState(initialSessionDir);
   const [entries, setEntries] = useState<RemoteEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
@@ -130,11 +141,30 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   const [sortDir, setSortDir] = useState<SftpSortDir>('asc');
   const deferredFilter = useDeferredValue(filter);
   const [dropActive, setDropActive] = useState(false);
+  const [followTermCwd, setFollowTermCwd] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(FOLLOW_TERM_CWD_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Navigation history stack
   const [navHistory, setNavHistory] = useState<SftpNavHistory>({ stack: [], index: -1 });
   const currentDirRef = useRef(dir);
-  currentDirRef.current = dir;
+  const paneRef = useRef<HTMLElement>(null);
+  const pathInputRef = useRef<HTMLInputElement>(null);
+
+  const normalizedTermCwd = useMemo(() => {
+    const raw = (termCwd ?? session.termCwd ?? '').trim();
+    return raw ? normalizeRemotePath(raw) : '';
+  }, [termCwd, session.termCwd]);
+  const followTermCwdRef = useRef(followTermCwd);
+  followTermCwdRef.current = followTermCwd;
+  const normalizedTermCwdRef = useRef(normalizedTermCwd);
+  normalizedTermCwdRef.current = normalizedTermCwd;
+  const lastFollowedCwdRef = useRef('');
+  const prevRefreshTokenRef = useRef(refreshToken);
 
   // Quick bookmarks per host
   const bookmarkStorageKey = useMemo(
@@ -162,8 +192,25 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   // Modals & mutation busy state
   const [actionModal, setActionModal] = useState<ActionModalState>(null);
   const [modalBusy, setModalBusy] = useState(false);
+  const [modalErr, setModalErr] = useState('');
+
+  const openActionModal = useCallback((next: ActionModalState) => {
+    setModalErr('');
+    setActionModal(next);
+  }, []);
+
+  const closeActionModal = useCallback(() => {
+    setModalErr('');
+    setActionModal(null);
+  }, []);
+
+  const updateActionModal = useCallback((next: ActionModalState) => {
+    setModalErr('');
+    setActionModal(next);
+  }, []);
 
   const directoryRequest = useRef(0);
+  const silentDirectoryRequest = useRef(0);
   const pendingDirectory = useRef('');
   const activationRequest = useRef(0);
   const statRequest = useRef(0);
@@ -210,12 +257,12 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !modalBusy) {
         e.stopPropagation();
-        setActionModal(null);
+        closeActionModal();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [actionModal, modalBusy]);
+  }, [actionModal, modalBusy, closeActionModal]);
 
   // Keep deepest breadcrumb scrolled into view
   useEffect(() => {
@@ -228,29 +275,52 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   const loadDir = useCallback(
     async (
       target: string,
-      options?: { afterMutation?: boolean; historyMode?: 'push' | 'replace' | 'none' },
+      options?: { afterMutation?: boolean; historyMode?: 'push' | 'replace' | 'none'; silent?: boolean },
     ) => {
       const normalizedTarget = target || '.';
       const afterMutation = options?.afterMutation ?? false;
       const historyMode = options?.historyMode ?? 'push';
+      const silent = options?.silent ?? false;
 
-      if (pendingDirectory.current === normalizedTarget && !afterMutation) return;
-      pendingDirectory.current = normalizedTarget;
-      const request = ++directoryRequest.current;
+      const pendingTarget = pendingDirectory.current;
+      if (pendingTarget && (silent || (pendingTarget === normalizedTarget && !afterMutation))) return;
+      const request = silent ? directoryRequest.current : ++directoryRequest.current;
+      const silentRequest = silent ? ++silentDirectoryRequest.current : 0;
       const prevDir = currentDirRef.current;
-      setLoading(true);
-      setErr('');
+      if (!silent) {
+        pendingDirectory.current = normalizedTarget;
+        setLoading(true);
+        setErr('');
+      }
       try {
         const { path: canonical, entries: list } = await getApi().BrowseDirectory(
           session.id,
           normalizedTarget,
         );
         if (request !== directoryRequest.current) return;
+        if (silent) {
+          if (
+            silentRequest !== silentDirectoryRequest.current ||
+            pendingDirectory.current ||
+            currentDirRef.current !== prevDir ||
+            canonical !== prevDir
+          ) {
+            return;
+          }
+        } else {
+          currentDirRef.current = canonical;
+          setDir(canonical);
+          setPathInput(canonical);
+          onUpdateDir(canonical);
+          if (historyMode === 'push') {
+            setNavHistory((prev) => pushNavHistory(prev, canonical));
+          } else if (historyMode === 'replace') {
+            setNavHistory({ stack: [canonical], index: 0 });
+          }
+        }
+
         const nextEntries = list || [];
         const dirChanged = canonical !== prevDir;
-        setDir(canonical);
-        setPathInput(canonical);
-        onUpdateDir(canonical);
         setEntries(nextEntries);
 
         if (dirChanged) {
@@ -267,16 +337,10 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
             return pruned.size === prev.size ? prev : pruned;
           });
         }
-
-        if (historyMode === 'push') {
-          setNavHistory((prev) => pushNavHistory(prev, canonical));
-        } else if (historyMode === 'replace') {
-          setNavHistory({ stack: [canonical], index: 0 });
-        }
       } catch (e) {
-        if (request === directoryRequest.current) setErr(errorMessage(e));
+        if (!silent && request === directoryRequest.current) setErr(errorMessage(e));
       } finally {
-        if (request === directoryRequest.current) {
+        if (!silent && request === directoryRequest.current) {
           pendingDirectory.current = '';
           setLoading(false);
         }
@@ -286,19 +350,81 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   );
 
   useEffect(() => {
-    void loadDir(session.dir || '.', { historyMode: 'replace', afterMutation: true });
+    const targetCwd = followTermCwdRef.current && normalizedTermCwdRef.current && normalizedTermCwdRef.current !== '.'
+      ? normalizedTermCwdRef.current
+      : '';
+    lastFollowedCwdRef.current = targetCwd;
+    const initTarget = targetCwd || session.sftpDir || session.dir || '.';
+    void loadDir(initTarget, { historyMode: 'replace', afterMutation: true });
     return () => {
       directoryRequest.current++;
       pendingDirectory.current = '';
     };
   }, [session.id]);
 
+  // Follow terminal CWD changes when follow mode is enabled
+  useEffect(() => {
+    if (!followTermCwd) {
+      lastFollowedCwdRef.current = '';
+      return;
+    }
+    if (!normalizedTermCwd || normalizedTermCwd === '.') return;
+    if (normalizedTermCwd === lastFollowedCwdRef.current) return;
+    lastFollowedCwdRef.current = normalizedTermCwd;
+    if (normalizedTermCwd !== normalizeRemotePath(currentDirRef.current)) {
+      void loadDir(normalizedTermCwd);
+    }
+  }, [followTermCwd, normalizedTermCwd, loadDir]);
+
+  // Silently refresh current directory when refreshToken increments (e.g. after RemoteEditorModal save)
+  useEffect(() => {
+    if (refreshToken === undefined || refreshToken === prevRefreshTokenRef.current) return;
+    prevRefreshTokenRef.current = refreshToken;
+    void loadDir(currentDirRef.current, { afterMutation: true, historyMode: 'none', silent: true });
+  }, [refreshToken, loadDir]);
+
+  // Clear drag-over state if drag is canceled or window loses focus
+  useEffect(() => {
+    if (!dropActive) return;
+    const clear = () => setDropActive(false);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('blur', clear);
+    };
+  }, [dropActive]);
+
   // Listen to native Windows file & folder drops from Wails OnFileDrop
   useEffect(() => {
-    const off = onDesktopEvent<[{ x: number; y: number; paths: string[] }]>(
+    const off = onDesktopEvent<[{ x?: number; y?: number; paths: string[] }]>(
       'shell:filedrop',
       async (payload) => {
         if (!payload?.paths?.length) return;
+        // Security guard: ignore drops whenever a modal or native <dialog> is occluding the workspace
+        if (document.querySelector('.modal-backdrop, dialog[open]')) {
+          setDropActive(false);
+          return;
+        }
+        const paneEl = paneRef.current ?? document.getElementById('filesPane');
+        if (
+          paneEl &&
+          typeof payload.x === 'number' &&
+          typeof payload.y === 'number' &&
+          Number.isFinite(payload.x) &&
+          Number.isFinite(payload.y)
+        ) {
+          const rect = paneEl.getBoundingClientRect();
+          if (
+            payload.x < rect.left ||
+            payload.x > rect.right ||
+            payload.y < rect.top ||
+            payload.y > rect.bottom
+          ) {
+            setDropActive(false);
+            return;
+          }
+        }
         const request = directoryRequest.current;
         const targetDir = currentDirRef.current;
         setDropActive(false);
@@ -357,6 +483,22 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
 
   const normalizedDir = normalizeRemotePath(dir);
   const isCurrentPinned = pinnedBookmarks.includes(normalizedDir);
+  const canSyncTermCwd = Boolean(
+    normalizedTermCwd && normalizedTermCwd !== '.' && normalizedTermCwd !== normalizedDir,
+  );
+
+  const toggleFollowTermCwd = () => {
+    setFollowTermCwd((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(FOLLOW_TERM_CWD_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage write errors.
+      }
+      onToast(next ? '已开启跟随终端目录' : '已关闭跟随终端目录');
+      return next;
+    });
+  };
 
   const togglePinCurrentDir = () => {
     if (!normalizedDir || normalizedDir === '.') return;
@@ -397,6 +539,8 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
       (e) => (showHidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)),
     );
   }, [sortedEntries, deferredFilter, showHidden]);
+
+  const resetScrollKey = `${dir}\0${deferredFilter}\0${sortBy}\0${sortDir}\0${showHidden ? '1' : '0'}`;
 
   const selectedVisibleEntries = useMemo(
     () => visibleEntries.filter((e) => selectedPaths.has(e.path)),
@@ -463,7 +607,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   const openPropertiesModal = useCallback(
     (entry: RemoteEntry) => {
       const reqId = ++statRequest.current;
-      setActionModal({ kind: 'properties', entry, loading: true, detail: null, error: '' });
+      openActionModal({ kind: 'properties', entry, loading: true, detail: null, error: '' });
       void getApi()
         .StatRemote(session.id, entry.path)
         .then((detail) => {
@@ -483,20 +627,23 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           );
         });
     },
-    [session.id],
+    [session.id, openActionModal],
   );
 
-  const openChmodModal = useCallback((targets: RemoteEntry[]) => {
-    if (!targets.length) return;
-    const baseMode = (targets[0].mode || 0o644) & 0o7777;
-    setActionModal({
-      kind: 'chmod',
-      entries: targets,
-      mode: baseMode,
-      octal: modeToOctal(baseMode),
-      recursive: false,
-    });
-  }, []);
+  const openChmodModal = useCallback(
+    (targets: RemoteEntry[]) => {
+      if (!targets.length) return;
+      const baseMode = (targets[0].mode || 0o644) & 0o7777;
+      openActionModal({
+        kind: 'chmod',
+        entries: targets,
+        mode: baseMode,
+        octal: modeToOctal(baseMode),
+        recursive: false,
+      });
+    },
+    [openActionModal],
+  );
 
   const rowActionRef = useRef<(action: SftpRowAction, entry: RemoteEntry) => void>(() => {});
   rowActionRef.current = async (action, entry) => {
@@ -518,11 +665,11 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
             entry.isDir,
             entries.map((item) => item.name),
           );
-          setActionModal({ kind: 'copy', entry, value: suggested });
+          openActionModal({ kind: 'copy', entry, value: suggested });
           return;
         }
         case 'rename': {
-          setActionModal({ kind: 'rename', entry, value: entry.name });
+          openActionModal({ kind: 'rename', entry, value: entry.name });
           return;
         }
         case 'chmod': {
@@ -534,7 +681,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           return;
         }
         case 'delete': {
-          setActionModal({ kind: 'delete', entries: [entry] });
+          openActionModal({ kind: 'delete', entries: [entry] });
           return;
         }
         case 'open':
@@ -595,7 +742,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           return;
         }
         case 'batchDelete': {
-          setActionModal({ kind: 'delete', entries: items });
+          openActionModal({ kind: 'delete', entries: items });
           return;
         }
       }
@@ -619,10 +766,10 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           void handleUploadFolder();
           break;
         case 'newFile':
-          setActionModal({ kind: 'newfile', value: '', openAfterCreate: true });
+          openActionModal({ kind: 'newfile', value: '', openAfterCreate: true });
           break;
         case 'newFolder':
-          setActionModal({ kind: 'mkdir', value: '' });
+          openActionModal({ kind: 'mkdir', value: '' });
           break;
         case 'refresh':
           handleRefresh();
@@ -632,7 +779,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           break;
       }
     },
-    [handleUploadFiles, handleUploadFolder, handleRefresh, onCdInTerminal],
+    [handleUploadFiles, handleUploadFolder, handleRefresh, onCdInTerminal, openActionModal],
   );
 
   const submitAction = async (e: React.FormEvent) => {
@@ -643,7 +790,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
     const api = getApi();
 
     setModalBusy(true);
-    setErr('');
+    setModalErr('');
     try {
       if (actionModal.kind === 'mkdir') {
         const name = actionModal.value;
@@ -658,7 +805,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         await api.CreateRemoteFile(session.id, target);
         onToast(`已创建文件 ${name}`);
         const shouldOpen = actionModal.openAfterCreate;
-        setActionModal(null);
+        closeActionModal();
         if (request === directoryRequest.current) {
           void loadDir(targetDir, { afterMutation: true, historyMode: 'none' });
         }
@@ -671,7 +818,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         if (!rawInput.trim()) return;
         const nextPath = resolveDestinationPath(actionModal.entry.path, rawInput);
         if (nextPath === actionModal.entry.path) {
-          setActionModal(null);
+          closeActionModal();
           return;
         }
         await api.RenameRemote(session.id, actionModal.entry.path, nextPath);
@@ -681,7 +828,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         if (!rawInput.trim()) return;
         const dstPath = resolveDestinationPath(actionModal.entry.path, rawInput);
         if (dstPath === actionModal.entry.path) {
-          setErr('目标路径不能与源路径相同');
+          setModalErr('目标路径不能与源路径相同');
           return;
         }
         await api.CopyRemote(session.id, actionModal.entry.path, dstPath);
@@ -689,7 +836,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
       } else if (actionModal.kind === 'chmod') {
         const parsed = octalToMode(actionModal.octal);
         if (parsed === null) {
-          setErr('请输入有效的 3~4 位八进制权限，例如 755 或 644');
+          setModalErr('请输入有效的 3~4 位八进制权限，例如 755 或 644');
           return;
         }
         for (const item of actionModal.entries) {
@@ -718,21 +865,26 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         setSelectedPaths(new Set());
       }
 
-      setActionModal(null);
+      closeActionModal();
       if (request === directoryRequest.current) {
         void loadDir(targetDir, { afterMutation: true, historyMode: 'none' });
       }
     } catch (ex) {
-      setErr(errorMessage(ex));
+      setModalErr(errorMessage(ex));
     } finally {
       setModalBusy(false);
     }
   };
 
-  // Drawer-level navigation keyboard shortcuts (Alt+Left / Alt+Right / F5)
+  // Drawer-level navigation keyboard shortcuts (Alt+Left / Alt+Right / F5 / Ctrl+L)
   const handleDrawerKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     if (actionModal) return;
-    if (e.altKey && e.key === 'ArrowLeft') {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l') {
+      e.preventDefault();
+      e.stopPropagation();
+      pathInputRef.current?.focus();
+      pathInputRef.current?.select();
+    } else if (e.altKey && e.key === 'ArrowLeft') {
       e.preventDefault();
       handleHistoryBack();
     } else if (e.altKey && e.key === 'ArrowRight') {
@@ -777,6 +929,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   };
 
   const toggleChmodBit = (who: keyof ChmodBits, bit: 'r' | 'w' | 'x') => {
+    setModalErr('');
     setActionModal((prev) => {
       if (!prev || prev.kind !== 'chmod') return prev;
       const nextBits = modeToBits(prev.mode);
@@ -792,6 +945,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
 
   return (
     <section
+      ref={paneRef}
       id="filesPane"
       className="right-drawer sftp-drawer"
       style={{
@@ -800,8 +954,11 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
       aria-label="SFTP 远程文件"
       onKeyDown={handleDrawerKeyDown}
       onDragOver={(e) => {
+        const types = e.dataTransfer?.types;
+        const hasFiles = Boolean(types && Array.from(types).includes('Files'));
+        if (!hasFiles) return;
         e.preventDefault();
-        setDropActive(true);
+        if (!dropActive) setDropActive(true);
       }}
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node)) {
@@ -819,6 +976,27 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           <span>远程文件 (SFTP)</span>
         </div>
         <div className="sftp-header-actions">
+          {canSyncTermCwd && (
+            <button
+              type="button"
+              className="sftp-tool-btn"
+              title={`同步当前终端目录 (${normalizedTermCwd})`}
+              aria-label="同步当前终端目录"
+              onClick={() => void loadDir(normalizedTermCwd)}
+            >
+              <FolderSync size={14} />
+            </button>
+          )}
+          <button
+            type="button"
+            className={`sftp-tool-btn ${followTermCwd ? 'active' : ''}`}
+            title={followTermCwd ? '跟随终端目录（已开启）' : '跟随终端目录'}
+            aria-label="跟随终端目录"
+            aria-pressed={followTermCwd}
+            onClick={toggleFollowTermCwd}
+          >
+            <Link2 size={14} />
+          </button>
           <button
             type="button"
             className="sftp-tool-btn"
@@ -851,7 +1029,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
             className="sftp-tool-btn"
             title="新建文件夹"
             aria-label="新建文件夹"
-            onClick={() => setActionModal({ kind: 'mkdir', value: '' })}
+            onClick={() => openActionModal({ kind: 'mkdir', value: '' })}
           >
             <FolderPlus size={14} />
           </button>
@@ -860,7 +1038,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
             className="sftp-tool-btn"
             title="新建文件"
             aria-label="新建文件"
-            onClick={() => setActionModal({ kind: 'newfile', value: '', openAfterCreate: true })}
+            onClick={() => openActionModal({ kind: 'newfile', value: '', openAfterCreate: true })}
           >
             <FilePlus size={14} />
           </button>
@@ -1005,9 +1183,18 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           </div>
 
           <input
+            ref={pathInputRef}
             className="input input-sm mono sftp-path-input"
             value={pathInput}
             onChange={(e) => setPathInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                setPathInput(dir);
+                e.currentTarget.blur();
+              }
+            }}
             aria-label="远程路径"
           />
 
@@ -1045,6 +1232,17 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
               placeholder="筛选当前目录…"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (filter) {
+                    setFilter('');
+                  } else {
+                    e.currentTarget.blur();
+                  }
+                }
+              }}
               aria-label="筛选当前目录"
             />
             {filter && (
@@ -1110,12 +1308,14 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         entries={visibleEntries}
         busy={loading && entries.length === 0}
         filtered={Boolean(deferredFilter.trim())}
+        resetScrollKey={resetScrollKey}
         selectedPaths={selectedPaths}
         onSelectedPathsChange={setSelectedPaths}
         onRowAction={handleRowAction}
         onBatchAction={handleBatchAction}
         onEmptyAction={handleEmptyAction}
         onGoParent={handleGoParent}
+        onInsertPathToTerminal={onInsertPathToTerminal}
       />
 
       {visibleTransfers.length > 0 && (
@@ -1183,7 +1383,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                             style={{ width: 20, height: 20 }}
                             title="取消传输"
                             aria-label="取消传输"
-                            onClick={() => void getApi().CancelTransfer(tr.transferId)}
+                            onClick={() => void getApi().CancelTransfer(tr.transferId).catch(() => {})}
                           >
                             <X size={11.5} />
                           </button>
@@ -1198,6 +1398,24 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                             onClick={() => void handleRevealLocalPath(tr.localPath!)}
                           >
                             <FolderSearch size={12} />
+                          </button>
+                        )}
+                        {tr.status !== 'running' && (
+                          <button
+                            type="button"
+                            className="sftp-row-btn"
+                            style={{ width: 20, height: 20 }}
+                            title="移除此记录"
+                            aria-label="移除传输记录"
+                            onClick={() =>
+                              setDismissedTransferIds((prev) => {
+                                const next = new Set(prev);
+                                next.add(tr.transferId);
+                                return next;
+                              })
+                            }
+                          >
+                            <X size={11.5} />
                           </button>
                         )}
                       </div>
@@ -1264,7 +1482,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         <div
           className="modal-backdrop"
           onClick={() => {
-            if (!modalBusy) setActionModal(null);
+            if (!modalBusy) closeActionModal();
           }}
         >
           {actionModal.kind === 'properties' ? (
@@ -1281,7 +1499,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                   type="button"
                   className="icon-btn"
                   aria-label="关闭"
-                  onClick={() => setActionModal(null)}
+                  onClick={closeActionModal}
                 >
                   <X size={15} />
                 </button>
@@ -1414,7 +1632,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  onClick={() => setActionModal(null)}
+                  onClick={closeActionModal}
                 >
                   关闭
                 </button>
@@ -1423,6 +1641,8 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           ) : (
             <form
               className="modal-sheet sftp-modal-sheet"
+              role="dialog"
+              aria-modal="true"
               onClick={(e) => e.stopPropagation()}
               onSubmit={submitAction}
             >
@@ -1449,13 +1669,26 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                   className="icon-btn"
                   aria-label="关闭"
                   disabled={modalBusy}
-                  onClick={() => setActionModal(null)}
+                  onClick={closeActionModal}
                 >
                   <X size={15} />
                 </button>
               </div>
 
               <div className="modal-body">
+                {modalErr && (
+                  <div className="sftp-err-banner" role="alert">
+                    <span>{modalErr}</span>
+                    <button
+                      type="button"
+                      className="sftp-err-close"
+                      aria-label="关闭错误提示"
+                      onClick={() => setModalErr('')}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
                 {actionModal.kind === 'delete' && (
                   <>
                     {actionModal.entries.length === 1 ? (
@@ -1499,7 +1732,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                       className="input mono"
                       autoFocus
                       value={actionModal.value}
-                      onChange={(e) => setActionModal({ ...actionModal, value: e.target.value })}
+                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
                       placeholder="例如 logs 或 deploy/releases"
                     />
                   </div>
@@ -1512,14 +1745,14 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                       className="input mono"
                       autoFocus
                       value={actionModal.value}
-                      onChange={(e) => setActionModal({ ...actionModal, value: e.target.value })}
+                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
                       placeholder="例如 docker-compose.yml"
                     />
                     <label className="sftp-checkbox-row">
                       <Checkbox
                         checked={actionModal.openAfterCreate}
                         onChange={(e) =>
-                          setActionModal({ ...actionModal, openAfterCreate: e.target.checked })
+                          updateActionModal({ ...actionModal, openAfterCreate: e.target.checked })
                         }
                       />
                       <span>创建后立即打开编辑</span>
@@ -1538,7 +1771,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                           type="button"
                           className="sftp-transfer-clear"
                           onClick={() =>
-                            setActionModal({ ...actionModal, value: actionModal.entry.path })
+                            updateActionModal({ ...actionModal, value: actionModal.entry.path })
                           }
                         >
                           编辑完整路径
@@ -1561,7 +1794,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                         input.select();
                       }}
                       value={actionModal.value}
-                      onChange={(e) => setActionModal({ ...actionModal, value: e.target.value })}
+                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
                     />
                     <p className="sftp-modal-hint">
                       直接输入名称原地重命名，或输入以 <span className="mono">/</span> 开头的完整路径移动位置。
@@ -1593,7 +1826,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                         input.select();
                       }}
                       value={actionModal.value}
-                      onChange={(e) => setActionModal({ ...actionModal, value: e.target.value })}
+                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
                     />
                     {actionModal.value.trim() && (
                       <div className="sftp-modal-preview mono">
@@ -1662,7 +1895,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                           onChange={(e) => {
                             const raw = e.target.value;
                             const parsed = octalToMode(raw);
-                            setActionModal({
+                            updateActionModal({
                               ...actionModal,
                               octal: raw,
                               mode: parsed !== null ? parsed : actionModal.mode,
@@ -1687,7 +1920,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                             type="button"
                             className={`sftp-preset-pill ${modeToOctal(actionModal.mode) === preset.octal ? 'active' : ''}`}
                             onClick={() =>
-                              setActionModal({
+                              updateActionModal({
                                 ...actionModal,
                                 octal: preset.octal,
                                 mode: parseInt(preset.octal, 8),
@@ -1705,7 +1938,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                           <Checkbox
                             checked={actionModal.recursive}
                             onChange={(e) =>
-                              setActionModal({ ...actionModal, recursive: e.target.checked })
+                              updateActionModal({ ...actionModal, recursive: e.target.checked })
                             }
                           />
                           <span>递归应用到子目录和文件</span>
@@ -1721,7 +1954,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                   type="button"
                   className="btn"
                   disabled={modalBusy}
-                  onClick={() => setActionModal(null)}
+                  onClick={closeActionModal}
                 >
                   取消
                 </button>

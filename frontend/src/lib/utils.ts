@@ -1,4 +1,4 @@
-import type { SplitNode } from '../types/shell';
+import type { Profile, SplitNode } from '../types/shell';
 
 export function randomId(): string {
   const bytes = new Uint32Array(3);
@@ -167,23 +167,126 @@ export function parseQuickConnect(raw: string): { user: string; host: string; po
   return { user, host: hostPart, port };
 }
 
-/** Extracts {{variable}} placeholders from a snippet command (ignoring Go template {{.Field}} syntax). */
-export function extractSnippetVars(command: string): string[] {
-  const vars: string[] = [];
-  const seen = new Set<string>();
-  const re = /\{\{([a-zA-Z_][a-zA-Z0-9_-]*)\}\}/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(command)) !== null) {
-    if (!seen.has(m[1])) {
-      seen.add(m[1]);
-      vars.push(m[1]);
-    }
-  }
-  return vars;
+export interface SnippetVarSpec {
+  name: string;
+  defaultValue: string;
 }
 
+const SNIPPET_VAR_RE = /\{\{([a-zA-Z_][a-zA-Z0-9_-]*)(?::((?:(?!\}\})[^\r\n])*))?\}\}/g;
+
+/**
+ * Extracts unique {{variable}} and {{variable:default}} placeholder specs from a snippet command
+ * in order of first appearance (ignoring Go template {{.Field}} syntax).
+ */
+export function extractSnippetVarSpecs(command: string): SnippetVarSpec[] {
+  const specs: SnippetVarSpec[] = [];
+  const byName = new Map<string, SnippetVarSpec>();
+  const re = new RegExp(SNIPPET_VAR_RE.source, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(command)) !== null) {
+    const name = m[1];
+    const defaultValue = m[2] ?? '';
+    const existing = byName.get(name);
+    if (!existing) {
+      const spec: SnippetVarSpec = { name, defaultValue };
+      byName.set(name, spec);
+      specs.push(spec);
+    } else if (!existing.defaultValue && defaultValue) {
+      existing.defaultValue = defaultValue;
+    }
+  }
+  return specs;
+}
+
+/** Extracts unique {{variable}} names (without :default) from a snippet command. */
+export function extractSnippetVars(command: string): string[] {
+  return extractSnippetVarSpecs(command).map((s) => s.name);
+}
+
+/**
+ * Replaces {{name}} and {{name:default}} placeholders using values[name] when non-empty,
+ * otherwise falling back to the placeholder's defaultValue (or '' if neither).
+ */
 export function applySnippetVars(command: string, values: Record<string, string>): string {
-  return command.replace(/\{\{([a-zA-Z_][a-zA-Z0-9_-]*)\}\}/g, (_, k) => values[k] ?? '');
+  const defaultByName = new Map<string, string>();
+  for (const spec of extractSnippetVarSpecs(command)) {
+    if (spec.defaultValue) {
+      defaultByName.set(spec.name, spec.defaultValue);
+    }
+  }
+  return command.replace(SNIPPET_VAR_RE, (_, name: string, fallback: string | undefined) => {
+    const provided = values[name];
+    if (provided !== undefined && provided !== '') {
+      return provided;
+    }
+    if (fallback !== undefined) {
+      return fallback;
+    }
+    return defaultByName.get(name) ?? '';
+  });
+}
+
+const SAFE_POSIX_ARG_RE = /^[A-Za-z0-9_./:@%+=,-]+$/;
+
+/**
+ * Escapes an argument for POSIX shells using single-quote escaping, safe for inserting
+ * remote file paths into SSH terminals.
+ */
+export function shellQuoteArg(s: string): string {
+  if (!s) return "''";
+  if (SAFE_POSIX_ARG_RE.test(s)) return s;
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function quoteSSHPathArg(s: string): string {
+  if (!s) return "''";
+  // Preserve leading ~/ tilde expansion for simple OpenSSH identity paths like ~/.ssh/id_ed25519
+  if (/^~\/[A-Za-z0-9_./:@%+=,-]+$/.test(s)) return s;
+  return shellQuoteArg(s);
+}
+
+function formatJumpEndpoint(jump: Profile): string {
+  const rawHost = (jump.host || '').trim().replace(/^\[|\]$/g, '');
+  if (!rawHost) return '';
+  const isIPv6 = rawHost.includes(':');
+  const port = jump.port && Number.isInteger(jump.port) && jump.port >= 1 && jump.port <= 65535 && jump.port !== 22
+    ? jump.port
+    : undefined;
+  const hostPart = isIPv6 ? `[${rawHost}]` : rawHost;
+  const userPart = (jump.user || '').trim();
+  const base = userPart ? `${userPart}@${hostPart}` : hostPart;
+  return port ? `${base}:${port}` : base;
+}
+
+/**
+ * Builds a clean, copy-ready OpenSSH CLI invocation for a saved profile (with optional ProxyJump).
+ */
+export function formatSSHCommand(profile: Profile, jumpProfile?: Profile): string {
+  const parts: string[] = ['ssh'];
+  const port = profile.port;
+  if (port && Number.isInteger(port) && port >= 1 && port <= 65535 && port !== 22) {
+    parts.push('-p', String(port));
+  }
+  const keyPath = profile.auth === 'key' ? (profile.keyPath || '').trim() : '';
+  if (keyPath) {
+    parts.push('-i', quoteSSHPathArg(keyPath));
+  }
+  if (profile.forwardAgent) {
+    parts.push('-A');
+  }
+  if (jumpProfile) {
+    const jumpSpec = formatJumpEndpoint(jumpProfile);
+    if (jumpSpec) {
+      parts.push('-J', shellQuoteArg(jumpSpec));
+    }
+  }
+  const cleanHost = (profile.host || '').trim().replace(/^\[|\]$/g, '');
+  const cleanUser = (profile.user || '').trim();
+  if (cleanHost) {
+    const target = cleanUser ? `${cleanUser}@${cleanHost}` : cleanHost;
+    parts.push(shellQuoteArg(target));
+  }
+  return parts.join(' ');
 }
 
 // --- Split Pane Tree Utilities ---

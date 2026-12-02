@@ -220,7 +220,7 @@ const BRIDGE_MOCK_SCRIPT = `
     theme: 'light', terminalTheme: 'auto', defaultLocalShell: '',
     fontFamily: '"Cascadia Mono", "JetBrains Mono", "SF Mono", Consolas, "Sarasa Mono SC", "Maple Mono SC NF", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", monospace',
     fontSize: 13, lineHeight: 1.28, cursorStyle: 'bar', cursorBlink: true,
-    scrollback: 10000, copyOnSelect: false, rightClickPaste: false,
+    scrollback: 10000, copyOnSelect: false, ctrlCCopyOnSelection: false, rightClickPaste: false,
     showTelemetry: true, syntaxHighlight: true, autoReconnect: true, confirmMultilinePaste: true, webglEnabled: false, defaultKeepAlive: 30, confirmOnClose: true, closeToTray: true, hideHostIp: false, groupOrder: []
   };
   let autoStartEnabled = true;
@@ -308,6 +308,9 @@ const BRIDGE_MOCK_SCRIPT = `
     DeleteProfiles: async (ids) => { const drop = new Set(ids); profiles = profiles.filter(x => !drop.has(x.id)); },
     SetProfilesGroup: async (ids, group) => { const set = new Set(ids); const g = (group || '').trim(); profiles = profiles.map(x => set.has(x.id) ? { ...x, group: g } : x); },
     ForgetSecret: async () => {},
+    SaveProxySecret: async () => {},
+    LoadProxySecret: async () => '',
+    DeleteProxySecret: async () => {},
     PickKey: async () => '',
     PickAndParseImportFiles: async () => ({
       detectedFormat: 'MobaXterm (.mxtsessions)',
@@ -366,6 +369,7 @@ const BRIDGE_MOCK_SCRIPT = `
       }, 120);
     },
     Disconnect: async () => {},
+    TestConnection: async () => 18,
     ProbeSession: async () => 18,
     Input: async () => {},
     Resize: async () => {},
@@ -959,9 +963,17 @@ async function verifyFrontendUI() {
     await click('#batchGroupPopover button[type="submit"]');
     await until(() => evaluate("window.go.main.App.Profiles().then(list => list.find(x => x.id === 'p3')?.group === '开发测试')"), 'batch assign custom group and restore');
 
-    // Verify sidebar search box has zero shortcut badge & prominent unified split New Host CTA before opening HostModal
+    // Verify sidebar search box has zero shortcut badge & interactive clear × button before opening HostModal
     const hasSidebarSearchKbd = await evaluate("Boolean(document.querySelector('.sidebar .search-box .kbd-hint'))");
     assert.equal(hasSidebarSearchKbd, false, 'Expected zero .kbd-hint shortcut badge inside .sidebar .search-box');
+    await evaluate(`(() => {
+      const inp = document.querySelector('.sidebar .search-box .input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'Tokyo');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await until(() => evaluate("Boolean(document.querySelector('.sidebar .search-box.has-clear .search-clear-btn')) && document.querySelectorAll('.host-row').length === 1"), 'sidebar search clear button and filtered host');
+    await click('.sidebar .search-box .search-clear-btn');
+    await until(() => evaluate("!document.querySelector('.sidebar .search-box .search-clear-btn') && document.querySelectorAll('.host-row').length === 3 && document.querySelector('.sidebar .search-box .input')?.value === ''"), 'sidebar search cleared via clear button');
 
     const newHostStyle = await evaluate(`(() => {
       const split = document.querySelector('.sidebar-new-split');
@@ -1061,11 +1073,15 @@ async function verifyFrontendUI() {
     // A stored password may follow an address change only if the user selects it.
     await evaluate(`document.querySelector('.host-row[title^="root@"] button[title="编辑主机"]').click()`);
     await until(() => evaluate("Boolean(document.querySelector('#password')?.value)"), 'saved test credential');
+    // Verify HostModal inline "测试连接" RTT feedback & stale-result reset on edit.
+    await click('#connectDialog #testConnection');
+    await until(() => evaluate("document.querySelector('#connectDialog .host-test-result.is-ok')?.textContent?.trim() === '✓ 连接成功 · 18 ms'"), 'HostModal inline TestConnection RTT feedback');
     await evaluate(`(() => {
       const address = document.querySelector('#address');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(address, 'new.example');
       address.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
+    await until(() => evaluate("!document.querySelector('#connectDialog .host-test-result')"), 'stale TestConnection result cleared on edit');
     await until(() => evaluate("!!document.querySelector('#reuseSavedCredential')"), 'changed target credential choice');
     assert.equal(await evaluate("document.querySelector('#password').value"), '', 'Changed host must default to an empty credential');
     await click('#reuseSavedCredential');
@@ -1450,9 +1466,28 @@ async function verifyFrontendUI() {
       'Expected restoring sidebar to return .terminal-stage width cleanly',
     );
 
-    // Interactive check: TerminalSearchBar Escape dismisses pill and returns focus to xterm
+    // Interactive check: TerminalSearchBar match count readout, whole-word toggle (Ab), and Escape focus restore
     await click('button[aria-label="搜索终端"]');
     await until(() => evaluate("document.activeElement === document.querySelector('.term-search-pill input')"), 'focused terminal search input');
+    await evaluate(`(() => {
+      const inp = document.querySelector('.term-search-pill input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'upstream');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await until(() => evaluate("/^\\d+\\s*\\/\\s*\\d+$/.test((document.querySelector('.term-search-pill .term-search-count')?.textContent || '').trim())"), 'terminal search match count readout');
+    const wholeWordBtnSel = '.term-search-pill button[aria-label="全词匹配"]';
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(wholeWordBtnSel)})?.textContent?.trim()`), 'Ab', 'Expected Ab label on whole-word search toggle');
+    await click(wholeWordBtnSel);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(wholeWordBtnSel)})?.getAttribute('aria-pressed')`), 'true', 'Expected whole-word toggle aria-pressed=true');
+    await evaluate(`(() => {
+      const inp = document.querySelector('.term-search-pill input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'upst');
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await until(() => evaluate("Boolean(document.querySelector('.term-search-pill .term-search-count.is-empty')) && (document.querySelector('.term-search-pill .term-search-count')?.textContent || '').trim() === '无匹配'"), 'whole-word search rejects partial token');
+    await click(wholeWordBtnSel);
+    await until(() => evaluate("!document.querySelector('.term-search-pill .term-search-count.is-empty') && /^\\d+\\s*\\/\\s*\\d+$/.test((document.querySelector('.term-search-pill .term-search-count')?.textContent || '').trim())"), 'disabling whole-word search matches partial token again');
+    await evaluate("document.querySelector('.term-search-pill input')?.focus()");
     await evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
     await until(() => evaluate("!document.querySelector('.term-search-pill')"), 'Escape closed terminal search pill');
     await until(() => evaluate("Boolean(document.activeElement?.closest('.pane-xterm-host'))"), 'closing terminal search restored focus to xterm');
@@ -2256,6 +2291,23 @@ async function verifyFrontendUI() {
       'Expected unfocused .pane-xterm-host opacity < 0.85, got ' + JSON.stringify(splitDarkAudit),
     );
     await shot('33-Split-Dark');
+    // Verify Split-Pane Zoom toggle via Ctrl+Shift+Enter shows .pane-zoom-badge & hides sibling slot/divider, and restores cleanly
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }))");
+    await until(
+      () =>
+        evaluate(
+          "(document.querySelector('.pane-box.multi-pane.focused .pane-zoom-badge')?.textContent || '').trim() === '已缩放' && document.querySelectorAll('.split-handle').length === 0 && [...document.querySelectorAll('.terminal-slot')].filter(el => getComputedStyle(el).display !== 'none').length === 1",
+        ),
+      'split-pane zoom active via Ctrl+Shift+Enter',
+    );
+    await click('.pane-box.multi-pane.focused .pane-mini-bar button[aria-label="恢复分屏"]');
+    await until(
+      () =>
+        evaluate(
+          "!document.querySelector('.pane-zoom-badge') && document.querySelectorAll('.split-handle').length === 1 && [...document.querySelectorAll('.terminal-slot')].filter(el => getComputedStyle(el).display !== 'none').length === 2",
+        ),
+      'split-pane zoom restored via mini-bar button',
+    );
     await click('.pane-box.multi-pane.focused .pane-mini-bar button[aria-label="关闭此分屏"]');
     await until(() => evaluate("document.querySelectorAll('.pane-box').length === 1 && !document.querySelector('.pane-box.multi-pane')"), 'restored single dark pane');
 

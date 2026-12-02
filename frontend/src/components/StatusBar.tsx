@@ -15,6 +15,8 @@ interface StatusBarProps {
   agentStatus?: AgentStatusView | null;
   onOpenTunnels: () => void;
   onOpenAgentSettings: () => void;
+  onOpenSftpAtDir?: (dir: string) => void;
+  onProbeSession?: (sessionId: string) => void;
 }
 
 export const StatusBar: React.FC<StatusBarProps> = ({
@@ -28,14 +30,16 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   agentStatus,
   onOpenTunnels,
   onOpenAgentSettings,
+  onOpenSftpAtDir,
+  onProbeSession,
 }) => {
   const [showPopover, setShowPopover] = useState(false);
 
   useEffect(() => {
-    if (!session || session.state !== 'connected') {
+    if (!session || session.state !== 'connected' || !showTelemetry) {
       setShowPopover(false);
     }
-  }, [session?.id, session?.state]);
+  }, [session?.id, session?.state, showTelemetry]);
 
   useEffect(() => {
     if (!showPopover) return;
@@ -130,6 +134,8 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const cleanKernel = /linux/i.test(osLabel) ? rawKernel.replace(/^linux\s+/i, '') : rawKernel;
   const osSubtitle = cleanKernel ? `${osLabel} · ${cleanKernel}` : osLabel;
   const effectiveLatency = latency ?? stats?.latencyMs ?? 0;
+  const sshCwd = (session.termCwd || session.dir || '').trim();
+  const showSshCwd = Boolean(sshCwd && sshCwd !== '.');
 
   return (
     <footer className="statusbar">
@@ -157,10 +163,34 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             via {jumpHostName}
           </span>
         )}
+        {showSshCwd && (
+          onOpenSftpAtDir && session.state === 'connected' ? (
+            <button
+              type="button"
+              className="telemetry-trigger status-cwd-btn mono"
+              onClick={() => onOpenSftpAtDir(sshCwd)}
+              title={`${sshCwd} · 点击在 SFTP 中打开此目录`}
+              aria-label={`在 SFTP 中打开目录 ${sshCwd}`}
+            >
+              <span>{sshCwd}</span>
+            </button>
+          ) : (
+            <span className="status-chip status-cwd mono" title={sshCwd}>
+              {sshCwd}
+            </span>
+          )
+        )}
         {latency !== undefined && session.state === 'connected' && (
-          <span className="status-chip mono" style={{ color: latencyColor(latency) }}>
+          <button
+            type="button"
+            className="telemetry-trigger status-latency-btn mono tabular"
+            style={{ color: latencyColor(latency) }}
+            onClick={() => onProbeSession?.(session.id)}
+            title="点击立即探测连接延迟"
+            aria-label={`当前延迟 ${latency} 毫秒，点击立即探测连接延迟`}
+          >
             {latency} ms
-          </span>
+          </button>
         )}
         {activeTunnelsCount > 0 && (
           <button
@@ -223,9 +253,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             )}
           </button>
         )}
+        {session.cols > 0 && session.rows > 0 && (
+          <span className="status-chip mono tabular status-dims">
+            {session.cols} × {session.rows}
+          </span>
+        )}
       </div>
 
-      {showPopover && stats && (
+      {showTelemetry && showPopover && stats && (
         <>
           <div style={{ position: 'fixed', inset: 0, zIndex: 29 }} onClick={() => setShowPopover(false)} />
           <div className="telemetry-popover">

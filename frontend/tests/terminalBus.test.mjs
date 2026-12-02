@@ -4,18 +4,20 @@ import test from 'node:test';
 import { clampMenuPosition } from '../src/lib/menuPosition.ts';
 import { terminalBus } from '../src/lib/terminalBus.ts';
 
-function createStubController() {
+function createStubController(selection = '') {
   const calls = [];
+  const written = [];
   return {
     calls,
+    written,
     ctrl: {
       term: {},
       search: {},
       fit: (options) => calls.push(options ?? {}),
       focus: () => {},
-      writeData: () => {},
+      writeData: (bytes) => written.push(bytes),
       writeln: () => {},
-      getSelection: () => '',
+      getSelection: () => selection,
       getTranscript: () => '',
       clear: () => {},
     },
@@ -94,4 +96,65 @@ test('clampMenuPosition keeps context menus inside normal, narrow, and oversized
     clampMenuPosition({ x: 2, y: 3 }, { width: 100, height: 100 }, { width: 500, height: 500 }, 12),
     { left: 12, top: 12 },
   );
+});
+
+test('terminalBus.rebind migrates controller, flushes queued output, and preserves active layout transitions', () => {
+  const stub = createStubController('selected error line');
+  const earlyChunk = new Uint8Array([104, 105]);
+  const liveChunk = new Uint8Array([33]);
+
+  terminalBus.register('old-session', stub.ctrl);
+
+  try {
+    // Queue output arriving for the new session before rebind runs
+    terminalBus.writeBytes('new-session', earlyChunk);
+    assert.equal(stub.written.length, 0);
+
+    // Start a layout transition prior to rebinding
+    terminalBus.beginLayoutTransition('split-drag');
+    assert.equal(terminalBus.isLayoutTransitioning(), true);
+
+    assert.equal(terminalBus.rebind('old-session', 'new-session'), true);
+    assert.equal(terminalBus.get('old-session'), undefined);
+    assert.equal(terminalBus.get('new-session'), stub.ctrl);
+    assert.equal(terminalBus.get('new-session')?.getSelection(), 'selected error line');
+
+    // Queued output for new-session was replayed immediately upon rebind
+    assert.deepEqual(stub.written, [earlyChunk]);
+
+    // Subsequent writes route to the rebound controller
+    terminalBus.writeBytes('new-session', liveChunk);
+    assert.deepEqual(stub.written, [earlyChunk, liveChunk]);
+
+    // Active layout transition remained intact and did not settle prematurely
+    assert.equal(terminalBus.isLayoutTransitioning(), true);
+    assert.equal(stub.calls.length, 0);
+
+    // Unregistering the old session id after rebind must not remove the rebound controller
+    terminalBus.unregister('old-session');
+    assert.equal(terminalBus.get('new-session'), stub.ctrl);
+
+    // Ending the layout transition settles the rebound controller
+    terminalBus.endLayoutTransition('split-drag', { animateSettle: true });
+    assert.equal(terminalBus.isLayoutTransitioning(), false);
+    assert.deepEqual(stub.calls, [{ animateSettle: true }]);
+  } finally {
+    terminalBus.endLayoutTransition('split-drag');
+    terminalBus.unregister('old-session');
+    terminalBus.unregister('new-session');
+  }
+});
+
+test('terminalBus.rebind returns false for missing or empty ids and handles idempotent same-id rebind', () => {
+  const stub = createStubController();
+  terminalBus.register('same-session', stub.ctrl);
+  try {
+    assert.equal(terminalBus.rebind('', 'new-id'), false);
+    assert.equal(terminalBus.rebind('same-session', ''), false);
+    assert.equal(terminalBus.rebind('missing-session', 'new-id'), false);
+    assert.equal(terminalBus.rebind('same-session', 'same-session'), true);
+    assert.equal(terminalBus.get('same-session'), stub.ctrl);
+  } finally {
+    terminalBus.unregister('same-session');
+  }
 });

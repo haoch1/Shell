@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowLeftRight,
   ArrowUpRight,
   ChevronDown,
@@ -13,19 +14,28 @@ import {
   PanelLeft,
   Plus,
   Radio,
+  RotateCw,
   Search,
   SplitSquareHorizontal,
   SplitSquareVertical,
   X,
 } from 'lucide-react';
-import type { DrawerMode, Profile, SessionRecord, WorkspaceTab } from '../types/shell';
+import type { DrawerMode, Profile, SessionRecord, TabProgressState, WorkspaceTab } from '../types/shell';
 import { collectLeaves, formatHostDisplay } from '../lib/utils';
 import { getRuntime } from '../lib/bridge';
 import { useClampedMenuPos } from '../lib/menuPosition';
+import { profileColorHex } from '../lib/themes';
 import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
 import { HostIcon } from './HostIcon';
 import { Tooltip } from './ui/Tooltip';
 import type { usePaneDrag } from '../lib/usePaneDrag';
+
+export interface TabVisualMeta {
+  progress?: TabProgressState | null;
+  hasBell?: boolean;
+  hasPartialClosed?: boolean;
+  dynamicTitle?: string;
+}
 
 function profileDisplayName(profile?: Profile, hideHostIp = false): string {
   if (!profile) return '';
@@ -53,6 +63,9 @@ interface TitlebarProps {
   onCloseOtherTabs: (tabId: string) => void;
   onCloseAllTabs: () => void;
   onCloneTab: (tabId: string) => void;
+  onReconnectTab?: (tabId: string) => void;
+  onProbeTab?: (tabId: string) => void;
+  tabMetaById?: Record<string, TabVisualMeta>;
   onDetachPane: (tabId: string, paneId: string) => void;
   onNewConnection?: () => void;
   onSplit: (dir: 'horizontal' | 'vertical', tabId?: string) => void;
@@ -77,6 +90,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   onCloseOtherTabs,
   onCloseAllTabs,
   onCloneTab,
+  onReconnectTab,
+  onProbeTab,
+  tabMetaById,
   onDetachPane,
   onNewConnection: _onNewConnection,
   onSplit,
@@ -88,13 +104,27 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
   const tabMenuRef = useRef<HTMLDivElement | null>(null);
   const tabMenuPos = useClampedMenuPos(tabMenu, tabMenuRef);
-  const [allTabsMenu, setAllTabsMenu] = useState<{ left: number; top: number } | null>(null);
+  const [allTabsMenu, setAllTabsMenu] = useState<{ x: number; y: number } | null>(null);
+  const allTabsMenuRef = useRef<HTMLDivElement | null>(null);
+  const allTabsMenuPos = useClampedMenuPos(allTabsMenu, allTabsMenuRef);
   const [tabFilter, setTabFilter] = useState('');
   const [maximised, setMaximised] = useState(false);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
   const stripRef = useRef<HTMLDivElement>(null);
   const tabFilterRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (tabs.length === 0 && allTabsMenu) {
+      setAllTabsMenu(null);
+    }
+  }, [tabs.length, allTabsMenu]);
+
+  useEffect(() => {
+    if (tabMenu && !tabs.some((t) => t.id === tabMenu.tabId)) {
+      setTabMenu(null);
+    }
+  }, [tabs, tabMenu]);
 
   useEffect(() => {
     if (!allTabsMenu) {
@@ -350,10 +380,51 @@ export const Titlebar: React.FC<TitlebarProps> = ({
             const st = tabState(tab);
             const { leaves, prof, isLocal, isSplit, title } = tabInfo(tab);
             const active = tab.id === (paneDrag.hoverTab ?? activeTabId);
+            const meta = tabMetaById?.[tab.id];
+            const activeLeafForTab = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
+            const activeSessForTab = activeLeafForTab ? sessions[activeLeafForTab.sessionId] : undefined;
+            const progress =
+              meta?.progress !== undefined
+                ? meta.progress
+                : leaves.map((l) => sessions[l.sessionId]?.tabProgress).find((p) => p && p.state !== 0) ?? null;
+            const hasBell =
+              meta?.hasBell !== undefined
+                ? meta.hasBell
+                : leaves.some((l) => Boolean(sessions[l.sessionId]?.hasBell));
+            const hasPartialClosed =
+              meta?.hasPartialClosed !== undefined
+                ? meta.hasPartialClosed
+                : isSplit && st === 'connected' && leaves.some((l) => (sessions[l.sessionId]?.state ?? 'closed') === 'closed');
+            const dynamicTitle = meta?.dynamicTitle ?? activeSessForTab?.dynamicTitle;
+            const localDynSuffix =
+              isLocal && dynamicTitle && dynamicTitle.trim() && dynamicTitle.trim() !== title
+                ? ` · ${dynamicTitle.trim()}`
+                : '';
+            const hasColor = Boolean(tab.color);
+            const tabStyle = hasColor
+              ? ({ '--host-accent-color': profileColorHex(tab.color) } as React.CSSProperties)
+              : undefined;
+            const progressPct = progress ? Math.max(0, Math.min(100, Math.round(progress.progress ?? 0))) : 0;
+            const progressWidth =
+              progress && progress.state !== 3
+                ? progress.state === 2 && progressPct === 0
+                  ? '100%'
+                  : `${progressPct}%`
+                : undefined;
+            const progressFillClass = progress
+              ? [
+                  'tab-progress-fill',
+                  progress.state === 2 ? 'is-error' : '',
+                  progress.state === 3 ? 'is-indeterminate' : '',
+                  progress.state === 4 ? 'is-paused' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+              : '';
             const tooltip = isSplit
-              ? `${title} (${leaves.length} 个分屏)\n拖动当前会话到终端边缘分屏`
+              ? `${title} (${leaves.length} 个分屏)${hasPartialClosed ? ' · 部分分屏已断开' : ''}\n拖动当前会话到终端边缘分屏`
               : isLocal
-                ? `${title} · 本地终端\n拖动当前会话到终端边缘分屏`
+                ? `${title}${localDynSuffix} · 本地终端\n拖动当前会话到终端边缘分屏`
                 : (prof && !hideHostIp ? `${title} (${prof.user}@${formatHostDisplay(prof.host, prof.port)})` : title) + '\n拖动当前会话到终端边缘分屏';
             return (
               <div
@@ -366,14 +437,19 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                 onDragLeave={e => paneDrag.leaveTab(e, tab.id)}
                 role="tab"
                 aria-selected={active}
-                className={`tab-item state-${st} ${active ? 'active' : ''} ${isSplit ? 'split-tab' : ''}`}
+                className={`tab-item state-${st} ${active ? 'active' : ''} ${isSplit ? 'split-tab' : ''} ${hasColor ? 'has-color' : ''}`.trim()}
+                style={tabStyle}
                 onClick={() => onSelectTab(tab.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  onSelectTab(tab.id);
                   setTabMenu({ x: e.clientX, y: e.clientY, tabId: tab.id });
                 }}
                 onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                  }
+                }}
+                onAuxClick={(e) => {
                   if (e.button === 1) {
                     e.preventDefault();
                     onCloseTab(tab.id);
@@ -387,6 +463,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                   <HostIcon profile={prof} size="xs" />
                 )}
                 {st === 'connecting' && <span className="tab-connecting-dot" aria-hidden="true" />}
+                {!active && hasBell && <span className="tab-bell-dot" aria-hidden="true" />}
+                {hasPartialClosed && <span className="tab-partial-closed-dot" aria-hidden="true" />}
                 <span className="tab-label">{title}</span>
                 {isSplit && <span className="tab-split-count tabular">{leaves.length}</span>}
                 <button
@@ -401,6 +479,11 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                 >
                   <X size={12.5} strokeWidth={2} />
                 </button>
+                {progress && progress.state !== 0 && (
+                  <span className="tab-progress-bar" aria-hidden="true">
+                    <span className={progressFillClass} style={progressWidth ? { width: progressWidth } : undefined} />
+                  </span>
+                )}
               </div>
             );
           })}
@@ -434,8 +517,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
               const rect = e.currentTarget.getBoundingClientRect();
               const menuW = 276;
               setAllTabsMenu({
-                left: Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8)),
-                top: rect.bottom + 6,
+                x: Math.max(8, Math.min(rect.right - menuW, window.innerWidth - menuW - 8)),
+                y: rect.bottom + 6,
               });
             }}
           >
@@ -638,13 +721,23 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         });
         return (
         <>
-          <div style={{ position: 'fixed', inset: 0, zIndex: 139 }} onClick={() => setAllTabsMenu(null)} />
           <div
+            style={{ position: 'fixed', inset: 0, zIndex: 139 }}
+            onClick={() => setAllTabsMenu(null)}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setAllTabsMenu(null);
+            }}
+          />
+          <div
+            ref={allTabsMenuRef}
             className="context-menu tabs-switcher-popover"
             style={{
-              left: allTabsMenu.left,
-              top: allTabsMenu.top,
+              left: allTabsMenuPos?.left ?? allTabsMenu.x,
+              top: allTabsMenuPos?.top ?? allTabsMenu.y,
               width: 276,
+              maxHeight: 'calc(100vh - 56px)',
+              visibility: allTabsMenuPos ? 'visible' : 'hidden',
             }}
           >
             <div className="tabs-switcher-header">
@@ -757,6 +850,10 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       {tabMenu && (() => {
         const menuTab = tabs.find((t) => t.id === tabMenu.tabId);
         const menuLeaves = menuTab ? collectLeaves(menuTab.root) : [];
+        const menuActiveLeaf = menuLeaves.find((l) => l.paneId === menuTab?.activePaneId) ?? menuLeaves[0];
+        const menuActiveSession = menuActiveLeaf ? sessions[menuActiveLeaf.sessionId] : undefined;
+        const isMenuSSH = Boolean(menuActiveSession && menuActiveSession.kind !== 'local');
+        const isMenuSSHConnected = isMenuSSH && menuActiveSession?.state === 'connected';
         return (
         <>
           <div
@@ -789,6 +886,35 @@ export const Titlebar: React.FC<TitlebarProps> = ({
               <CopyPlus size={13} />
               复制新会话标签
             </button>
+            {isMenuSSH && onReconnectTab && (
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  onReconnectTab(tabMenu.tabId);
+                  setTabMenu(null);
+                }}
+              >
+                <RotateCw size={13} />
+                重新连接
+              </button>
+            )}
+            {isMenuSSH && onProbeTab && (
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                disabled={!isMenuSSHConnected}
+                onClick={() => {
+                  onProbeTab(tabMenu.tabId);
+                  setTabMenu(null);
+                }}
+              >
+                <Activity size={13} />
+                探测连接
+              </button>
+            )}
             <button
               type="button"
               role="menuitem"

@@ -80,6 +80,7 @@ export interface Profile {
   proxyHost?: string;
   proxyPort?: number;
   proxyUser?: string;
+  hasProxyPassword?: boolean;
   forwardAgent?: boolean;
   keepAliveSec?: number;
   startupCommand?: string;
@@ -201,6 +202,7 @@ export interface AppSettings {
   cursorBlink: boolean;
   scrollback: number;
   copyOnSelect: boolean;
+  ctrlCCopyOnSelection?: boolean;
   rightClickPaste: boolean;
   showTelemetry: boolean;
   webglEnabled: boolean;
@@ -383,6 +385,11 @@ export interface ConnectStep {
   status: 'active' | 'done' | 'error';
 }
 
+export type TabProgressState = {
+  state: 0 | 1 | 2 | 3 | 4;
+  progress: number;
+};
+
 export interface SessionRecord {
   id: string;
   kind?: 'ssh' | 'local';
@@ -392,6 +399,11 @@ export interface SessionRecord {
   startedAt: number;
   latencyMs?: number;
   dir: string;
+  termCwd?: string;
+  sftpDir?: string;
+  tabProgress?: TabProgressState | null;
+  hasBell?: boolean;
+  dynamicTitle?: string;
   cols: number;
   rows: number;
   endMessage?: string;
@@ -414,6 +426,8 @@ export type SplitNode =
       second: SplitNode;
     };
 
+export type PaneNode = SplitNode;
+
 export interface WorkspaceTab {
   id: string;
   title: string;
@@ -421,6 +435,16 @@ export interface WorkspaceTab {
   root: SplitNode;
   activePaneId: string;
   broadcast: boolean;
+  zoomedPaneId?: string | null;
+}
+
+export interface ClosedTabSnapshot {
+  id: string;
+  title: string;
+  kind: 'ssh' | 'local';
+  profileId?: string;
+  localShellId?: string;
+  closedAt: number;
 }
 
 export type DrawerMode = 'none' | 'sftp' | 'tunnels' | 'snippets';

@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowUpDown,
   Check,
   CheckSquare,
   ChevronDown,
+  Code2,
   Copy,
   CopyPlus,
   Download,
@@ -22,13 +24,14 @@ import {
   Terminal,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import type { Profile, SessionRecord, WorkspaceTab } from '../types/shell';
 import { connectedProfilePanes, type PaneSource } from '../lib/paneLayout';
 import { useClampedMenuPos } from '../lib/menuPosition';
 import { copyToClipboard } from '../lib/bridge';
 import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
-import { formatHostDisplay, parseQuickConnect } from '../lib/utils';
+import { formatHostDisplay, formatSSHCommand, parseQuickConnect } from '../lib/utils';
 import { HostIcon } from './HostIcon';
 import { Checkbox } from './ui/Checkbox';
 import { Tooltip } from './ui/Tooltip';
@@ -36,6 +39,7 @@ import { Tooltip } from './ui/Tooltip';
 type HostSortMode = 'default' | 'name-asc' | 'name-desc' | 'recent' | 'host';
 
 const GROUP_DRAG_MIME = 'application/x-shell-group';
+const COLLAPSED_GROUPS_KEY = 'shell.collapsedGroups';
 
 const SORT_OPTIONS: { id: HostSortMode; label: string }[] = [
   { id: 'default', label: '默认顺序' },
@@ -53,6 +57,24 @@ function loadSortMode(): HostSortMode {
     // ignore storage restrictions
   }
   return 'default';
+}
+
+function loadCollapsedGroups(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_GROUPS_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const out: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'boolean') out[k] = v;
+      }
+      return out;
+    }
+  } catch {
+    // ignore storage restrictions or corrupted storage
+  }
+  return {};
 }
 
 interface SidebarProps {
@@ -122,13 +144,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const [sortMode, setSortMode] = useState<HostSortMode>(loadSortMode);
   const [sortMenuPos, setSortMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [addMenuPos, setAddMenuPos] = useState<{ left: number; top: number; width: number } | null>(null);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(loadCollapsedGroups);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; profile: Profile } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const ctxMenuPos = useClampedMenuPos(ctxMenu, ctxMenuRef);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [deletingBatch, setDeletingBatch] = useState(false);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
   const [groupMenuPos, setGroupMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const [newGroupName, setNewGroupName] = useState('');
   const [groupingBatch, setGroupingBatch] = useState(false);
@@ -136,6 +159,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const [groupDropTarget, setGroupDropTarget] = useState<{ key: string; pos: 'before' | 'after' } | null>(null);
   const draggingGroupRef = useRef<string | null>(null);
   const groupInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!draggingGroup) return;
@@ -185,6 +209,19 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [addMenuPos, sortMenuPos, groupMenuPos, ctxMenu, selectMode]);
+
+  useEffect(() => {
+    if (!confirmBatchDelete) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingBatch) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmBatchDelete(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [confirmBatchDelete, deletingBatch]);
 
   useEffect(() => {
     if (!addMenuPos && !sortMenuPos && !groupMenuPos && !ctxMenu) return;
@@ -301,7 +338,15 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   }, [query, filtered.length]);
 
   const toggleGroup = (key: string) =>
-    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+    setCollapsedGroups((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      try {
+        localStorage.setItem(COLLAPSED_GROUPS_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage restrictions
+      }
+      return next;
+    });
 
   const chosenIds = useMemo(
     () => filtered.filter((p) => selectedIds[p.id]).map((p) => p.id),
@@ -335,6 +380,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const exitSelectMode = () => {
     setSelectMode(false);
     setSelectedIds({});
+    setConfirmBatchDelete(false);
     setGroupMenuPos(null);
     setNewGroupName('');
   };
@@ -365,7 +411,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     setDeletingBatch(true);
     try {
       await onBatchDeleteHosts(chosenIds);
+      setConfirmBatchDelete(false);
       exitSelectMode();
+    } catch {
+      setConfirmBatchDelete(false);
     } finally {
       setDeletingBatch(false);
     }
@@ -383,9 +432,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     >
       <div className="sidebar-inner">
       <div className="sidebar-top">
-        <div className="search-box">
+        <div className={`search-box ${query ? 'has-clear' : ''}`.trim()}>
           <Search size={13} strokeWidth={1.8} />
           <input
+            ref={searchInputRef}
             className="input"
             placeholder="搜索主机…"
             value={query}
@@ -413,6 +463,20 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               }
             }}
           />
+          {query && (
+            <button
+              type="button"
+              className="search-clear-btn"
+              title="清空搜索"
+              aria-label="清空搜索"
+              onClick={() => {
+                setQuery('');
+                searchInputRef.current?.focus();
+              }}
+            >
+              <X size={12} />
+            </button>
+          )}
         </div>
 
         {selectMode ? (
@@ -541,7 +605,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <div className="host-meta">
               <div className="host-name">快速连接</div>
               <div className="host-sub mono">
-                {formatHostDisplay(quickTarget.host, quickTarget.port)}
+                {`${quickTarget.user}@${formatHostDisplay(quickTarget.host, quickTarget.port)}`}
               </div>
             </div>
           </div>
@@ -768,7 +832,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             type="button"
             className="btn btn-sm btn-danger batch-action-btn"
             disabled={!chosenIds.length || deletingBatch || groupingBatch}
-            onClick={() => void commitBatchDelete()}
+            onClick={() => setConfirmBatchDelete(true)}
           >
             <Trash2 size={13} strokeWidth={1.8} />
             <span>删除{chosenIds.length > 0 ? ` (${chosenIds.length})` : ''}</span>
@@ -1064,11 +1128,27 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               role="menuitem"
               className="context-menu-item"
               onClick={() => {
+                const jumpProfile = ctxMenu.profile.jumpHostId
+                  ? profiles.find((p) => p.id === ctxMenu.profile.jumpHostId)
+                  : undefined;
+                void copyToClipboard(formatSSHCommand(ctxMenu.profile, jumpProfile));
+                onToast?.('已复制 SSH 命令');
+                setCtxMenu(null);
+              }}
+            >
+              <Code2 size={13} />
+              复制 SSH 命令
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
                 onDuplicateHost(ctxMenu.profile);
                 setCtxMenu(null);
               }}
             >
-              <Copy size={13} />
+              <CopyPlus size={13} />
               复制配置
             </button>
             <button
@@ -1099,6 +1179,62 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </button>
           </div>
         </>
+      )}
+
+      {confirmBatchDelete && chosenIds.length > 0 && createPortal(
+        <div
+          id="confirmBatchDeleteDialog"
+          className="modal-backdrop"
+          onClick={() => {
+            if (!deletingBatch) setConfirmBatchDelete(false);
+          }}
+        >
+          <div
+            className="modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="批量删除主机"
+            style={{ maxWidth: 400 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2>批量删除主机</h2>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭"
+                disabled={deletingBatch}
+                onClick={() => setConfirmBatchDelete(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ margin: 0 }}>
+                确定删除选中的 <b>{chosenIds.length}</b> 台主机及其保存的加密凭据？此操作无法撤销。
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                disabled={deletingBatch}
+                onClick={() => setConfirmBatchDelete(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger-solid"
+                disabled={deletingBatch}
+                onClick={() => void commitBatchDelete()}
+              >
+                {deletingBatch ? '删除中…' : `确认删除 (${chosenIds.length})`}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
       )}
     </aside>
   );

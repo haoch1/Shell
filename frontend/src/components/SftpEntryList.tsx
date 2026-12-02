@@ -14,6 +14,7 @@ import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
 import {
   Copy,
   CopyPlus,
+  CornerDownRight,
   Download,
   File,
   FileArchive,
@@ -40,7 +41,7 @@ import {
   X,
 } from 'lucide-react';
 import type { RemoteEntry } from '../types/shell';
-import { formatBytes, formatModTime } from '../lib/utils';
+import { formatBytes, formatModTime, shellQuoteArg } from '../lib/utils';
 import { classifyFileKind, getFileKindToneClass, type FileKind } from '../lib/sftpUtils';
 
 export type SftpRowAction =
@@ -73,12 +74,14 @@ export interface SftpEntryListProps {
   entries: RemoteEntry[];
   busy: boolean;
   filtered: boolean;
+  resetScrollKey?: string;
   selectedPaths: ReadonlySet<string>;
   onSelectedPathsChange: (next: Set<string>) => void;
   onRowAction: (action: SftpRowAction, entry: RemoteEntry) => void;
   onBatchAction: (action: SftpBatchAction, entries: RemoteEntry[]) => void;
   onEmptyAction: (action: SftpEmptyAction) => void;
   onGoParent: () => void;
+  onInsertPathToTerminal?: (quotedPaths: string) => void;
 }
 
 type ContextMenuState =
@@ -134,12 +137,14 @@ export const SftpEntryList = memo(function SftpEntryList({
   entries,
   busy,
   filtered,
+  resetScrollKey,
   selectedPaths,
   onSelectedPathsChange,
   onRowAction,
   onBatchAction,
   onEmptyAction,
   onGoParent,
+  onInsertPathToTerminal,
 }: SftpEntryListProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -187,10 +192,14 @@ export const SftpEntryList = memo(function SftpEntryList({
     rangeExtractor,
   });
 
-  // Reset scroll offset to top whenever the visible entry list changes (filter, sort, hidden toggle, reload)
+  // Reset scroll offset to top only when navigation/filter/sort/hidden state changes, preserving scroll on same-dir mutations
+  const prevResetScrollKeyRef = useRef(resetScrollKey);
   useLayoutEffect(() => {
-    list.scrollToOffset(0);
-  }, [entries, list]);
+    if (resetScrollKey !== undefined && prevResetScrollKeyRef.current !== resetScrollKey) {
+      prevResetScrollKeyRef.current = resetScrollKey;
+      list.scrollToOffset(0);
+    }
+  }, [resetScrollKey, list]);
 
   // Clamp context menu within viewport bounds
   useLayoutEffect(() => {
@@ -472,6 +481,13 @@ export const SftpEntryList = memo(function SftpEntryList({
     onEmptyAction(action);
   };
 
+  const runInsertPaths = (items: RemoteEntry[]) => {
+    setContextMenu(null);
+    if (!onInsertPathToTerminal || !items.length) return;
+    const quoted = items.map((item) => shellQuoteArg(item.path)).join(' ');
+    onInsertPathToTerminal(quoted);
+  };
+
   return (
     <div className="sftp-list-wrap">
       {selectedEntries.length > 1 && (
@@ -602,6 +618,17 @@ export const SftpEntryList = memo(function SftpEntryList({
                   <Copy size={13.5} />
                   <span className="sftp-ctx-label">复制路径</span>
                 </button>
+                {onInsertPathToTerminal && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => runInsertPaths([contextMenu.entry])}
+                  >
+                    <CornerDownRight size={13.5} />
+                    <span className="sftp-ctx-label">插入路径到终端</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -692,6 +719,17 @@ export const SftpEntryList = memo(function SftpEntryList({
                   <Copy size={13.5} />
                   <span className="sftp-ctx-label">复制路径</span>
                 </button>
+                {onInsertPathToTerminal && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => runInsertPaths([contextMenu.entry])}
+                  >
+                    <CornerDownRight size={13.5} />
+                    <span className="sftp-ctx-label">插入路径到终端</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -772,6 +810,17 @@ export const SftpEntryList = memo(function SftpEntryList({
                   <Copy size={13.5} />
                   <span className="sftp-ctx-label">复制全部路径</span>
                 </button>
+                {onInsertPathToTerminal && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="context-menu-item"
+                    onClick={() => runInsertPaths(contextMenu.entries)}
+                  >
+                    <CornerDownRight size={13.5} />
+                    <span className="sftp-ctx-label">插入路径到终端</span>
+                  </button>
+                )}
                 <div className="context-menu-sep" />
                 <button
                   type="button"

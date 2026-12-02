@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -154,19 +155,33 @@ func looksLikeInteractivePromptLine(lastLine, promptBefore string) bool {
 	return false
 }
 
-func stripEchoAndPrompt(cleaned, command, lastPrompt string) string {
-	cleaned = strings.Trim(cleaned, "\n")
-	if cleaned == "" {
-		return ""
-	}
-	lines := strings.Split(cleaned, "\n")
+const ptyDetectTailLimit = 8 << 10
 
-	// Trim trailing shell prompt line when detected.
-	if len(lines) > 0 && looksLikeInteractivePromptLine(lines[len(lines)-1], lastPrompt) {
-		lines = lines[:len(lines)-1]
-	}
+// slidingTail retains the newest `max` raw PTY bytes so prompt and OSC 133/633;D detection
+// stays O(1) per chunk and never blinds itself once captured output exceeds maxBytes.
+type slidingTail struct {
+	buf []byte
+	max int
+}
 
-	// Trim echoed command line(s) at the top (either raw command or "prompt> command").
+func (t *slidingTail) write(p []byte) {
+	if len(p) == 0 || t.max <= 0 {
+		return
+	}
+	if len(p) >= t.max {
+		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
+		return
+	}
+	if len(t.buf)+len(p) <= t.max {
+		t.buf = append(t.buf, p...)
+		return
+	}
+	drop := len(t.buf) + len(p) - t.max
+	copy(t.buf, t.buf[drop:])
+	t.buf = append(t.buf[:len(t.buf)-drop], p...)
+}
+
+func stripEchoLines(lines []string, command string) []string {
 	cmdLines := strings.Split(strings.TrimSpace(strings.ReplaceAll(command, "\r\n", "\n")), "\n")
 	if len(lines) > 0 && len(cmdLines) > 0 {
 		firstCmd := strings.TrimSpace(cmdLines[0])
@@ -185,7 +200,31 @@ func stripEchoAndPrompt(cleaned, command, lastPrompt string) string {
 			lines = lines[drop:]
 		}
 	}
+	return lines
+}
 
+func stripEchoAndPrompt(cleaned, command, lastPrompt string) string {
+	cleaned = strings.Trim(cleaned, "\n")
+	if cleaned == "" {
+		return ""
+	}
+	lines := strings.Split(cleaned, "\n")
+
+	// Trim trailing shell prompt line when detected.
+	if len(lines) > 0 && looksLikeInteractivePromptLine(lines[len(lines)-1], lastPrompt) {
+		lines = lines[:len(lines)-1]
+	}
+
+	lines = stripEchoLines(lines, command)
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func stripEchoOnly(cleaned, command string) string {
+	cleaned = strings.Trim(cleaned, "\n")
+	if cleaned == "" {
+		return ""
+	}
+	lines := stripEchoLines(strings.Split(cleaned, "\n"), command)
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
@@ -206,6 +245,8 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 		return PTYExecResult{}, err
 	}
 
+	closedC := s.closedCh
+
 	// Allow up to 300ms for an immediately preceding command's prompt to finish settling.
 	if !s.IsPromptIdle() {
 		settleDeadline := time.Now().Add(300 * time.Millisecond)
@@ -213,11 +254,19 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 			select {
 			case <-ctx.Done():
 				return PTYExecResult{}, ctx.Err()
+			case <-closedC:
+				return PTYExecResult{}, net.ErrClosed
 			case <-time.After(25 * time.Millisecond):
+			}
+			if s.closed.Load() {
+				return PTYExecResult{}, net.ErrClosed
 			}
 			if s.IsPromptIdle() {
 				break
 			}
+		}
+		if s.closed.Load() {
+			return PTYExecResult{}, net.ErrClosed
 		}
 		if !s.IsPromptIdle() {
 			return PTYExecResult{}, ErrPTYBusy
@@ -260,6 +309,8 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 	cmdNewlines := strings.Count(cmd, "\n")
 	var rawAccum limitedBuffer
 	rawAccum.limit = maxBytes
+	tail := slidingTail{max: ptyDetectTailLimit}
+	seenNewlines := 0
 
 	sawOSC := false
 	oscExit := 0
@@ -289,12 +340,14 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 
 	buildOutput := func() string {
 		cleaned := cleanPTYText(rawAccum.buf.Bytes())
-		lastPrompt := extractLastNonEmptyLine(cleaned)
-		out := stripEchoAndPrompt(cleaned, cmd, lastPrompt)
-		if rawAccum.truncated && out != "" {
-			out += "\n…(已截断过多终端输出)"
+		if rawAccum.truncated {
+			out := stripEchoOnly(cleaned, cmd)
+			if out != "" {
+				out += "\n…(已截断过多终端输出)"
+			}
+			return out
 		}
-		return out
+		return stripEchoAndPrompt(cleaned, cmd, promptBefore)
 	}
 
 	for {
@@ -304,26 +357,29 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 				continue
 			}
 			_, _ = rawAccum.Write(chunk)
+			tail.write(chunk)
+			seenNewlines += bytes.Count(chunk, []byte{'\n'})
 
-			if done, code := detectOSCDone(rawAccum.buf.Bytes()); done {
+			if done, code := detectOSCDone(tail.buf); done {
 				sawOSC = true
 				oscExit = code
 			}
 
-			cleaned := cleanPTYText(rawAccum.buf.Bytes())
-			lastLine := extractLastNonEmptyLine(cleaned)
+			cleanedTail := cleanPTYText(tail.buf)
+			lastLine := extractLastNonEmptyLine(cleanedTail)
 
 			if onChunk != nil && time.Since(lastPreviewAt) >= 250*time.Millisecond {
 				lastPreviewAt = time.Now()
-				if preview := stripEchoAndPrompt(cleaned, cmd, ""); preview != "" {
+				if preview := stripEchoAndPrompt(cleanedTail, cmd, ""); preview != "" {
 					onChunk(preview)
 				}
 			}
 
+			enoughLines := seenNewlines >= cmdNewlines+1 || strings.Count(cleanedTail, "\n") >= cmdNewlines+1
 			if sawOSC {
 				resetSettle(80 * time.Millisecond)
 			} else if !s.isInAltScreen() &&
-				strings.Count(cleaned, "\n") >= cmdNewlines+1 &&
+				enoughLines &&
 				looksLikeInteractivePromptLine(lastLine, promptBefore) {
 				resetSettle(350 * time.Millisecond)
 			} else {
@@ -331,8 +387,8 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 			}
 
 		case <-settleC:
-			cleaned := cleanPTYText(rawAccum.buf.Bytes())
-			lastLine := extractLastNonEmptyLine(cleaned)
+			cleanedTail := cleanPTYText(tail.buf)
+			lastLine := extractLastNonEmptyLine(cleanedTail)
 			if sawOSC || (!s.isInAltScreen() && looksLikeInteractivePromptLine(lastLine, promptBefore)) {
 				exitCode := 0
 				if sawOSC {
@@ -346,6 +402,24 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 				}, nil
 			}
 			stopSettle()
+
+		case <-closedC:
+			for {
+				select {
+				case chunk := <-ch:
+					if len(chunk) > 0 {
+						_, _ = rawAccum.Write(chunk)
+						tail.write(chunk)
+					}
+				default:
+					return PTYExecResult{
+						Output:      buildOutput(),
+						ExitCode:    -1,
+						DurationMs:  time.Since(t0).Milliseconds(),
+						Interactive: true,
+					}, net.ErrClosed
+				}
+			}
 
 		case <-ctx.Done():
 			err := ctx.Err()

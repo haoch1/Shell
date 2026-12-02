@@ -75,14 +75,19 @@ func normalizeSnippet(s Snippet) (Snippet, error) {
 }
 
 func readSnippets(dir string) ([]Snippet, error) {
-	data, err := readLimited(configPath(dir, "snippets.json"), snippetsLimit)
+	list, err := readStoredSnippets(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		list := defaultSnippets()
+		list = defaultSnippets()
 		if err := writeSnippets(dir, list); err != nil {
 			return nil, err
 		}
 		return list, nil
 	}
+	return list, err
+}
+
+func readStoredSnippets(dir string) ([]Snippet, error) {
+	data, err := readLimited(configPath(dir, "snippets.json"), snippetsLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -94,20 +99,28 @@ func readSnippets(dir string) ([]Snippet, error) {
 }
 
 func writeSnippets(dir string, list []Snippet) error {
-	data, err := json.MarshalIndent(list, "", "  ")
+	data, err := marshalSnippets(list)
 	if err != nil {
 		return err
+	}
+	return writeAtomic(configPath(dir, "snippets.json"), data)
+}
+
+func marshalSnippets(list []Snippet) ([]byte, error) {
+	data, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return nil, err
 	}
 	if len(data) > snippetsLimit {
 		data, err = json.Marshal(list)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if len(data) > snippetsLimit {
-			return errors.New("命令片段配置超过容量限制")
+			return nil, errors.New("命令片段配置超过容量限制")
 		}
 	}
-	return writeAtomic(configPath(dir, "snippets.json"), data)
+	return data, nil
 }
 
 func Snippets() ([]Snippet, error) {

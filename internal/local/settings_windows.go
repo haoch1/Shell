@@ -19,9 +19,10 @@ type AppSettings struct {
 	LineHeight       float64  `json:"lineHeight"`
 	CursorStyle      string   `json:"cursorStyle"` // "bar", "block", "underline"
 	CursorBlink      bool     `json:"cursorBlink"`
-	Scrollback       int      `json:"scrollback"`
-	CopyOnSelect     bool     `json:"copyOnSelect"`
-	RightClickPaste  bool     `json:"rightClickPaste"`
+	Scrollback           int      `json:"scrollback"`
+	CopyOnSelect         bool     `json:"copyOnSelect"`
+	CtrlCCopyOnSelection bool     `json:"ctrlCCopyOnSelection"`
+	RightClickPaste      bool     `json:"rightClickPaste"`
 	ShowTelemetry    bool     `json:"showTelemetry"`
 	WebGLEnabled     bool     `json:"webglEnabled"`
 	DefaultKeepAlive int      `json:"defaultKeepAlive"`
@@ -55,6 +56,7 @@ func DefaultSettings() AppSettings {
 		CursorBlink:           true,
 		Scrollback:            10000,
 		CopyOnSelect:          false,
+		CtrlCCopyOnSelection:  false,
 		RightClickPaste:       false,
 		ShowTelemetry:         true,
 		WebGLEnabled:          false,

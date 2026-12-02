@@ -64,13 +64,7 @@ func dialTCPWithProxy(ctx context.Context, targetAddr string, p ProxyConfig) (ne
 			return nil, fmt.Errorf("初始化 SOCKS5 代理失败：%w", err)
 		}
 		if cd, ok := socksDialer.(proxy.ContextDialer); ok {
-			conn, err := cd.DialContext(ctx, "tcp", targetAddr)
-			if err == nil {
-				if tcp, ok := conn.(*net.TCPConn); ok {
-					_ = tcp.SetNoDelay(true)
-				}
-			}
-			return conn, err
+			return cd.DialContext(ctx, "tcp", targetAddr)
 		}
 		return socksDialer.Dial("tcp", targetAddr)
 
@@ -83,7 +77,6 @@ func dialTCPWithProxy(ctx context.Context, targetAddr string, p ProxyConfig) (ne
 			_ = tcp.SetNoDelay(true)
 		}
 		stop := context.AfterFunc(ctx, func() { conn.Close() })
-		defer stop()
 		if dl, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(dl)
 		} else {
@@ -97,13 +90,28 @@ func dialTCPWithProxy(ctx context.Context, targetAddr string, p ProxyConfig) (ne
 		}
 		reqLine += "\r\n"
 		if _, err := conn.Write([]byte(reqLine)); err != nil {
+			stop()
 			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("发送 HTTP CONNECT 请求失败：%w", err)
 		}
 		tunnel, err := readConnectResponse(conn)
 		if err != nil {
+			stop()
 			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
+		}
+		if !stop() || ctx.Err() != nil {
+			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, context.Canceled
 		}
 		_ = conn.SetDeadline(time.Time{})
 		return tunnel, nil

@@ -145,7 +145,7 @@ func compactAuditLocked(p string) {
 		_ = os.Remove(tmpName)
 		return
 	}
-	if os.Rename(tmpName, p) != nil {
+	if replaceAuditFile(tmpName, p) != nil {
 		_ = os.Remove(tmpName)
 	}
 }

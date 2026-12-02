@@ -378,3 +378,136 @@ func TestAuditLogRedactionAndLifecycle(t *testing.T) {
 		t.Fatalf("truncated audit summary is not valid UTF-8: %q", logs[0].Summary)
 	}
 }
+
+func TestUnquotedHeredocCommandSubstitutionAndRelativeDeniedPaths(t *testing.T) {
+	defCfg := DefaultPolicyConfig()
+	roCfg := defCfg
+	roCfg.Mode = ModeReadOnly
+	smartCfg := defCfg
+	smartCfg.Mode = ModeSmart
+
+	// 1. Unquoted heredoc $(...) and backticks MUST be extracted into subshells and blocked in readonly/smart modes!
+	unquotedCases := []struct {
+		name     string
+		cmd      string
+		wantRisk string
+	}{
+		{"dollar_caution", "cat <<EOF\nhello $(systemctl restart nginx)\nEOF", "caution"},
+		{"backtick_caution", "cat <<EOF\nhello `systemctl restart nginx`\nEOF", "caution"},
+		{"single_quoted_inside_unquoted_heredoc", "cat <<EOF\n'$(rm -rf /)'\nEOF", "danger"},
+		{"escaped_backslash_before_subst", "cat <<EOF\n\\\\$(systemctl restart nginx)\nEOF", "caution"},
+		{"nested_subst_danger", "cat <<-EOF\n\t$(echo $(rm -rf /))\n\tEOF", "danger"},
+	}
+	for _, tc := range unquotedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			evRO := EvaluateCommand(tc.cmd, roCfg, "")
+			if evRO.Decision != DecisionDeny {
+				t.Fatalf("readonly mode must deny unquoted heredoc substitution %q, got %+v", tc.cmd, evRO)
+			}
+			evSmart := EvaluateCommand(tc.cmd, smartCfg, "")
+			if evSmart.Decision != DecisionAsk || evSmart.Risk != tc.wantRisk {
+				t.Fatalf("smart mode expected ask/%s for %q, got %+v", tc.wantRisk, tc.cmd, evSmart)
+			}
+		})
+	}
+
+	// 2. Quoted heredoc (<<'EOF') and escaped \$(...) inside unquoted heredoc do NOT execute substitutions.
+	quotedSafe := "cat <<'EOF'\n$(systemctl restart nginx)\n`systemctl restart nginx`\nEOF"
+	if ev := EvaluateCommand(quotedSafe, roCfg, ""); ev.Decision != DecisionAllow {
+		t.Fatalf("quoted heredoc should remain read-only safe, got %+v", ev)
+	}
+	escapedSafe := "cat <<EOF\n\\$(systemctl restart nginx)\n\\`systemctl restart nginx\\`\nEOF"
+	if ev := EvaluateCommand(escapedSafe, roCfg, ""); ev.Decision != DecisionAllow {
+		t.Fatalf("escaped substitution inside unquoted heredoc should remain safe, got %+v", ev)
+	}
+
+	// 3. Relative sensitive paths MUST be denied by EvaluatePath!
+	for _, relPath := range []string{
+		".ssh/id_rsa",
+		"./.ssh/id_ed25519",
+		".ssh/custom_key",
+		".aws/credentials",
+		".kube/config",
+		"etc/shadow",
+	} {
+		for _, write := range []bool{false, true} {
+			pe := EvaluatePath(relPath, write, defCfg, "")
+			if pe.Decision != DecisionDeny {
+				t.Fatalf("expected relative sensitive path %q (write=%v) to be denied, got %+v", relPath, write, pe)
+			}
+		}
+	}
+}
+
+func TestHeredocLogicalLinesAndIncompleteDelimiters(t *testing.T) {
+	cfg := DefaultPolicyConfig()
+	cfg.Mode = ModeSmart
+	for _, tc := range []struct {
+		name, command string
+		decision      Decision
+		wrapped       bool
+	}{
+		{"joined delimiter", "cat <<EOF\ntext\nEO\\\nF\nprintf done\n", DecisionAllow, false},
+		{"joined delimiter with tabs", "cat <<-EOF\n\tEO\\\nF\nprintf done\n", DecisionAllow, false},
+		{"joined substitution CRLF", "cat <<EOF\r\n$\\\r\n(systemctl restart app)\r\nEOF\r\n", DecisionAsk, false},
+		{"joined backtick body", "cat <<EOF\n`system\\\nctl restart app`\nEOF\n", DecisionAsk, false},
+		{"physical delimiter inside continued body", "cat <<EOF\nbody\\\nEOF\n$(systemctl restart app)\nEOF\n", DecisionAsk, false},
+		{"escaped backslash", "cat <<EOF\ntext\\\\\nEOF\nprintf done\n", DecisionAllow, false},
+		{"quoted body keeps physical lines", "cat <<'EOF'\ntext\\\nEOF\nprintf done\n", DecisionAllow, false},
+		{"missing delimiter", "cat <<EOF\ntext\n", DecisionAsk, true},
+		{"unterminated delimiter quote", "cat <<'EOF\ntext\nEOF\n", DecisionAsk, true},
+		{"missing delimiter word", "cat <<\n", DecisionAsk, true},
+		{"incomplete second heredoc", "cat <<EOF <<OTHER\nEOF\n", DecisionAsk, true},
+		{"delimiter followed by blanks", "cat <<EOF\ntext\nEOF ", DecisionAsk, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := EvaluateCommand(tc.command, cfg, "")
+			wrapped := false
+			for _, segment := range ev.Segments {
+				wrapped = wrapped || segment.Wrapped
+			}
+			if ev.Decision != tc.decision || wrapped != tc.wrapped {
+				t.Fatalf("decision=%v wrapped=%v, segments=%+v", ev.Decision, wrapped, ev.Segments)
+			}
+		})
+	}
+	cfg.Mode = ModeTrusted
+	cfg.AllowPatterns = []string{"cat*"}
+	if ev := EvaluateCommand("cat <<EOF\ntext", cfg, ""); ev.Decision != DecisionAsk {
+		t.Fatalf("trusted mode auto-allowed incomplete heredoc: %+v", ev)
+	}
+	cfg.DenyPatterns = []string{"cat*"}
+	if ev := EvaluateCommand("cat <<EOF\ntext", cfg, ""); ev.Decision != DecisionDeny {
+		t.Fatalf("incomplete heredoc bypassed explicit deny: %+v", ev)
+	}
+}
+
+func TestAuditCompactionTrimsAndReplacesCleanly(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", root)
+
+	p, err := auditFilePath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf strings.Builder
+	for i := 0; i < maxAuditEntries+200; i++ {
+		buf.WriteString(`{"id":"e","timestamp":1700000000,"source":"mcp","tool":"shell_exec","summary":"ok","ok":true}`)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(p, []byte(buf.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	auditMu.Lock()
+	compactAuditLocked(p)
+	auditMu.Unlock()
+
+	logs, err := ListAudit(maxAuditEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != maxAuditEntries {
+		t.Fatalf("expected compacted audit to retain %d entries, got %d", maxAuditEntries, len(logs))
+	}
+}

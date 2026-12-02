@@ -196,10 +196,12 @@ func (s *perfTestSSH) serveShWorker(ch ssh.Channel) {
 		}
 		trimmed := strings.TrimSpace(line)
 		switch {
-		case trimmed == "{":
+		case strings.Contains(trimmed, execWorkerReadySentinel):
+			_, _ = io.WriteString(ch, "\n"+execWorkerReadySentinel+"\n")
+		case trimmed == "(" || trimmed == "{":
 			inBlock = true
 			cmdLines = nil
-		case trimmed == "}" && inBlock:
+		case (trimmed == ")" || trimmed == "}") && inBlock:
 			inBlock = false
 		case inBlock:
 			cmdLines = append(cmdLines, trimmed)

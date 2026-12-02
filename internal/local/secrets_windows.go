@@ -3,7 +3,9 @@ package local
 import (
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -33,16 +35,20 @@ func dpapi(input []byte, protect bool) ([]byte, error) {
 }
 
 func writeProtected(path string, value any) error {
-	plain, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	defer clear(plain)
-	sealed, err := dpapi(plain, true)
+	sealed, err := marshalProtected(value)
 	if err != nil {
 		return err
 	}
 	return writeAtomic(path, sealed)
+}
+
+func marshalProtected(value any) ([]byte, error) {
+	plain, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(plain)
+	return dpapi(plain, true)
 }
 
 func readProtected(path string, value any) error {
@@ -92,8 +98,9 @@ func identityKey(p Profile) authIdentity {
 }
 
 type credential struct {
-	For    authIdentity `json:"for"`
-	Secret string       `json:"secret"`
+	For         authIdentity `json:"for"`
+	Secret      string       `json:"secret"`
+	ProxyTarget string       `json:"proxyTarget,omitempty"`
 }
 
 type credentialVault struct {
@@ -276,4 +283,159 @@ func LoadSecret(p Profile) (string, error) {
 		return nil
 	})
 	return secret, err
+}
+
+func proxySecretKey(profileID string) string {
+	id := strings.TrimSpace(profileID)
+	if id == "" || strings.EqualFold(id, "global") {
+		return "proxy:global"
+	}
+	return "proxy:" + id
+}
+
+// SaveProxySecret encrypts and stores a proxy password in credentials.dpapi under "proxy:<profileID>"
+// (or "proxy:global" when profileID is "" or "global"). Passing an empty secret deletes the entry.
+func SaveProxySecret(profileID, secret string) error {
+	return saveProxySecret(profileID, secret, "", true)
+}
+
+// ProxyTargetFingerprint normalizes the fields that identify a proxy's authentication target.
+func ProxyTargetFingerprint(kind, host string, port int, user string) string {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	host = strings.TrimSpace(host)
+	if (kind != "socks5" && kind != "http") || host == "" || port < 1 || port > 65535 {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.String()
+	} else {
+		host = strings.ToLower(host)
+	}
+	data, _ := json.Marshal(struct {
+		Type string `json:"type"`
+		Host string `json:"host"`
+		Port int    `json:"port"`
+		User string `json:"user"`
+	}{kind, host, port, strings.TrimSpace(user)})
+	return string(data)
+}
+
+// SaveProxySecretForTarget stores a password for an explicitly identified proxy target.
+func SaveProxySecretForTarget(profileID, target, secret string) error {
+	if target == "" && secret != "" {
+		return errors.New("请先配置有效的代理服务器")
+	}
+	return saveProxySecret(profileID, secret, target, false)
+}
+
+func saveProxySecret(profileID, secret, target string, useSavedTarget bool) error {
+	if secret == "" {
+		return DeleteProxySecret(profileID)
+	}
+	if len(secret) > 8192 {
+		return errors.New("代理密码过长")
+	}
+	id := strings.TrimSpace(profileID)
+	key := proxySecretKey(id)
+	return withStore(func(dir string) error {
+		var list []Profile
+		var err error
+		if key != "proxy:global" {
+			list, err = readProfiles(dir)
+			if err != nil {
+				return err
+			}
+		}
+		if useSavedTarget {
+			if key == "proxy:global" {
+				settings := DefaultSettings()
+				if err := readSettings(dir, &settings); err != nil {
+					return err
+				}
+				target = ProxyTargetFingerprint(settings.ProxyMode, settings.ProxyHost, settings.ProxyPort, settings.ProxyUser)
+			} else {
+				for _, p := range list {
+					if p.ID == id {
+						target = ProxyTargetFingerprint(p.ProxyType, p.ProxyHost, p.ProxyPort, p.ProxyUser)
+						break
+					}
+				}
+			}
+		}
+		items, err := readCredentialVault(dir)
+		if err != nil {
+			return err
+		}
+		items[key] = credential{For: authIdentity{ID: key}, Secret: secret, ProxyTarget: target}
+		if err := writeCredentialVault(dir, items); err != nil {
+			return err
+		}
+		for i := range list {
+			if list[i].ID == id && target != "" && !list[i].HasProxyPassword {
+				list[i].HasProxyPassword = true
+				return writeProfiles(dir, list)
+			}
+		}
+		return nil
+	})
+}
+
+// LoadProxySecret decrypts a stored proxy password from credentials.dpapi for profileID
+// (or global proxy when profileID is "" or "global"). Returns ("", nil) if not found.
+func LoadProxySecret(profileID string) (string, error) {
+	return loadProxySecret(profileID, "", false)
+}
+
+// LoadProxySecretForTarget returns only a password bound to the supplied target.
+// Legacy unbound passwords remain available through LoadProxySecret.
+func LoadProxySecretForTarget(profileID, target string) (string, error) {
+	if target == "" {
+		return "", nil
+	}
+	return loadProxySecret(profileID, target, true)
+}
+
+func loadProxySecret(profileID, target string, requireTarget bool) (string, error) {
+	key := proxySecretKey(profileID)
+	var secret string
+	err := withStore(func(dir string) error {
+		items, err := readCredentialVault(dir)
+		if err != nil {
+			return err
+		}
+		if item, ok := items[key]; ok && (!requireTarget || item.ProxyTarget == target) {
+			secret = item.Secret
+		}
+		return nil
+	})
+	return secret, err
+}
+
+// DeleteProxySecret removes a stored proxy password from credentials.dpapi for profileID
+// (or global proxy when profileID is "" or "global").
+func DeleteProxySecret(profileID string) error {
+	id := strings.TrimSpace(profileID)
+	key := proxySecretKey(id)
+	return withStore(func(dir string) error {
+		if err := removeSecret(dir, key); err != nil {
+			return err
+		}
+		if key != "proxy:global" {
+			if list, err := readProfiles(dir); err == nil {
+				for i := range list {
+					if list[i].ID == id && list[i].HasProxyPassword {
+						list[i].HasProxyPassword = false
+						return writeProfiles(dir, list)
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// HasProxySecret reports whether a proxy password is stored in credentials.dpapi for profileID
+// (or global proxy when profileID is "" or "global").
+func HasProxySecret(profileID string) (bool, error) {
+	return HasSecret(proxySecretKey(profileID))
 }

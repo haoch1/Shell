@@ -43,17 +43,37 @@ type Config struct {
 	OnJumpDead                                      func(jumpCfg Config, dead *ssh.Client) bool
 }
 
+// ErrKeepAliveTimeout indicates the SSH transport failed consecutive keepalive probes.
+var ErrKeepAliveTimeout = errors.New("SSH 心跳超时，连接已断开")
+
+var (
+	sshHandshakeTimeout = 45 * time.Second
+	startupQuietSettle  = 250 * time.Millisecond
+	startupMaxWait      = 1800 * time.Millisecond
+)
+
 type Callbacks struct {
-	Verify        func(address, algorithm, fingerprint string) bool
-	VerifyChanged func(address, algorithm, newFingerprint, oldFingerprint string) bool
-	Challenge     func(user, instruction string, questions []string, echo []bool) ([]string, error)
-	Output        func([]byte)
-	End           func(error)
-	Latency       func(ms int64)
-	Status        func(stage, message string)
+	Verify            func(address, algorithm, fingerprint string) bool
+	VerifyChanged     func(address, algorithm, newFingerprint, oldFingerprint string) bool
+	Challenge         func(user, instruction string, questions []string, echo []bool) ([]string, error)
+	ChallengeWithHost func(host, user, instruction string, questions []string, echos []bool) ([]string, error)
+	Output            func([]byte)
+	End               func(error)
+	Latency           func(ms int64)
+	Status            func(stage, message string)
 	// OnReady fires immediately after SSH authentication (before interactive PTY setup finishes)
 	// so callers can run multiplexed Exec/SFTP/Tunnels or reuse the transport without waiting for PTY.
 	OnReady func(*Session)
+}
+
+func (cb Callbacks) challengeForHost(host string) ssh.KeyboardInteractiveChallenge {
+	if cb.ChallengeWithHost != nil {
+		h := strings.TrimSpace(host)
+		return func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+			return cb.ChallengeWithHost(h, user, instruction, questions, echos)
+		}
+	}
+	return cb.Challenge
 }
 
 func (cb Callbacks) emitStatus(stage, message string) {
@@ -82,9 +102,15 @@ type Session struct {
 	ptyReadyOnce     sync.Once
 	input            io.WriteCloser
 	stops            []func() bool
+	sessionCtx       context.Context
 	stopKeep         context.CancelFunc
 	agentCleanup     func()
+	closeMu          sync.Mutex
 	closed           atomic.Bool
+	userClosed       atomic.Bool
+	closeReason      atomic.Pointer[error]
+	closedCh         chan struct{}
+	closedOnce       sync.Once
 	write            sync.Mutex
 	fileMu           sync.Mutex
 	files            *sftp.Client
@@ -265,6 +291,13 @@ func (s *Session) isBracketedPaste() bool {
 	s.ringMu.Lock()
 	defer s.ringMu.Unlock()
 	return s.bracketedPaste
+}
+
+func (s *Session) hasRingOutput() bool {
+	s.ringMu.Lock()
+	has := s.ringFull || s.ringPos > 0
+	s.ringMu.Unlock()
+	return has
 }
 
 func (s *Session) snapshotRingLocked() []byte {
@@ -618,8 +651,127 @@ func isOpenChannelError(err error) bool {
 	return errors.As(err, &openErr)
 }
 
-func dialSSHClient(lifeCtx, setup context.Context, cfg Config, cb Callbacks, parent *ssh.Client, depth int) (client *ssh.Client, ownedJumps []*ssh.Client, releaseJumps []func(), stops []func() bool, err error) {
-	if depth > 5 {
+type handshakeGuard struct {
+	mu       sync.Mutex
+	raw      net.Conn
+	timer    *time.Timer
+	budget   time.Duration
+	depth    int
+	timedOut atomic.Bool
+	stopped  bool
+}
+
+func newHandshakeGuard(raw net.Conn, budget time.Duration) *handshakeGuard {
+	if budget <= 0 {
+		budget = sshHandshakeTimeout
+	}
+	g := &handshakeGuard{
+		raw:    raw,
+		budget: budget,
+	}
+	_ = raw.SetDeadline(time.Now().Add(budget))
+	g.timer = time.AfterFunc(budget, func() {
+		g.mu.Lock()
+		if g.stopped || g.depth > 0 {
+			g.mu.Unlock()
+			return
+		}
+		g.timedOut.Store(true)
+		conn := g.raw
+		g.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+	})
+	return g
+}
+
+func (g *handshakeGuard) enterInteractive() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped {
+		return
+	}
+	g.depth++
+	if g.depth == 1 {
+		if g.timer != nil {
+			g.timer.Stop()
+		}
+		if g.raw != nil {
+			_ = g.raw.SetDeadline(time.Time{})
+		}
+	}
+}
+
+func (g *handshakeGuard) leaveInteractive() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.depth <= 0 {
+		return
+	}
+	g.depth--
+	if g.depth == 0 && !g.stopped {
+		if g.raw != nil {
+			_ = g.raw.SetDeadline(time.Now().Add(g.budget))
+		}
+		if g.timer != nil {
+			g.timer.Reset(g.budget)
+		}
+	}
+}
+
+func (g *handshakeGuard) stop() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.stopped = true
+	if g.timer != nil {
+		g.timer.Stop()
+	}
+	g.mu.Unlock()
+}
+
+const maxJumpDepth = 5
+
+// A forwarded SSH channel has no deadlines and Close only sends a message to
+// the jump host. Give the inner SSH transport a stream it can close locally.
+type jumpStream struct {
+	net.Conn
+	raw       net.Conn
+	closeOnce sync.Once
+}
+
+func newJumpStream(raw net.Conn) *jumpStream {
+	local, relay := net.Pipe()
+	stream := &jumpStream{Conn: local, raw: raw}
+	pump := func(dst io.Writer, src io.Reader) {
+		_, _ = io.Copy(dst, src)
+		_ = relay.Close()
+		_ = stream.Close()
+	}
+	go pump(relay, raw)
+	go pump(raw, relay)
+	return stream
+}
+
+func (c *jumpStream) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
+func (c *jumpStream) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
+
+func (c *jumpStream) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { go c.raw.Close() })
+	return err
+}
+
+func dialSSHClient(lifeCtx, dialCtx context.Context, cfg Config, cb Callbacks, parent *ssh.Client, depth int) (client *ssh.Client, ownedJumps []*ssh.Client, releaseJumps []func(), stops []func() bool, err error) {
+	if depth > maxJumpDepth {
 		return nil, nil, nil, nil, errors.New("跳板机链路过深（最多 5 级）")
 	}
 	address, err := hostAddress(cfg.Host, cfg.Port)
@@ -658,7 +810,7 @@ func dialSSHClient(lifeCtx, setup context.Context, cfg Config, cb Callbacks, par
 		jumpCB := cb
 		jumpCB.Status = nil
 		if cfg.DialJump != nil {
-			jClient, owned, rel, jErr := cfg.DialJump(setup, *cfg.Jump, jumpCB)
+			jClient, owned, rel, jErr := cfg.DialJump(dialCtx, *cfg.Jump, jumpCB)
 			if jErr != nil {
 				return nil, nil, nil, nil, fmt.Errorf("连接跳板机 %s 失败：%w", cfg.Jump.Host, jErr)
 			}
@@ -673,7 +825,7 @@ func dialSSHClient(lifeCtx, setup context.Context, cfg Config, cb Callbacks, par
 				}
 			}
 		} else {
-			jClient, deeperOwned, deeperRel, jumpStops, jErr := dialSSHClient(lifeCtx, setup, *cfg.Jump, jumpCB, nil, depth+1)
+			jClient, deeperOwned, deeperRel, jumpStops, jErr := dialSSHClient(lifeCtx, dialCtx, *cfg.Jump, jumpCB, nil, depth+1)
 			if jErr != nil {
 				return nil, nil, nil, nil, fmt.Errorf("连接跳板机 %s 失败：%w", cfg.Jump.Host, jErr)
 			}
@@ -684,24 +836,65 @@ func dialSSHClient(lifeCtx, setup context.Context, cfg Config, cb Callbacks, par
 		}
 	}
 
-	methods, release, err := loginMethods(setup, cfg, cb.Challenge)
+	// Pause/clear raw socket handshake deadlines while blocked inside interactive user prompts.
+	var guardPtr atomic.Pointer[handshakeGuard]
+	enterPrompt := func() {
+		if g := guardPtr.Load(); g != nil {
+			g.enterInteractive()
+		}
+	}
+	leavePrompt := func() {
+		if g := guardPtr.Load(); g != nil {
+			g.leaveInteractive()
+		}
+	}
+
+	var wrappedChallenge ssh.KeyboardInteractiveChallenge
+	if baseAsk := cb.challengeForHost(cfg.Host); baseAsk != nil {
+		wrappedChallenge = func(name, instruction string, questions []string, echos []bool) ([]string, error) {
+			enterPrompt()
+			defer leavePrompt()
+			return baseAsk(name, instruction, questions, echos)
+		}
+	}
+	var wrappedVerify func(address, algorithm, fingerprint string) bool
+	if cb.Verify != nil {
+		wrappedVerify = func(addr, alg, fp string) bool {
+			enterPrompt()
+			defer leavePrompt()
+			return cb.Verify(addr, alg, fp)
+		}
+	}
+	var wrappedVerifyChanged func(address, algorithm, newFingerprint, oldFingerprint string) bool
+	if cb.VerifyChanged != nil {
+		wrappedVerifyChanged = func(addr, alg, newFP, oldFP string) bool {
+			enterPrompt()
+			defer leavePrompt()
+			return cb.VerifyChanged(addr, alg, newFP, oldFP)
+		}
+	}
+
+	methods, release, err := loginMethods(dialCtx, cfg, wrappedChallenge)
 	if err != nil {
 		cleanupAll()
 		return nil, nil, nil, nil, err
 	}
 	defer release()
-	callback, err := hostVerifier(setup, cb.Verify, cb.VerifyChanged)
+	callback, err := hostVerifier(dialCtx, wrappedVerify, wrappedVerifyChanged)
 	if err != nil {
 		cleanupAll()
 		return nil, nil, nil, nil, err
 	}
 
+	dialStepCtx, dialStepCancel := context.WithTimeout(dialCtx, sshHandshakeTimeout)
+	defer dialStepCancel()
+
 	var raw net.Conn
 	if parent != nil {
 		cb.emitStatus("dial", "正在经跳板机连接目标主机...")
-		raw, err = parent.DialContext(setup, "tcp", address)
+		raw, err = parent.DialContext(dialStepCtx, "tcp", address)
 		// If a borrowed jump transport died silently (e.g. NAT timeout while idle), evict and retry once.
-		if err != nil && borrowedJump && cfg.Jump != nil && setup.Err() == nil && !isOpenChannelError(err) {
+		if err != nil && borrowedJump && cfg.Jump != nil && dialStepCtx.Err() == nil && !isOpenChannelError(err) {
 			if borrowedRelease != nil {
 				borrowedRelease()
 				if len(releaseJumps) > 0 {
@@ -713,56 +906,65 @@ func dialSSHClient(lifeCtx, setup context.Context, cfg Config, cb Callbacks, par
 			jumpCB.Status = nil
 			canRetryPool := cfg.OnJumpDead != nil && cfg.OnJumpDead(*cfg.Jump, parent)
 			if canRetryPool && cfg.DialJump != nil {
-				if jClient, owned, rel, jErr := cfg.DialJump(setup, *cfg.Jump, jumpCB); jErr == nil {
+				if jClient, owned, rel, jErr := cfg.DialJump(dialCtx, *cfg.Jump, jumpCB); jErr == nil {
 					parent = jClient
 					if owned {
 						ownedJumps = append(ownedJumps, jClient)
 					} else if rel != nil {
 						releaseJumps = append(releaseJumps, rel)
 					}
-					raw, err = parent.DialContext(setup, "tcp", address)
+					raw, err = parent.DialContext(dialStepCtx, "tcp", address)
 				}
 			} else if cfg.ParentClient == nil {
 				jumpCopy := *cfg.Jump
 				jumpCopy.ParentClient = nil
-				if jClient, deeperOwned, deeperRel, jumpStops, jErr := dialSSHClient(lifeCtx, setup, jumpCopy, jumpCB, nil, depth+1); jErr == nil {
+				if jClient, deeperOwned, deeperRel, jumpStops, jErr := dialSSHClient(lifeCtx, dialCtx, jumpCopy, jumpCB, nil, depth+1); jErr == nil {
 					ownedJumps = append(deeperOwned, jClient)
 					releaseJumps = append(releaseJumps, deeperRel...)
 					stops = append(stops, jumpStops...)
 					parent = jClient
-					raw, err = parent.DialContext(setup, "tcp", address)
+					raw, err = parent.DialContext(dialStepCtx, "tcp", address)
 				}
 			}
 		}
 		if err != nil {
 			cleanupAll()
-			if setup.Err() != nil {
-				return nil, nil, nil, nil, fmt.Errorf("通过跳板机连接 %s 超时：%w", address, setup.Err())
+			if dialStepCtx.Err() != nil {
+				return nil, nil, nil, nil, fmt.Errorf("通过跳板机连接 %s 超时：%w", address, dialStepCtx.Err())
 			}
 			return nil, nil, nil, nil, fmt.Errorf("通过跳板机连接 %s 失败：%w", address, err)
 		}
+		raw = newJumpStream(raw)
 	} else {
 		cb.emitStatus("dial", fmt.Sprintf("正在连接 %s...", address))
-		raw, err = dialTCPWithProxy(setup, address, cfg.Proxy)
+		raw, err = dialTCPWithProxy(dialStepCtx, address, cfg.Proxy)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("连接 %s 失败：%w", address, err)
 		}
 	}
 
-	stopDial := context.AfterFunc(setup, func() { raw.Close() })
-	deadline, _ := setup.Deadline()
-	_ = raw.SetDeadline(deadline)
+	stopDial := context.AfterFunc(dialCtx, func() { raw.Close() })
+	budget := sshHandshakeTimeout
+	if dl, ok := dialCtx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < budget {
+			budget = rem
+		}
+	}
+	guard := newHandshakeGuard(raw, budget)
+	guardPtr.Store(guard)
 
 	cb.emitStatus("auth", "正在校验主机指纹与身份认证...")
+	// Handshake timeouts are enforced via raw.SetDeadline + handshakeGuard (ssh.NewClientConn ignores ClientConfig.Timeout).
 	transport, channels, requests, err := ssh.NewClientConn(raw, address, &ssh.ClientConfig{
 		Config:            preferredSSHConfig(),
-		ClientVersion:     "SSH-2.0-Shell_1.5",
+		ClientVersion:     "SSH-2.0-Shell_1.6",
 		User:              user,
 		Auth:              methods,
 		HostKeyCallback:   callback,
 		HostKeyAlgorithms: preferredHostKeyAlgos,
-		Timeout:           20 * time.Second,
 	})
+	guard.stop()
+	guardPtr.Store(nil)
 	if !stopDial() {
 		if err == nil {
 			transport.Close()
@@ -770,20 +972,104 @@ func dialSSHClient(lifeCtx, setup context.Context, cfg Config, cb Callbacks, par
 			raw.Close()
 		}
 		cleanupAll()
-		if setup.Err() != nil {
-			return nil, nil, nil, nil, fmt.Errorf("SSH 握手失败：%w", setup.Err())
+		if dialCtx.Err() != nil {
+			return nil, nil, nil, nil, fmt.Errorf("SSH 握手失败：%w", dialCtx.Err())
 		}
 		return nil, nil, nil, nil, fmt.Errorf("SSH 握手失败：%w", err)
 	}
 	if err != nil {
 		raw.Close()
 		cleanupAll()
+		if guard.timedOut.Load() {
+			return nil, nil, nil, nil, fmt.Errorf("SSH 握手超时：%w", context.DeadlineExceeded)
+		}
 		return nil, nil, nil, nil, fmt.Errorf("SSH 握手失败：%w", err)
 	}
 	_ = raw.SetDeadline(time.Time{})
 	stopLife := context.AfterFunc(lifeCtx, func() { raw.Close() })
 	stops = append(stops, stopLife)
 	return ssh.NewClient(transport, channels, requests), ownedJumps, releaseJumps, stops, nil
+}
+
+// TestConnection dials the target, performs the SSH handshake and authentication, measures a clean
+// non-interactive keepalive RTT in milliseconds, and closes all transports before returning.
+func TestConnection(ctx context.Context, cfg Config, cb Callbacks) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	client, ownedJumps, releaseJumps, stops, err := dialSSHClient(ctx, ctx, unpooledConfig(cfg, 0), cb, nil, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		for _, st := range stops {
+			if st != nil {
+				st()
+			}
+		}
+		client.Close()
+		for i := len(ownedJumps) - 1; i >= 0; i-- {
+			ownedJumps[i].Close()
+		}
+		for i := len(releaseJumps) - 1; i >= 0; i-- {
+			if releaseJumps[i] != nil {
+				releaseJumps[i]()
+			}
+		}
+	}()
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer probeCancel()
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, _, pErr := client.SendRequest("keepalive@openssh.com", true, nil)
+		done <- pErr
+	}()
+	select {
+	case <-probeCtx.Done():
+		return 0, probeCtx.Err()
+	case pErr := <-done:
+		if pErr != nil {
+			return 0, pErr
+		}
+	}
+	ms := time.Since(start).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return ms, nil
+}
+
+func unpooledConfig(cfg Config, depth int) Config {
+	cfg.ParentClient = nil
+	cfg.DialJump = nil
+	cfg.OnJumpDead = nil
+	// The dialer rejects deeper chains, including cycles.
+	if cfg.Jump != nil && depth < maxJumpDepth {
+		jump := unpooledConfig(*cfg.Jump, depth+1)
+		cfg.Jump = &jump
+	}
+	return cfg
+}
+
+// The SSH library has no context-aware channel open or setup requests. Closing the
+// transport unblocks both, including opens for which no channel exists yet.
+func sshChannelSetup(ctx context.Context, client *ssh.Client) (func(error) error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	return func(err error) error {
+		stop()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}, nil
 }
 
 // DialClient establishes a standalone authenticated *ssh.Client (with ProxyJump, proxy,
@@ -795,10 +1081,8 @@ func DialClient(lifeCtx, dialCtx context.Context, cfg Config, cb Callbacks) (*ss
 	if err := dialCtx.Err(); err != nil {
 		return nil, nil, err
 	}
-	setup, cancel := context.WithTimeout(dialCtx, 45*time.Second)
-	defer cancel()
 
-	client, ownedJumps, releaseJumps, stops, err := dialSSHClient(lifeCtx, setup, cfg, cb, nil, 0)
+	client, ownedJumps, releaseJumps, stops, err := dialSSHClient(lifeCtx, dialCtx, cfg, cb, nil, 0)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -831,7 +1115,7 @@ func DialClient(lifeCtx, dialCtx context.Context, cfg Config, cb Callbacks) (*ss
 	if keepSec <= 0 {
 		keepSec = 30
 	}
-	go runClientKeepAlive(keepCtx, client, time.Duration(keepSec)*time.Second, &closed, closeFn, nil)
+	go runClientKeepAlive(keepCtx, client, time.Duration(keepSec)*time.Second, &closed, func(error) { closeFn() }, nil)
 	return client, closeFn, nil
 }
 
@@ -849,15 +1133,11 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	setup, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
 
-	t0 := time.Now()
-	client, ownedJumps, releaseJumps, stops, err := dialSSHClient(ctx, setup, cfg, cb, nil, 0)
+	client, ownedJumps, releaseJumps, stops, err := dialSSHClient(ctx, ctx, cfg, cb, nil, 0)
 	if err != nil {
 		return nil, err
 	}
-	initialRTT := time.Since(t0).Milliseconds()
 
 	keepCtx, stopKeep := context.WithCancel(ctx)
 	s := &Session{
@@ -866,12 +1146,10 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 		releaseJumps: releaseJumps,
 		ptyReady:     make(chan struct{}),
 		stops:        stops,
+		sessionCtx:   keepCtx,
 		stopKeep:     stopKeep,
+		closedCh:     make(chan struct{}),
 		tunnels:      make(map[string]*activeTunnel),
-	}
-	s.latencyMs.Store(initialRTT)
-	if cb.Latency != nil {
-		cb.Latency(initialRTT)
 	}
 
 	// Pre-warm the persistent `sh -s` exec worker concurrently with interactive PTY setup.
@@ -883,16 +1161,26 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 	}
 
 	cb.emitStatus("shell", "正在打开交互式终端...")
+	setupCtx, cancelSetup := context.WithTimeout(ctx, sshHandshakeTimeout)
+	defer cancelSetup()
+	finishSetup, err := sshChannelSetup(setupCtx, client)
+	if err != nil {
+		s.closeWithReason(err)
+		return nil, err
+	}
 	pty, err := client.NewSession()
 	if err != nil {
-		s.Close()
+		err = finishSetup(err)
+		s.closeWithReason(err)
 		return nil, fmt.Errorf("建立终端通道失败：%w", err)
 	}
 
 	var agentCleanup func()
 	if cfg.ForwardAgent {
-		if cleanup, err := setupAgentForwarding(ctx, client, pty); err == nil {
+		if cleanup, err := setupAgentForwarding(keepCtx, client, pty); err == nil {
 			agentCleanup = cleanup
+		} else {
+			cb.emitStatus("warn", fmt.Sprintf("SSH Agent 转发未启用：%v", err))
 		}
 	}
 
@@ -903,11 +1191,12 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 	pty.Stdout, pty.Stderr = out, out
 	input, err := pty.StdinPipe()
 	if err != nil {
+		err = finishSetup(err)
+		s.closeWithReason(err)
 		if agentCleanup != nil {
 			agentCleanup()
 		}
 		pty.Close()
-		s.Close()
 		return nil, err
 	}
 
@@ -917,26 +1206,41 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 		ssh.TTY_OP_ISPEED: 115200,
 		ssh.TTY_OP_OSPEED: 115200,
 	}); err != nil {
+		err = finishSetup(err)
+		s.closeWithReason(err)
 		if agentCleanup != nil {
 			agentCleanup()
 		}
 		pty.Close()
-		s.Close()
 		return nil, fmt.Errorf("远端拒绝分配交互终端：%w", err)
 	}
 	_ = pty.Setenv("COLORTERM", "truecolor")
-	if err := pty.Shell(); err != nil {
+
+	startupCmd := strings.TrimSpace(cfg.StartupCommand)
+	var startupCh <-chan []byte
+	var startupUnsub func()
+	if startupCmd != "" {
+		startupCh, startupUnsub = s.SubscribeOutput()
+	}
+
+	if err := finishSetup(pty.Shell()); err != nil {
+		s.closeWithReason(err)
+		if startupUnsub != nil {
+			startupUnsub()
+		}
 		if agentCleanup != nil {
 			agentCleanup()
 		}
 		pty.Close()
-		s.Close()
 		return nil, fmt.Errorf("启动远端 shell 失败：%w", err)
 	}
 
 	s.ptyMu.Lock()
 	if s.closed.Load() {
 		s.ptyMu.Unlock()
+		if startupUnsub != nil {
+			startupUnsub()
+		}
 		if agentCleanup != nil {
 			agentCleanup()
 		}
@@ -952,19 +1256,8 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 	s.ptyMu.Unlock()
 	s.markPTYReady()
 
-	if cmd := strings.TrimSpace(cfg.StartupCommand); cmd != "" {
-		go func() {
-			timer := time.NewTimer(180 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-keepCtx.Done():
-				return
-			case <-timer.C:
-				if !s.closed.Load() {
-					_ = s.Write([]byte(cmd + "\n"))
-				}
-			}
-		}()
+	if startupCmd != "" {
+		go s.runStartupCommand(keepCtx, startupCmd, startupCh, startupUnsub)
 	}
 
 	if cfg.KeepAliveSec > 0 {
@@ -973,11 +1266,12 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 
 	go func() {
 		err := pty.Wait()
-		explicit := s.closed.Load()
-		s.Close()
+		s.closeWithReason(err)
 		if cb.End != nil {
-			if explicit {
+			if s.userClosed.Load() {
 				err = nil
+			} else if reason := s.closeReason.Load(); reason != nil && *reason != nil {
+				err = *reason
 			} else if ctx.Err() != nil {
 				err = ctx.Err()
 			}
@@ -987,8 +1281,76 @@ func Connect(ctx context.Context, cfg Config, cb Callbacks) (*Session, error) {
 	return s, nil
 }
 
+func (s *Session) runStartupCommand(ctx context.Context, cmd string, ch <-chan []byte, unsub func()) {
+	defer func() {
+		if unsub != nil {
+			unsub()
+		}
+	}()
+	maxWait := startupMaxWait
+	if maxWait <= 0 {
+		maxWait = 1800 * time.Millisecond
+	}
+	quietWait := startupQuietSettle
+	if quietWait <= 0 {
+		quietWait = 250 * time.Millisecond
+	}
+
+	maxTimer := time.NewTimer(maxWait)
+	defer maxTimer.Stop()
+
+	var quietTimer *time.Timer
+	var quietC <-chan time.Time
+	stopQuiet := func() {
+		if quietTimer != nil {
+			if !quietTimer.Stop() {
+				select {
+				case <-quietTimer.C:
+				default:
+				}
+			}
+			quietTimer = nil
+			quietC = nil
+		}
+	}
+	defer stopQuiet()
+
+	armQuiet := func() {
+		stopQuiet()
+		quietTimer = time.NewTimer(quietWait)
+		quietC = quietTimer.C
+	}
+
+	if s.hasRingOutput() {
+		armQuiet()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.closedCh:
+			return
+		case chunk := <-ch:
+			if len(chunk) > 0 {
+				armQuiet()
+			}
+		case <-quietC:
+			if !s.closed.Load() {
+				_ = s.Write([]byte(cmd + "\n"))
+			}
+			return
+		case <-maxTimer.C:
+			if !s.closed.Load() {
+				_ = s.Write([]byte(cmd + "\n"))
+			}
+			return
+		}
+	}
+}
+
 func (s *Session) keepAliveLoop(ctx context.Context, interval time.Duration, onLatency func(int64)) {
-	runClientKeepAlive(ctx, s.client, interval, &s.closed, s.Close, func(ms int64) {
+	runClientKeepAlive(ctx, s.client, interval, &s.closed, s.closeWithReason, func(ms int64) {
 		s.latencyMs.Store(ms)
 		if onLatency != nil {
 			onLatency(ms)
@@ -996,73 +1358,115 @@ func (s *Session) keepAliveLoop(ctx context.Context, interval time.Duration, onL
 	})
 }
 
-func runClientKeepAlive(ctx context.Context, client *ssh.Client, interval time.Duration, closed *atomic.Bool, onDead func(), onLatency func(int64)) {
+func runClientKeepAlive(ctx context.Context, client *ssh.Client, interval time.Duration, closed *atomic.Bool, onDead func(error), onLatency func(int64)) {
 	if interval < 5*time.Second {
 		interval = 5 * time.Second
 	}
+	runKeepAliveLoop(ctx, interval, 10*time.Second, closed, func() error {
+		_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+		return err
+	}, onDead, onLatency)
+}
+
+func runKeepAliveLoop(
+	ctx context.Context,
+	interval, probeTimeout time.Duration,
+	closed *atomic.Bool,
+	sendProbe func() error,
+	onDead func(error),
+	onLatency func(int64),
+) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	probeTimer := time.NewTimer(10 * time.Second)
-	if !probeTimer.Stop() {
-		select {
-		case <-probeTimer.C:
-		default:
+
+	var probeTimer *time.Timer
+	var probeTimerC <-chan time.Time
+	stopProbeTimer := func() {
+		if probeTimer != nil {
+			if !probeTimer.Stop() {
+				select {
+				case <-probeTimer.C:
+				default:
+				}
+			}
+			probeTimer = nil
+			probeTimerC = nil
 		}
 	}
-	defer probeTimer.Stop()
+	defer stopProbeTimer()
+
+	resetProbeTimer := func(d time.Duration) {
+		stopProbeTimer()
+		probeTimer = time.NewTimer(d)
+		probeTimerC = probeTimer.C
+	}
+
+	var probeCh chan error
+	var probeStart time.Time
 	missed := 0
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case err := <-probeCh:
+			stopProbeTimer()
+			probeCh = nil
+			if closed.Load() {
+				return
+			}
+			if err != nil {
+				if isFatalTransportErr(err) {
+					onDead(err)
+					return
+				}
+				missed++
+				if missed >= 3 {
+					onDead(err)
+					return
+				}
+			} else {
+				missed = 0
+				ms := time.Since(probeStart).Milliseconds()
+				if ms < 1 {
+					ms = 1
+				}
+				if onLatency != nil {
+					onLatency(ms)
+				}
+			}
+		case <-probeTimerC:
+			probeTimerC = nil
+			if closed.Load() {
+				return
+			}
+			missed++
+			if missed >= 2 {
+				onDead(ErrKeepAliveTimeout)
+				return
+			}
 		case <-ticker.C:
 			if closed.Load() {
 				return
 			}
-			start := time.Now()
-			done := make(chan error, 1)
-			go func() {
-				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-				done <- err
-			}()
-			probeTimer.Reset(10 * time.Second)
-			select {
-			case <-ctx.Done():
-				return
-			case err := <-done:
-				if !probeTimer.Stop() {
-					select {
-					case <-probeTimer.C:
-					default:
-					}
-				}
-				if err != nil {
-					if isFatalTransportErr(err) {
-						onDead()
-						return
-					}
+			// Maintain at most ONE in-flight SendRequest across ticks to prevent globalSentMu/goroutine pileup.
+			if probeCh != nil {
+				if probeTimerC == nil {
 					missed++
-					if missed >= 3 {
-						onDead()
+					if missed >= 2 {
+						onDead(ErrKeepAliveTimeout)
 						return
 					}
-				} else {
-					missed = 0
-					ms := time.Since(start).Milliseconds()
-					if ms < 1 {
-						ms = 1
-					}
-					if onLatency != nil {
-						onLatency(ms)
-					}
 				}
-			case <-probeTimer.C:
-				missed++
-				if missed >= 2 {
-					onDead()
-					return
-				}
+				continue
 			}
+			probeStart = time.Now()
+			ch := make(chan error, 1)
+			probeCh = ch
+			go func() {
+				ch <- sendProbe()
+			}()
+			resetProbeTimer(probeTimeout)
 		}
 	}
 }
@@ -1110,7 +1514,7 @@ func (s *Session) Probe(ctx context.Context) (int64, error) {
 	case err := <-done:
 		if err != nil {
 			if isFatalTransportErr(err) {
-				s.Close()
+				s.closeWithReason(err)
 			}
 			return 0, err
 		}
@@ -1194,9 +1598,13 @@ func (s *Session) runWarmExecWorker(done chan struct{}) {
 	if s.closed.Load() || s.noPersistentExec.Load() || (s.execWorker != nil && !s.execWorker.isClosed()) {
 		return
 	}
-	w, err := startExecWorker(s.client)
+	warmCtx := s.sessionCtx
+	if warmCtx == nil {
+		warmCtx = context.Background()
+	}
+	w, err := startExecWorker(warmCtx, s.client)
 	if err != nil {
-		if !s.closed.Load() {
+		if !s.closed.Load() && warmCtx.Err() == nil {
 			s.noPersistentExec.Store(true)
 		}
 		return
@@ -1228,6 +1636,9 @@ func (s *Session) LatencyMs() int64 {
 // Exec runs a short non-interactive command over a separate multiplexed channel on the same SSH connection.
 func (s *Session) Exec(ctx context.Context, command string, maxBytes int64) (string, error) {
 	res, err := s.ExecDetailed(ctx, command, maxBytes)
+	if err == nil && res.ExitCode != 0 {
+		return res.Stdout, &ExitStatusError{Code: res.ExitCode, Stderr: res.Stderr}
+	}
 	return res.Stdout, err
 }
 
@@ -1237,39 +1648,41 @@ func (s *Session) Exec(ctx context.Context, command string, maxBytes int64) (str
 // fresh SSH channel for concurrent calls or non-POSIX remotes.
 func (s *Session) ExecDetailed(ctx context.Context, command string, maxBytes int64) (ExecResult, error) {
 	if s.closed.Load() {
-		return ExecResult{}, net.ErrClosed
+		return ExecResult{ExitCode: -1}, net.ErrClosed
 	}
 	if !s.noPersistentExec.Load() {
 		s.waitWarmInFlight(ctx)
 		if err := ctx.Err(); err != nil {
-			return ExecResult{}, err
+			return ExecResult{ExitCode: -1}, err
 		}
 		if s.closed.Load() {
-			return ExecResult{}, net.ErrClosed
+			return ExecResult{ExitCode: -1}, net.ErrClosed
 		}
 	}
 	if !s.noPersistentExec.Load() && s.execWorkerMu.TryLock() {
 		defer s.execWorkerMu.Unlock()
 		if s.execWorker == nil || s.execWorker.isClosed() {
-			w, err := startExecWorker(s.client)
+			w, err := startExecWorker(ctx, s.client)
 			if err != nil {
-				if !s.closed.Load() {
+				if !s.closed.Load() && ctx.Err() == nil {
 					s.noPersistentExec.Store(true)
+				}
+				if ctx.Err() != nil {
+					return ExecResult{ExitCode: -1}, ctx.Err()
 				}
 				return s.execOneShot(ctx, command, maxBytes)
 			}
 			s.execWorker = w
 		}
-		res, err := s.execWorker.run(ctx, command, maxBytes)
+		res, dispatched, err := s.execWorker.run(ctx, command, maxBytes)
 		if err == nil {
 			return res, nil
 		}
-		// If the worker died unexpectedly (e.g. restricted/non-POSIX shell) and context wasn't canceled,
-		// mark persistent mode unavailable and retry once over standard exec channel.
-		if ctx.Err() == nil && !s.closed.Load() {
-			s.execWorker.close()
-			s.execWorker = nil
-			s.noPersistentExec.Store(true)
+		// Always tear down a broken worker so the next call spawns a fresh one,
+		// but NEVER re-execute via execOneShot once the command was written to stdin.
+		s.execWorker.close()
+		s.execWorker = nil
+		if !dispatched && ctx.Err() == nil && !s.closed.Load() {
 			return s.execOneShot(ctx, command, maxBytes)
 		}
 		return res, err
@@ -1333,12 +1746,50 @@ func (s *Session) Resize(cols, rows int) error {
 }
 
 func (s *Session) Close() {
-	if !s.closed.CompareAndSwap(false, true) {
+	if s == nil {
 		return
+	}
+	s.closeMu.Lock()
+	if s.closed.Load() {
+		s.closeMu.Unlock()
+		return
+	}
+	s.userClosed.Store(true)
+	s.closed.Store(true)
+	s.closeMu.Unlock()
+	s.closeInternal()
+}
+
+func (s *Session) closeWithReason(err error) {
+	if s == nil {
+		return
+	}
+	s.closeMu.Lock()
+	if err != nil && !s.userClosed.Load() {
+		e := err
+		s.closeReason.CompareAndSwap(nil, &e)
+	}
+	if s.closed.Load() {
+		s.closeMu.Unlock()
+		return
+	}
+	s.closed.Store(true)
+	s.closeMu.Unlock()
+	s.closeInternal()
+}
+
+func (s *Session) closeInternal() {
+	if s.closedCh != nil {
+		s.closedOnce.Do(func() { close(s.closedCh) })
 	}
 	s.markPTYReady()
 	if s.stopKeep != nil {
 		s.stopKeep()
+	}
+	// Closing the transport also releases remote forwards and unblocks any
+	// pending global request before reverse tunnel listeners try to close.
+	if s.client != nil {
+		s.client.Close()
 	}
 	if s.execWorkerMu.TryLock() {
 		if s.execWorker != nil {
@@ -1364,9 +1815,6 @@ func (s *Session) Close() {
 	}
 	if pty != nil {
 		pty.Close()
-	}
-	if s.client != nil {
-		s.client.Close()
 	}
 	for i := len(s.jumpClients) - 1; i >= 0; i-- {
 		s.jumpClients[i].Close()

@@ -297,15 +297,25 @@ func (a *App) DeleteRemoteBatch(id string, paths []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	ctx := a.baseContext()
 	deleted := 0
 	var firstErr error
 	for _, target := range paths {
 		if target == "" {
 			continue
 		}
-		if delErr := s.Delete(target); delErr != nil {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		if delErr := s.DeleteContext(ctx, target); delErr != nil {
 			if firstErr == nil {
 				firstErr = delErr
+			}
+			if errors.Is(delErr, context.Canceled) || errors.Is(delErr, context.DeadlineExceeded) {
+				break
 			}
 			continue
 		}

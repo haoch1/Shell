@@ -49,7 +49,7 @@ Host *.ignored
 	if len(hosts) != 2 {
 		t.Fatalf("expected 2 concrete hosts, got %d: %+v", len(hosts), hosts)
 	}
-	if hosts[0].Alias != "bastion" || hosts[0].Port != 2222 || hosts[0].User != "ops" || hosts[0].KeepAliveSec != 45 {
+	if hosts[0].Alias != "bastion" || hosts[0].Port != 2222 || hosts[0].User != "defaultuser" || hosts[0].KeepAliveSec != 45 {
 		t.Fatalf("unexpected bastion entry: %+v", hosts[0])
 	}
 	if hosts[1].Alias != "prod-web" || hosts[1].ProxyJump != "bastion" || !hosts[1].ForwardAgent || hosts[1].User != "defaultuser" {

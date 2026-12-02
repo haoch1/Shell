@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Microsoft/go-winio"
@@ -15,18 +16,26 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func dialAgentPipe(ctx context.Context) (io.ReadWriteCloser, error) {
+func agentPipeEndpoint() string {
+	endpoint := strings.TrimSpace(os.Getenv("SSH_AUTH_SOCK"))
+	if !strings.HasPrefix(strings.ToLower(endpoint), `\\.\pipe\`) {
+		endpoint = `\\.\pipe\openssh-ssh-agent`
+	}
+	return endpoint
+}
+
+func dialAgentPipeEndpoint(ctx context.Context, endpoint string) (io.ReadWriteCloser, error) {
 	dial, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	endpoint := os.Getenv("SSH_AUTH_SOCK")
-	if !strings.HasPrefix(strings.ToLower(endpoint), "\\\\.\\pipe\\") {
-		endpoint = "\\\\.\\pipe\\openssh-ssh-agent"
-	}
 	pipe, err := winio.DialPipeContext(dial, endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("无法访问 Windows ssh-agent，请检查代理服务或改用私钥：%w", err)
 	}
 	return pipe, nil
+}
+
+func dialAgentPipe(ctx context.Context) (io.ReadWriteCloser, error) {
+	return dialAgentPipeEndpoint(ctx, agentPipeEndpoint())
 }
 
 func agentMethod(ctx context.Context) (ssh.AuthMethod, func(), error) {
@@ -41,21 +50,133 @@ func agentMethod(ctx context.Context) (ssh.AuthMethod, func(), error) {
 	}, nil
 }
 
+// forwardWindowsAgentPipe registers an `auth-agent@openssh.com` handler on client that dials
+// a fresh Windows named pipe for each forwarded agent channel and relays raw bytes bidirectionally.
+// This avoids holding an idle long-lived pipe and survives ssh-agent / 1Password / KeePassXC restarts.
+func forwardWindowsAgentPipe(ctx context.Context, client *ssh.Client, endpoint string) (func(), error) {
+	channels := client.HandleChannelOpen("auth-agent@openssh.com")
+	if channels == nil {
+		return nil, errors.New("SSH Agent 转发处理器已注册")
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fwdCtx, cancel := context.WithCancel(ctx)
+
+	var (
+		mu      sync.Mutex
+		closed  bool
+		closers = make(map[io.Closer]struct{})
+		once    sync.Once
+	)
+	track := func(c io.Closer) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if closed {
+			_ = c.Close()
+			return false
+		}
+		closers[c] = struct{}{}
+		return true
+	}
+	untrack := func(c io.Closer) {
+		mu.Lock()
+		delete(closers, c)
+		mu.Unlock()
+	}
+	cleanup := func() {
+		once.Do(func() {
+			cancel()
+			mu.Lock()
+			closed = true
+			for c := range closers {
+				_ = c.Close()
+			}
+			clear(closers)
+			mu.Unlock()
+		})
+	}
+
+	go func() {
+		for {
+			select {
+			case <-fwdCtx.Done():
+				return
+			case newChan, ok := <-channels:
+				if !ok {
+					return
+				}
+				go func(nc ssh.NewChannel) {
+					if fwdCtx.Err() != nil {
+						_ = nc.Reject(ssh.Prohibited, "agent forwarding closed")
+						return
+					}
+					pipe, err := dialAgentPipeEndpoint(fwdCtx, endpoint)
+					if err != nil {
+						_ = nc.Reject(ssh.ConnectionFailed, "local ssh-agent unavailable")
+						return
+					}
+					ch, reqs, err := nc.Accept()
+					if err != nil {
+						_ = pipe.Close()
+						return
+					}
+					go ssh.DiscardRequests(reqs)
+
+					if !track(pipe) || !track(ch) {
+						untrack(pipe)
+						untrack(ch)
+						_ = pipe.Close()
+						_ = ch.Close()
+						return
+					}
+					defer func() {
+						untrack(pipe)
+						untrack(ch)
+						_ = pipe.Close()
+						_ = ch.Close()
+					}()
+
+					var wg sync.WaitGroup
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(pipe, ch)
+						_ = pipe.Close()
+					}()
+					go func() {
+						defer wg.Done()
+						_, _ = io.Copy(ch, pipe)
+						_ = ch.CloseWrite()
+					}()
+					wg.Wait()
+				}(newChan)
+			}
+		}
+	}()
+
+	return cleanup, nil
+}
+
 func setupAgentForwarding(ctx context.Context, client *ssh.Client, pty *ssh.Session) (func(), error) {
-	pipe, err := dialAgentPipe(ctx)
+	endpoint := agentPipeEndpoint()
+	// Verify local agent pipe reachability immediately without retaining an idle pipe handle.
+	probe, err := dialAgentPipeEndpoint(ctx, endpoint)
 	if err != nil {
 		return nil, err
 	}
-	ag := agent.NewClient(pipe)
-	if err := agent.ForwardToAgent(client, ag); err != nil {
-		pipe.Close()
+	_ = probe.Close()
+
+	cleanup, err := forwardWindowsAgentPipe(ctx, client, endpoint)
+	if err != nil {
 		return nil, err
 	}
 	if err := agent.RequestAgentForwarding(pty); err != nil {
-		pipe.Close()
+		cleanup()
 		return nil, err
 	}
-	return func() { pipe.Close() }, nil
+	return cleanup, nil
 }
 
 func lockPins(ctx context.Context, path string) (func(), error) {
@@ -116,13 +237,8 @@ func publishDownloadMode(temp, dest string, overwrite bool) error {
 	if overwrite {
 		flags |= windows.MOVEFILE_REPLACE_EXISTING
 	}
-	return windows.MoveFileEx(oldName, newName, flags)
-}
-
-func replaceFileAtomic(temp, dest string) error {
-	var err error
 	for attempt := 0; attempt < 6; attempt++ {
-		err = publishDownloadMode(temp, dest, true)
+		err = windows.MoveFileEx(oldName, newName, flags)
 		if err == nil {
 			return nil
 		}
@@ -132,4 +248,8 @@ func replaceFileAtomic(temp, dest string) error {
 		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
 	}
 	return err
+}
+
+func replaceFileAtomic(temp, dest string) error {
+	return publishDownloadMode(temp, dest, true)
 }

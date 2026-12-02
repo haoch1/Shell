@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -273,6 +274,7 @@ func (a *App) DiscoverLocalSSHConfigImport() (local.ImportPreviewResult, error) 
 			ProxyJump:    e.ProxyJump,
 			ForwardAgent: e.ForwardAgent,
 			KeepAliveSec: e.KeepAliveSec,
+			Tunnels:      e.Tunnels,
 			SourceFormat: "OpenSSH",
 			AlreadySaved: e.AlreadySaved,
 		})
@@ -296,6 +298,164 @@ func (a *App) CommitImportedHosts(entries []local.ImportedHost, overrideGroup st
 		}
 	}
 	return out, nil
+}
+
+func isShellWrapperProgram(prog string) bool {
+	switch strings.ToLower(strings.TrimSpace(prog)) {
+	case "sh", "bash", "zsh", "dash", "ash", "ksh", "csh", "tcsh", "fish",
+		"eval", "exec", "source", ".", "xargs",
+		"python", "python3", "perl", "ruby", "node", "php",
+		"cmd", "cmd.exe", "powershell", "pwsh",
+		"su", "sudo", "doas":
+		return true
+	default:
+		return false
+	}
+}
+
+// Remember only the exact command and caller. For a PTY, command is the bytes
+// sent to the terminal, including the Enter keystroke when requested.
+func sessionApprovalCacheKey(sessionID, toolKind, source, clientName, command string, eval security.Evaluation) string {
+	if sessionID == "" || toolKind == "" || command == "" || eval.Risk == "danger" || len(eval.Segments) == 0 {
+		return ""
+	}
+	hasCaution := false
+	for _, seg := range eval.Segments {
+		if seg.Risk == "danger" || seg.Wrapped || seg.HasRedir {
+			return ""
+		}
+		prog := strings.ToLower(strings.TrimSpace(seg.Program))
+		if isShellWrapperProgram(prog) {
+			return ""
+		}
+		if seg.Risk != "safe" {
+			if prog == "" || prog == "find" || prog == "awk" || prog == "gawk" {
+				return ""
+			}
+			hasCaution = true
+		}
+	}
+	if !hasCaution {
+		return ""
+	}
+	return sessionID + "|" + toolKind + "|" + strconv.Quote(source) + "|" + strconv.Quote(clientName) + "|" + command
+}
+
+func sftpApprovalCacheKey(sessionID, canonicalPath string, write bool) string {
+	if write {
+		return sessionID + "|sftp-write|" + canonicalPath
+	}
+	return sessionID + "|sftp-read|" + canonicalPath
+}
+
+func splitRawRemoteParent(rawPath string) (dir string, base string, ok bool) {
+	if rawPath == "" || strings.HasSuffix(rawPath, "/") || strings.ContainsRune(rawPath, 0) {
+		return "", "", false
+	}
+	if idx := strings.LastIndexByte(rawPath, '/'); idx >= 0 {
+		dir = strings.TrimRight(rawPath[:idx], "/")
+		if dir == "" {
+			dir = "/"
+		}
+		base = rawPath[idx+1:]
+	} else {
+		dir = "."
+		base = rawPath
+	}
+	if base == "" || base == "." || base == ".." {
+		return "", "", false
+	}
+	return dir, base, true
+}
+
+func mergePathEvaluations(a, b security.Evaluation) security.Evaluation {
+	if b.Decision == security.DecisionDeny {
+		return b
+	}
+	if a.Decision == security.DecisionDeny {
+		return a
+	}
+	if b.Decision == security.DecisionAsk {
+		return b
+	}
+	return a
+}
+
+// evaluateRemoteSFTPPath evaluates both the raw path and its canonical remote path (resolved via
+// SFTP RealPath) against DeniedPaths so relative paths (.ssh/id_rsa) and symlink escapes
+// (/tmp/x -> /etc/shadow, /tmp/linkdir/authorized_keys) are strictly blocked before approval/IO.
+func evaluateRemoteSFTPPath(rawPath string, write bool, cfg security.PolicyConfig, hostAccess string, realPath func(string) (string, error)) (security.Evaluation, string, error) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" || strings.ContainsRune(rawPath, 0) {
+		return security.Evaluation{}, "", errors.New("请输入有效的远端文件路径")
+	}
+	rawEval := security.EvaluatePath(rawPath, write, cfg, hostAccess)
+	if rawEval.Decision == security.DecisionDeny {
+		return rawEval, rawPath, nil
+	}
+	if realPath == nil {
+		return security.Evaluation{}, "", errors.New("无法解析远端规范路径")
+	}
+
+	if !write {
+		canonical, err := realPath(rawPath)
+		if err != nil {
+			return security.Evaluation{}, "", err
+		}
+		if !path.IsAbs(canonical) {
+			return security.Evaluation{}, "", errors.New("远端未返回绝对规范路径")
+		}
+		canonEval := security.EvaluatePath(canonical, false, cfg, hostAccess)
+		if canonEval.Decision == security.DecisionDeny {
+			return canonEval, canonical, nil
+		}
+		return mergePathEvaluations(rawEval, canonEval), canonical, nil
+	}
+
+	// Resolve parent directory without lexically collapsing ".." before remote symlinks.
+	dirPart, baseName, ok := splitRawRemoteParent(rawPath)
+	if !ok {
+		return security.Evaluation{}, "", errors.New("请输入有效的远端文件路径")
+	}
+	canonDir, err := realPath(dirPart)
+	if err != nil {
+		return security.Evaluation{}, "", fmt.Errorf("无法解析目标目录路径：%w", err)
+	}
+	if !path.IsAbs(canonDir) {
+		return security.Evaluation{}, "", errors.New("远端未返回绝对规范目录")
+	}
+	canonical := path.Join(canonDir, baseName)
+	canonEval := security.EvaluatePath(canonical, true, cfg, hostAccess)
+	if canonEval.Decision == security.DecisionDeny {
+		return canonEval, canonical, nil
+	}
+	// If the target already exists as a symlink, also evaluate its resolved target so policy denies before prompting.
+	resolvedLeaf, leafErr := realPath(canonical)
+	if errors.Is(leafErr, os.ErrNotExist) {
+		return mergePathEvaluations(rawEval, canonEval), canonical, nil
+	}
+	if leafErr != nil {
+		return security.Evaluation{}, "", leafErr
+	}
+	if !path.IsAbs(resolvedLeaf) {
+		return security.Evaluation{}, "", errors.New("远端未返回绝对规范路径")
+	}
+	leafEval := security.EvaluatePath(resolvedLeaf, true, cfg, hostAccess)
+	return mergePathEvaluations(mergePathEvaluations(rawEval, canonEval), leafEval), resolvedLeaf, nil
+}
+
+func recheckRemoteSFTPPath(rawPath, canonicalPath string, write bool, cfg security.PolicyConfig, hostAccess string, realPath func(string) (string, error)) error {
+	eval, resolved, err := evaluateRemoteSFTPPath(rawPath, write, cfg, hostAccess, realPath)
+	if err != nil {
+		return err
+	}
+	if eval.Decision == security.DecisionDeny {
+		return errors.New(eval.Reason)
+	}
+	if resolved != canonicalPath {
+		return errors.New("远端文件路径已变更，请重新发起请求")
+	}
+	return nil
 }
 
 // --- Interactive Approval Gate ---
@@ -339,19 +499,21 @@ func (a *App) requestApproval(ctx context.Context, source, clientName, host, ses
 
 	// Bring window forward if user approval is required so the prompt isn't missed in tray.
 	a.ShowMainWindow()
-	runtime.EventsEmit(a.ctx, "agent:approval", map[string]any{
-		"id":                 reqID,
-		"source":             source,
-		"clientName":         clientName,
-		"host":               host,
-		"sessionId":          sessionID,
-		"tool":               tool,
-		"summary":            summary,
-		"risk":               eval.Risk,
-		"reason":             eval.Reason,
-		"segments":           eval.Segments,
-		"canRememberSession": eval.Risk != "danger" && cacheKey != "",
-	})
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "agent:approval", map[string]any{
+			"id":                 reqID,
+			"source":             source,
+			"clientName":         clientName,
+			"host":               host,
+			"sessionId":          sessionID,
+			"tool":               tool,
+			"summary":            summary,
+			"risk":               eval.Risk,
+			"reason":             eval.Reason,
+			"segments":           eval.Segments,
+			"canRememberSession": eval.Risk != "danger" && cacheKey != "",
+		})
+	}
 
 	timer := time.NewTimer(120 * time.Second)
 	defer timer.Stop()
@@ -619,15 +781,48 @@ func mirrorCommandResult(stdout, stderr string, exitCode int, durationMs int64, 
 const defaultJumpIdleTimeout = 10 * time.Minute
 
 type pooledJump struct {
-	key       string
-	profileID string
-	client    *ssh.Client
-	closeFn   func()
-	refCount  int
-	retired   bool
-	closed    bool
-	idleTimer *time.Timer
-	lastUsed  time.Time
+	key             string
+	profileID       string
+	chainProfileIDs []string
+	client          *ssh.Client
+	closeFn         func()
+	refCount        int
+	retired         bool
+	closed          bool
+	idleTimer       *time.Timer
+	lastUsed        time.Time
+}
+
+func collectJumpChainProfileIDs(cfg remote.Config) []string {
+	var ids []string
+	seen := make(map[string]struct{}, 4)
+	for cur, depth := &cfg, 0; cur != nil && depth < 16; cur, depth = cur.Jump, depth+1 {
+		id := strings.TrimSpace(cur.ProfileID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (e *pooledJump) containsProfile(profileID string) bool {
+	if profileID == "" {
+		return true
+	}
+	if e.profileID == profileID {
+		return true
+	}
+	for _, id := range e.chainProfileIDs {
+		if id == profileID {
+			return true
+		}
+	}
+	return false
 }
 
 type jumpDialAttempt struct {
@@ -844,6 +1039,11 @@ func jumpTargetKey(cfg remote.Config) string {
 	b.WriteString(strconv.Itoa(cfg.Proxy.Port))
 	b.WriteByte('|')
 	b.WriteString(cfg.Proxy.User)
+	if cfg.Proxy.Password != "" {
+		sum := sha256.Sum256([]byte(cfg.Proxy.Password))
+		b.WriteByte('|')
+		b.WriteString(hex.EncodeToString(sum[:8]))
+	}
 	if cfg.Jump != nil {
 		b.WriteString("->")
 		b.WriteString(jumpTargetKey(*cfg.Jump))
@@ -1025,7 +1225,7 @@ func (a *App) retirePooledJumpsByProfile(profileID string) {
 	var toClose []func()
 	a.jumpMu.Lock()
 	for k, e := range a.jumpPool {
-		if profileID == "" || e.profileID == profileID {
+		if e.containsProfile(profileID) {
 			delete(a.jumpPool, k)
 			e.retired = true
 			if e.idleTimer != nil {
@@ -1071,16 +1271,16 @@ func (a *App) closeAllPooledJumps() {
 	}
 }
 
-func (a *App) dialNewPooledJump(ctx context.Context, key string, jumpCfg remote.Config, cb remote.Callbacks) (*pooledJump, error) {
+func (a *App) loadJumpCredential(jumpCfg *remote.Config) error {
 	if jumpCfg.ProfileID != "" && (jumpCfg.Auth == "password" || jumpCfg.Auth == "key") && jumpCfg.Password == "" && jumpCfg.Passphrase == "" {
 		jp, ok, err := a.getCachedProfileByID(jumpCfg.ProfileID)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if ok {
 			sec, err := local.LoadSecret(jp)
 			if err != nil {
-				return nil, fmt.Errorf("读取跳板机凭据失败：%w", err)
+				return fmt.Errorf("读取跳板机凭据失败：%w", err)
 			}
 			if jumpCfg.Auth == "key" {
 				jumpCfg.Passphrase = sec
@@ -1088,6 +1288,13 @@ func (a *App) dialNewPooledJump(ctx context.Context, key string, jumpCfg remote.
 				jumpCfg.Password = sec
 			}
 		}
+	}
+	return nil
+}
+
+func (a *App) dialNewPooledJump(ctx context.Context, key string, jumpCfg remote.Config, cb remote.Callbacks) (*pooledJump, error) {
+	if err := a.loadJumpCredential(&jumpCfg); err != nil {
+		return nil, err
 	}
 	jumpCfg.DialJump = a.dialJumpClient
 	jumpCfg.OnJumpDead = a.evictDeadJumpClient
@@ -1108,11 +1315,12 @@ func (a *App) dialNewPooledJump(ctx context.Context, key string, jumpCfg remote.
 		}
 	}
 	return &pooledJump{
-		key:       key,
-		profileID: jumpCfg.ProfileID,
-		client:    client,
-		closeFn:   closeFn,
-		lastUsed:  time.Now(),
+		key:             key,
+		profileID:       jumpCfg.ProfileID,
+		chainProfileIDs: collectJumpChainProfileIDs(jumpCfg),
+		client:          client,
+		closeFn:         closeFn,
+		lastUsed:        time.Now(),
 	}, nil
 }
 
@@ -1237,7 +1445,8 @@ func sameSessionTarget(p, q local.Profile) bool {
 	return p.ID != "" && p.ID == q.ID && strings.EqualFold(p.Host, q.Host) && p.Port == q.Port &&
 		p.User == q.User && p.Auth == q.Auth && p.KeyPath == q.KeyPath && p.JumpHostID == q.JumpHostID &&
 		p.ProxyType == q.ProxyType && p.ProxyHost == q.ProxyHost && p.ProxyPort == q.ProxyPort &&
-		p.ProxyUser == q.ProxyUser && p.ForwardAgent == q.ForwardAgent && p.AgentAccess == q.AgentAccess &&
+		p.ProxyUser == q.ProxyUser && p.HasProxyPassword == q.HasProxyPassword &&
+		p.ForwardAgent == q.ForwardAgent && p.AgentAccess == q.AgentAccess &&
 		p.StartupCommand == q.StartupCommand
 }
 
@@ -1290,11 +1499,7 @@ func (a *App) dialHeadlessProfile(ctx context.Context, p local.Profile) (string,
 	_, _ = rand.Read(b[:])
 	sid := "mcp-" + hex.EncodeToString(b[:])
 
-	baseCtx := a.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	sessCtx, cancel := context.WithCancel(baseCtx)
+	sessCtx, cancel := context.WithCancel(a.baseContext())
 	if err := ctx.Err(); err != nil {
 		cancel()
 		return "", nil, err
@@ -1329,12 +1534,29 @@ func (a *App) dialHeadlessProfile(ctx context.Context, p local.Profile) (string,
 			a.ShowMainWindow()
 			return a.confirm(sessCtx, sid, host, algorithm, fingerprint)
 		},
+		VerifyChanged: func(host, algorithm, newFingerprint, oldFingerprint string) bool {
+			if a.ctx == nil {
+				return false
+			}
+			a.ShowMainWindow()
+			return a.confirmChanged(sessCtx, sid, host, algorithm, newFingerprint, oldFingerprint)
+		},
 		Challenge: func(user, instruction string, questions []string, echo []bool) ([]string, error) {
 			if a.ctx == nil {
 				return nil, errors.New("后台静默模式无法完成交互式 2FA 认证")
 			}
 			a.ShowMainWindow()
 			return a.challenge(sessCtx, sid, p.Host, user, instruction, questions, echo)
+		},
+		ChallengeWithHost: func(host, user, instruction string, questions []string, echo []bool) ([]string, error) {
+			if a.ctx == nil {
+				return nil, errors.New("后台静默模式无法完成交互式 2FA 认证")
+			}
+			if strings.TrimSpace(host) == "" {
+				host = p.Host
+			}
+			a.ShowMainWindow()
+			return a.challenge(sessCtx, sid, host, user, instruction, questions, echo)
 		},
 		End: func(error) {
 			cancel()
@@ -1752,10 +1974,7 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 				}
 				decLabel := "auto-allow"
 				if eval.Decision == security.DecisionAsk {
-					sig := ""
-					if len(eval.Segments) > 0 {
-						sig = reqSID + "|exec|" + eval.Segments[0].Program
-					}
+					sig := sessionApprovalCacheKey(reqSID, "exec", source, clientName, cmd, eval)
 					approvalStart := time.Now()
 					d, approved := a.requestApproval(ctx, source, clientName, localEntry.profile.Name, reqSID, toolName, cmd, eval, sig)
 					audit.Phases.ApprovalMs = elapsedMs(approvalStart)
@@ -1846,10 +2065,7 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		}
 		decLabel := "auto-allow"
 		if eval.Decision == security.DecisionAsk {
-			sig := ""
-			if len(eval.Segments) > 0 {
-				sig = sid + "|exec|" + eval.Segments[0].Program
-			}
+			sig := sessionApprovalCacheKey(sid, "exec", source, clientName, cmd, eval)
 			approvalStart := time.Now()
 			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, cmd, eval, sig)
 			audit.Phases.ApprovalMs = elapsedMs(approvalStart)
@@ -1976,17 +2192,18 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 				if eval.Decision == security.DecisionDeny {
 					return finish(agentbridge.ToolCallOutcome{Text: "策略已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
 				}
+				payload := cmd
+				if enter {
+					payload = strings.TrimRight(payload, "\r\n") + "\r"
+				}
 				decLabel := "auto-allow"
 				if eval.Decision == security.DecisionAsk {
-					d, approved := a.requestApproval(ctx, source, clientName, localEntry.profile.Name, reqSID, toolName, cmd, eval, reqSID+"|pty|"+toolName)
+					sig := sessionApprovalCacheKey(reqSID, "pty", source, clientName, payload, eval)
+					d, approved := a.requestApproval(ctx, source, clientName, localEntry.profile.Name, reqSID, toolName, cmd, eval, sig)
 					decLabel = d
 					if !approved {
 						return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝发送到终端", IsError: true, Risk: eval.Risk, Decision: decLabel})
 					}
-				}
-				payload := cmd
-				if enter {
-					payload = strings.TrimRight(payload, "\r\n") + "\r"
 				}
 				if err := localEntry.localPTY.Write([]byte(payload)); err != nil {
 					return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel})
@@ -2004,17 +2221,18 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		if eval.Decision == security.DecisionDeny {
 			return finish(agentbridge.ToolCallOutcome{Text: "策略已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
 		}
+		payload := cmd
+		if enter && !strings.HasSuffix(payload, "\n") {
+			payload += "\n"
+		}
 		decLabel := "auto-allow"
 		if eval.Decision == security.DecisionAsk {
-			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, cmd, eval, sid+"|pty|"+toolName)
+			sig := sessionApprovalCacheKey(sid, "pty", source, clientName, payload, eval)
+			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, cmd, eval, sig)
 			decLabel = d
 			if !ok {
 				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝发送到终端", IsError: true, Risk: eval.Risk, Decision: decLabel})
 			}
-		}
-		payload := cmd
-		if enter && !strings.HasSuffix(payload, "\n") {
-			payload += "\n"
 		}
 		if err := entry.session.Write([]byte(payload)); err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel})
@@ -2033,11 +2251,14 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		}
 		audit.SessionID = sid
 		audit.Host = entry.profile.Name
-		eval := security.EvaluatePath(dir, false, cfg.Policy, entry.profile.AgentAccess)
+		eval, canonicalDir, pathErr := evaluateRemoteSFTPPath(dir, false, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath)
+		if pathErr != nil {
+			return finish(agentbridge.ToolCallOutcome{Text: pathErr.Error(), IsError: true})
+		}
 		if eval.Decision == security.DecisionDeny {
 			return finish(agentbridge.ToolCallOutcome{Text: eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
 		}
-		items, err := entry.session.List(dir)
+		items, err := entry.session.List(canonicalDir)
 		if err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
 		}
@@ -2055,19 +2276,25 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		}
 		audit.SessionID = sid
 		audit.Host = entry.profile.Name
-		eval := security.EvaluatePath(p, false, cfg.Policy, entry.profile.AgentAccess)
+		eval, canonicalPath, pathErr := evaluateRemoteSFTPPath(p, false, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath)
+		if pathErr != nil {
+			return finish(agentbridge.ToolCallOutcome{Text: pathErr.Error(), IsError: true})
+		}
 		if eval.Decision == security.DecisionDeny {
 			return finish(agentbridge.ToolCallOutcome{Text: "敏感路径已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
 		}
 		decLabel := "auto-allow"
 		if eval.Decision == security.DecisionAsk {
-			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, "读取文件 "+p, eval, sid+"|sftp_read")
+			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, "读取文件 "+canonicalPath, eval, sftpApprovalCacheKey(sid, canonicalPath, false))
 			decLabel = d
 			if !ok {
 				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝读取文件", IsError: true, Risk: eval.Risk, Decision: decLabel})
 			}
 		}
-		text, err := entry.session.ReadText(p)
+		if err := recheckRemoteSFTPPath(p, canonicalPath, false, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath); err != nil {
+			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: "path-rejected"})
+		}
+		text, err := entry.session.ReadText(canonicalPath)
 		if err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Decision: decLabel})
 		}
@@ -2087,22 +2314,28 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		}
 		audit.SessionID = sid
 		audit.Host = entry.profile.Name
-		eval := security.EvaluatePath(p, true, cfg.Policy, entry.profile.AgentAccess)
+		eval, canonicalPath, pathErr := evaluateRemoteSFTPPath(p, true, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath)
+		if pathErr != nil {
+			return finish(agentbridge.ToolCallOutcome{Text: pathErr.Error(), IsError: true})
+		}
 		if eval.Decision == security.DecisionDeny {
 			return finish(agentbridge.ToolCallOutcome{Text: eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
 		}
 		decLabel := "auto-allow"
 		if eval.Decision == security.DecisionAsk {
-			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, fmt.Sprintf("写入远端文件 %s (%d 字节)", p, len(content)), eval, sid+"|sftp_write|"+path.Dir(p))
+			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, fmt.Sprintf("写入远端文件 %s (%d 字节)", canonicalPath, len(content)), eval, sftpApprovalCacheKey(sid, canonicalPath, true))
 			decLabel = d
 			if !ok {
 				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝写入远端文件", IsError: true, Risk: eval.Risk, Decision: decLabel})
 			}
 		}
-		if err := entry.session.WriteText(p, content); err != nil {
+		if err := recheckRemoteSFTPPath(p, canonicalPath, true, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath); err != nil {
+			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: "path-rejected"})
+		}
+		if err := entry.session.WriteText(canonicalPath, content); err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel})
 		}
-		return finish(agentbridge.ToolCallOutcome{Text: "已原子写入远端文件：" + p, Risk: eval.Risk, Decision: decLabel})
+		return finish(agentbridge.ToolCallOutcome{Text: "已原子写入远端文件：" + canonicalPath, Risk: eval.Risk, Decision: decLabel})
 
 	case "shell_server_stats":
 		audit.Summary = "server telemetry stats"

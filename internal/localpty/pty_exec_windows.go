@@ -3,6 +3,7 @@
 package localpty
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"regexp"
@@ -148,16 +149,31 @@ func looksLikeLocalPromptLine(lastLine, promptBefore string) bool {
 	return false
 }
 
-func stripLocalEchoAndPrompt(cleaned, command, lastPrompt string) string {
-	cleaned = strings.Trim(cleaned, "\n")
-	if cleaned == "" {
-		return ""
-	}
-	lines := strings.Split(cleaned, "\n")
-	if len(lines) > 0 && looksLikeLocalPromptLine(lines[len(lines)-1], lastPrompt) {
-		lines = lines[:len(lines)-1]
-	}
+const localPTYDetectTailLimit = 8 << 10
 
+type localSlidingTail struct {
+	buf []byte
+	max int
+}
+
+func (t *localSlidingTail) write(p []byte) {
+	if len(p) == 0 || t.max <= 0 {
+		return
+	}
+	if len(p) >= t.max {
+		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
+		return
+	}
+	if len(t.buf)+len(p) <= t.max {
+		t.buf = append(t.buf, p...)
+		return
+	}
+	drop := len(t.buf) + len(p) - t.max
+	copy(t.buf, t.buf[drop:])
+	t.buf = append(t.buf[:len(t.buf)-drop], p...)
+}
+
+func stripLocalEchoLines(lines []string, command, lastPrompt string) []string {
 	cmdLines := strings.Split(strings.TrimSpace(strings.ReplaceAll(command, "\r\n", "\n")), "\n")
 	firstCmd := ""
 	if len(cmdLines) > 0 {
@@ -193,7 +209,28 @@ func stripLocalEchoAndPrompt(cleaned, command, lastPrompt string) string {
 			}
 		}
 	}
+	return lines
+}
 
+func stripLocalEchoAndPrompt(cleaned, command, lastPrompt string) string {
+	cleaned = strings.Trim(cleaned, "\n")
+	if cleaned == "" {
+		return ""
+	}
+	lines := strings.Split(cleaned, "\n")
+	if len(lines) > 0 && looksLikeLocalPromptLine(lines[len(lines)-1], lastPrompt) {
+		lines = lines[:len(lines)-1]
+	}
+	lines = stripLocalEchoLines(lines, command, lastPrompt)
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func stripLocalEchoOnly(cleaned, command, promptBefore string) string {
+	cleaned = strings.Trim(cleaned, "\n")
+	if cleaned == "" {
+		return ""
+	}
+	lines := stripLocalEchoLines(strings.Split(cleaned, "\n"), command, promptBefore)
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
@@ -246,17 +283,31 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 	s.ptyExecMu.Lock()
 	defer s.ptyExecMu.Unlock()
 
+	s.mu.Lock()
+	isClosed := s.closed
+	s.mu.Unlock()
+	if isClosed {
+		return PTYExecResult{}, errors.New("本地终端会话已关闭")
+	}
+
 	if !s.IsPromptIdle() {
 		settleDeadline := time.Now().Add(300 * time.Millisecond)
 		for time.Now().Before(settleDeadline) {
 			select {
 			case <-ctx.Done():
 				return PTYExecResult{}, ctx.Err()
+			case <-s.done:
+				return PTYExecResult{}, errors.New("本地终端会话已关闭")
 			case <-time.After(25 * time.Millisecond):
 			}
 			if s.IsPromptIdle() {
 				break
 			}
+		}
+		select {
+		case <-s.done:
+			return PTYExecResult{}, errors.New("本地终端会话已关闭")
+		default:
 		}
 		if !s.IsPromptIdle() {
 			return PTYExecResult{}, ErrPTYBusy
@@ -284,6 +335,8 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 	cmdNewlines := strings.Count(cmd, "\n")
 	var rawBuf []byte
 	truncated := false
+	tail := localSlidingTail{max: localPTYDetectTailLimit}
+	seenLines := 0
 	sawOSC := false
 	oscExit := 0
 	var lastPreviewAt time.Time
@@ -310,14 +363,31 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 		settleC = settleTimer.C
 	}
 
+	appendRaw := func(chunk []byte) {
+		remain := int(maxBytes) - len(rawBuf)
+		if remain > 0 {
+			if len(chunk) > remain {
+				rawBuf = append(rawBuf, chunk[:remain]...)
+				truncated = true
+			} else {
+				rawBuf = append(rawBuf, chunk...)
+			}
+		} else {
+			truncated = true
+		}
+		tail.write(chunk)
+	}
+
 	buildOutput := func() string {
 		cleaned := cleanConPTYText(rawBuf)
-		lastPrompt := extractLastNonEmptyLine(cleaned)
-		out := stripLocalEchoAndPrompt(cleaned, cmd, lastPrompt)
-		if truncated && out != "" {
-			out += "\n…(已截断过多终端输出)"
+		if truncated {
+			out := stripLocalEchoOnly(cleaned, cmd, promptBefore)
+			if out != "" {
+				out += "\n…(已截断过多终端输出)"
+			}
+			return out
 		}
-		return out
+		return stripLocalEchoAndPrompt(cleaned, cmd, promptBefore)
 	}
 
 	for {
@@ -326,37 +396,29 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 			if len(chunk) == 0 {
 				continue
 			}
-			remain := int(maxBytes) - len(rawBuf)
-			if remain > 0 {
-				if len(chunk) > remain {
-					rawBuf = append(rawBuf, chunk[:remain]...)
-					truncated = true
-				} else {
-					rawBuf = append(rawBuf, chunk...)
-				}
-			} else {
-				truncated = true
-			}
+			appendRaw(chunk)
+			seenLines += bytes.Count(chunk, []byte{'\n'}) + len(localCSICursorPosRe.FindAllIndex(chunk, -1))
 
-			if done, code := detectLocalOSCDone(rawBuf); done {
+			if done, code := detectLocalOSCDone(tail.buf); done {
 				sawOSC = true
 				oscExit = code
 			}
 
-			cleaned := cleanConPTYText(rawBuf)
-			lastLine := extractLastNonEmptyLine(cleaned)
+			cleanedTail := cleanConPTYText(tail.buf)
+			lastLine := extractLastNonEmptyLine(cleanedTail)
 
 			if onChunk != nil && time.Since(lastPreviewAt) >= 250*time.Millisecond {
 				lastPreviewAt = time.Now()
-				if preview := stripLocalEchoAndPrompt(cleaned, cmd, ""); preview != "" {
+				if preview := stripLocalEchoAndPrompt(cleanedTail, cmd, ""); preview != "" {
 					onChunk(preview)
 				}
 			}
 
+			enoughLines := seenLines >= cmdNewlines+1 || strings.Count(cleanedTail, "\n") >= cmdNewlines+1
 			if sawOSC {
 				resetSettle(80 * time.Millisecond)
 			} else if !s.isInAltScreen() &&
-				strings.Count(cleaned, "\n") >= cmdNewlines+1 &&
+				enoughLines &&
 				looksLikeLocalPromptLine(lastLine, promptBefore) {
 				resetSettle(400 * time.Millisecond)
 			} else {
@@ -364,8 +426,8 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 			}
 
 		case <-settleC:
-			cleaned := cleanConPTYText(rawBuf)
-			lastLine := extractLastNonEmptyLine(cleaned)
+			cleanedTail := cleanConPTYText(tail.buf)
+			lastLine := extractLastNonEmptyLine(cleanedTail)
 			if sawOSC || (!s.isInAltScreen() && looksLikeLocalPromptLine(lastLine, promptBefore)) {
 				exitCode := 0
 				if sawOSC {
@@ -379,6 +441,23 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 				}, nil
 			}
 			stopSettle()
+
+		case <-s.done:
+			for {
+				select {
+				case chunk := <-ch:
+					if len(chunk) > 0 {
+						appendRaw(chunk)
+					}
+				default:
+					return PTYExecResult{
+						Output:      buildOutput(),
+						ExitCode:    -1,
+						DurationMs:  time.Since(t0).Milliseconds(),
+						Interactive: true,
+					}, errors.New("本地终端会话已关闭")
+				}
+			}
 
 		case <-ctx.Done():
 			err := ctx.Err()

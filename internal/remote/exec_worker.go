@@ -53,36 +53,98 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func startExecWorker(client *ssh.Client) (*sshExecWorker, error) {
-	sess, err := client.NewSession()
+const execWorkerReadySentinel = "__SH_READY__"
+
+// ExitStatusError represents a remote command that exited with a non-zero status code.
+type ExitStatusError struct {
+	Code   int
+	Stderr string
+}
+
+func (e *ExitStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(e.Stderr)
+	if msg != "" {
+		return fmt.Sprintf("命令退出码 %d：%s", e.Code, msg)
+	}
+	return fmt.Sprintf("命令退出码 %d", e.Code)
+}
+
+func startExecWorker(ctx context.Context, client *ssh.Client) (*sshExecWorker, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	finishSetup, err := sshChannelSetup(initCtx, client)
 	if err != nil {
 		return nil, err
 	}
+	sess, err := client.NewSession()
+	if err != nil {
+		return nil, finishSetup(err)
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			_ = sess.Close()
+		}
+	}()
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		sess.Close()
-		return nil, err
+		return nil, finishSetup(err)
 	}
 	stdoutPipe, err := sess.StdoutPipe()
 	if err != nil {
-		sess.Close()
-		return nil, err
+		return nil, finishSetup(err)
 	}
 	stderrPipe, err := sess.StderrPipe()
 	if err != nil {
-		sess.Close()
+		return nil, finishSetup(err)
+	}
+	if err := finishSetup(sess.Start("sh -s")); err != nil {
 		return nil, err
 	}
-	if err := sess.Start("sh -s"); err != nil {
-		sess.Close()
-		return nil, err
-	}
-	return &sshExecWorker{
+	w := &sshExecWorker{
 		sess:   sess,
 		stdin:  stdin,
 		stdout: bufio.NewReaderSize(stdoutPipe, 32<<10),
 		stderr: bufio.NewReaderSize(stderrPipe, 16<<10),
-	}, nil
+	}
+
+	stop := context.AfterFunc(initCtx, func() {
+		w.close()
+	})
+	defer stop()
+
+	// Verify startup readiness once so noPersistentExec only triggers on init failure.
+	if _, err := io.WriteString(w.stdin, "printf '\\n"+execWorkerReadySentinel+"\\n'\n"); err != nil {
+		w.close()
+		if initCtx.Err() != nil {
+			return nil, initCtx.Err()
+		}
+		return nil, err
+	}
+	discard := limitedBuffer{limit: 4096}
+	if _, err := readUntilMarker(w.stdout, execWorkerReadySentinel, &discard); err != nil {
+		w.close()
+		if initCtx.Err() != nil {
+			return nil, initCtx.Err()
+		}
+		return nil, err
+	}
+	if !stop() || initCtx.Err() != nil {
+		w.close()
+		return nil, initCtx.Err()
+	}
+	ready = true
+	return w, nil
 }
 
 func (w *sshExecWorker) isClosed() bool {
@@ -131,9 +193,9 @@ func readUntilMarker(r *bufio.Reader, marker string, dst *limitedBuffer) (string
 	}
 }
 
-func (w *sshExecWorker) run(ctx context.Context, command string, maxBytes int64) (ExecResult, error) {
+func (w *sshExecWorker) run(ctx context.Context, command string, maxBytes int64) (ExecResult, bool, error) {
 	if w.isClosed() {
-		return ExecResult{}, errors.New("worker closed")
+		return ExecResult{ExitCode: -1}, false, errors.New("worker closed")
 	}
 	t0 := time.Now()
 	var nonceBytes [12]byte
@@ -142,17 +204,18 @@ func (w *sshExecWorker) run(ctx context.Context, command string, maxBytes int64)
 	stdoutMarker := token + ":"
 	stderrMarker := token
 
-	// Frame the command safely; if command contains newlines, terminate cleanly before sentinel.
-	script := fmt.Sprintf("{\n%s\n}\n__sh_ec=$?\nprintf '\\n%s%%d\\n' \"$__sh_ec\"\nprintf '\\n%s\\n' >&2\n", command, stdoutMarker, stderrMarker)
+	// Frame the command inside a POSIX subshell so cd/export/umask/set -e/exit never pollute or kill the worker.
+	script := fmt.Sprintf("(\n%s\n)\n__sh_ec=$?\nprintf '\\n%s%%d\\n' \"$__sh_ec\"\nprintf '\\n%s\\n' >&2\n", command, stdoutMarker, stderrMarker)
 
 	stop := context.AfterFunc(ctx, func() {
 		w.close()
 	})
 	defer stop()
 
-	if _, err := io.WriteString(w.stdin, script); err != nil {
+	writtenN, err := io.WriteString(w.stdin, script)
+	if err != nil {
 		w.close()
-		return ExecResult{}, err
+		return ExecResult{ExitCode: -1, DurationMs: time.Since(t0).Milliseconds()}, writtenN > 0, err
 	}
 
 	if maxBytes <= 0 {
@@ -199,14 +262,20 @@ func (w *sshExecWorker) run(ctx context.Context, command string, maxBytes int64)
 			Stderr:     strings.TrimSuffix(stderrStr, "\n"),
 			ExitCode:   -1,
 			DurationMs: time.Since(t0).Milliseconds(),
-		}, ctx.Err()
+		}, true, ctx.Err()
 	}
 	if outErr != nil || errErr != nil {
 		w.close()
-		if outErr != nil {
-			return ExecResult{ExitCode: -1, DurationMs: time.Since(t0).Milliseconds()}, outErr
+		readErr := outErr
+		if readErr == nil {
+			readErr = errErr
 		}
-		return ExecResult{ExitCode: -1, DurationMs: time.Since(t0).Milliseconds()}, errErr
+		return ExecResult{
+			Stdout:     strings.TrimSuffix(stdoutStr, "\n"),
+			Stderr:     strings.TrimSuffix(stderrStr, "\n"),
+			ExitCode:   -1,
+			DurationMs: time.Since(t0).Milliseconds(),
+		}, true, readErr
 	}
 
 	// Trim the single sentinel leading newline we injected before the marker (unless truncated beforehand).
@@ -221,7 +290,7 @@ func (w *sshExecWorker) run(ctx context.Context, command string, maxBytes int64)
 		Stderr:     stderrStr,
 		ExitCode:   exitCode,
 		DurationMs: time.Since(t0).Milliseconds(),
-	}, nil
+	}, true, nil
 }
 
 // ConnectHeadless establishes a lightweight background SSH transport (with ProxyJump & proxy support)
@@ -230,15 +299,11 @@ func ConnectHeadless(ctx context.Context, cfg Config, cb Callbacks) (*Session, e
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	setup, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
 
-	t0 := time.Now()
-	client, ownedJumps, releaseJumps, stops, err := dialSSHClient(ctx, setup, cfg, cb, nil, 0)
+	client, ownedJumps, releaseJumps, stops, err := dialSSHClient(ctx, ctx, cfg, cb, nil, 0)
 	if err != nil {
 		return nil, err
 	}
-	initialRTT := time.Since(t0).Milliseconds()
 
 	keepCtx, stopKeep := context.WithCancel(ctx)
 	s := &Session{
@@ -246,12 +311,10 @@ func ConnectHeadless(ctx context.Context, cfg Config, cb Callbacks) (*Session, e
 		jumpClients:  ownedJumps,
 		releaseJumps: releaseJumps,
 		stops:        stops,
+		sessionCtx:   keepCtx,
 		stopKeep:     stopKeep,
+		closedCh:     make(chan struct{}),
 		tunnels:      make(map[string]*activeTunnel),
-	}
-	s.latencyMs.Store(initialRTT)
-	if cb.Latency != nil {
-		cb.Latency(initialRTT)
 	}
 	// Pre-warm the persistent `sh -s` worker concurrently while returning to the caller.
 	s.startWarmExecWorkerAsync()
@@ -264,11 +327,14 @@ func ConnectHeadless(ctx context.Context, cfg Config, cb Callbacks) (*Session, e
 
 	go func() {
 		err := client.Wait()
-		explicit := s.closed.Load()
-		s.Close()
+		s.closeWithReason(err)
 		if cb.End != nil {
-			if explicit {
+			if s.userClosed.Load() {
 				err = nil
+			} else if reason := s.closeReason.Load(); reason != nil && *reason != nil {
+				err = *reason
+			} else if ctx.Err() != nil {
+				err = ctx.Err()
 			}
 			cb.End(err)
 		}
@@ -282,21 +348,25 @@ func (s *Session) execOneShot(ctx context.Context, command string, maxBytes int6
 		return ExecResult{}, net.ErrClosed
 	}
 	t0 := time.Now()
-	sess, err := s.client.NewSession()
+	finishSetup, err := sshChannelSetup(ctx, s.client)
 	if err != nil {
 		return ExecResult{}, err
+	}
+	sess, err := s.client.NewSession()
+	if err != nil {
+		return ExecResult{}, finishSetup(err)
 	}
 	defer sess.Close()
 
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
-		return ExecResult{}, err
+		return ExecResult{}, finishSetup(err)
 	}
 	stderr, err := sess.StderrPipe()
 	if err != nil {
-		return ExecResult{}, err
+		return ExecResult{}, finishSetup(err)
 	}
-	if err := sess.Start(command); err != nil {
+	if err := finishSetup(sess.Start(command)); err != nil {
 		return ExecResult{}, err
 	}
 	stop := context.AfterFunc(ctx, func() { sess.Close() })
@@ -330,6 +400,7 @@ func (s *Session) execOneShot(ctx context.Context, command string, maxBytes int6
 		var exitErr *ssh.ExitError
 		if errors.As(waitErr, &exitErr) {
 			res.ExitCode = exitErr.ExitStatus()
+			waitErr = nil
 		} else {
 			res.ExitCode = -1
 		}

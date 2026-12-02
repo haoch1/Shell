@@ -132,3 +132,74 @@ func TestSessionExecInPTYInteractiveLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrPTYBusy while inside alternate-screen TUI, got %v", err)
 	}
 }
+
+func TestSessionExecInPTYOversizedTailAndCloseWakeup(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	s := &Session{
+		input:    pw,
+		ptyReady: make(chan struct{}),
+		closedCh: make(chan struct{}),
+	}
+	s.markPTYReady()
+	s.appendRing([]byte("ops@srv:~$ "))
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, err := pr.Read(buf)
+			if err != nil {
+				return
+			}
+			in := string(buf[:n])
+			switch {
+			case strings.Contains(in, "huge_output"):
+				s.appendRing([]byte("huge_output\r\n"))
+				line := []byte(strings.Repeat("X", 1024) + "\r\n")
+				for i := 0; i < 40; i++ { // 40 KiB >> 4 KiB maxBytes!
+					s.appendRing(line)
+				}
+				s.appendRing([]byte("tail-marker\r\n\x1b]133;D;5\x07ops@srv:~$ "))
+			case strings.Contains(in, "exit_mid_cmd"):
+				s.appendRing([]byte("exit_mid_cmd\r\nbye from remote\r\n"))
+				time.Sleep(40 * time.Millisecond)
+				s.Close()
+				return
+			}
+		}
+	}()
+
+	// 1. Output > maxBytes MUST detect OSC 133;D and prompt in the 8 KiB sliding tail instead of timing out!
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := s.ExecInPTY(ctx, "huge_output", 4096, nil)
+	if err != nil {
+		t.Fatalf("ExecInPTY(huge_output) failed: %v", err)
+	}
+	if res.StillRunning {
+		t.Fatalf("ExecInPTY(huge_output) hung until timeout despite prompt/OSC after truncation: %+v", res)
+	}
+	if res.ExitCode != 5 {
+		t.Fatalf("expected OSC exit code 5 from sliding tail after truncation, got %d", res.ExitCode)
+	}
+	if !strings.Contains(res.Output, "已截断") {
+		t.Fatalf("expected truncation notice in output, got len=%d", len(res.Output))
+	}
+
+	// 2. Shell/session close mid-command MUST wake immediately via closedCh instead of timing out!
+	t0 := time.Now()
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer closeCancel()
+	resClose, err := s.ExecInPTY(closeCtx, "exit_mid_cmd", 4096, nil)
+	if err == nil {
+		t.Fatalf("expected error when session closes mid-command, got res=%+v", resClose)
+	}
+	if time.Since(t0) > 1500*time.Millisecond {
+		t.Fatalf("ExecInPTY took too long to wake on session close: %v", time.Since(t0))
+	}
+	if !strings.Contains(resClose.Output, "bye from remote") {
+		t.Fatalf("expected partial output before close to be preserved, got %q", resClose.Output)
+	}
+}

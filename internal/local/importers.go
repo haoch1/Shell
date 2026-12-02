@@ -21,26 +21,27 @@ import (
 
 // ImportedHost represents a normalized SSH host candidate parsed from any supported client config file.
 type ImportedHost struct {
-	Name         string   `json:"name"`
-	Host         string   `json:"host"`
-	Port         int      `json:"port"`
-	User         string   `json:"user"`
-	Auth         string   `json:"auth"` // "password", "key", "agent"
-	Password     string   `json:"password,omitempty"`
-	KeyPath      string   `json:"keyPath,omitempty"`
-	Passphrase   string   `json:"passphrase,omitempty"`
-	Group        string   `json:"group,omitempty"`
-	Tags         []string `json:"tags,omitempty"`
-	ProxyType    string   `json:"proxyType,omitempty"`
-	ProxyHost    string   `json:"proxyHost,omitempty"`
-	ProxyPort    int      `json:"proxyPort,omitempty"`
-	ProxyUser    string   `json:"proxyUser,omitempty"`
-	ProxyJump    string   `json:"proxyJump,omitempty"`
-	ForwardAgent bool     `json:"forwardAgent,omitempty"`
-	KeepAliveSec int      `json:"keepAliveSec,omitempty"`
-	Notes        string   `json:"notes,omitempty"`
-	SourceFormat string   `json:"sourceFormat"`
-	AlreadySaved bool     `json:"alreadySaved"`
+	Name         string       `json:"name"`
+	Host         string       `json:"host"`
+	Port         int          `json:"port"`
+	User         string       `json:"user"`
+	Auth         string       `json:"auth"` // "password", "key", "agent"
+	Password     string       `json:"password,omitempty"`
+	KeyPath      string       `json:"keyPath,omitempty"`
+	Passphrase   string       `json:"passphrase,omitempty"`
+	Group        string       `json:"group,omitempty"`
+	Tags         []string     `json:"tags,omitempty"`
+	ProxyType    string       `json:"proxyType,omitempty"`
+	ProxyHost    string       `json:"proxyHost,omitempty"`
+	ProxyPort    int          `json:"proxyPort,omitempty"`
+	ProxyUser    string       `json:"proxyUser,omitempty"`
+	ProxyJump    string       `json:"proxyJump,omitempty"`
+	ForwardAgent bool         `json:"forwardAgent,omitempty"`
+	KeepAliveSec int          `json:"keepAliveSec,omitempty"`
+	Tunnels      []TunnelRule `json:"tunnels,omitempty"`
+	Notes        string       `json:"notes,omitempty"`
+	SourceFormat string       `json:"sourceFormat"`
+	AlreadySaved bool         `json:"alreadySaved"`
 }
 
 // ImportPreviewResult reports the detected source tool format and all discovered hosts.
@@ -87,7 +88,7 @@ func ParseImportFiles(paths []string) (ImportPreviewResult, error) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", filepath.Base(p), err))
 			continue
 		}
-		sub, err := ParseImportBytes(filepath.Base(p), raw)
+		sub, err := parseImportBytesWithPath(p, raw)
 		if err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", filepath.Base(p), err))
 			continue
@@ -119,6 +120,11 @@ func ParseImportFiles(paths []string) (ImportPreviewResult, error) {
 
 // ParseImportBytes auto-detects the SSH client format from file name + payload bytes and parses hosts.
 func ParseImportBytes(filename string, raw []byte) (ImportPreviewResult, error) {
+	return parseImportBytesWithPath(filename, raw)
+}
+
+func parseImportBytesWithPath(filePath string, raw []byte) (ImportPreviewResult, error) {
+	filename := filepath.Base(filePath)
 	text := decodeTextAuto(raw)
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -190,7 +196,15 @@ func ParseImportBytes(filename string, raw []byte) (ImportPreviewResult, error) 
 
 	// 9. OpenSSH config (config, *.ssh, or contains `Host ` + `HostName `)
 	if lowerName == "config" || ext == ".ssh" || ext == ".conf" || containsOpenSSHDirectives(text) {
-		hosts := parseOpenSSHConfigText(text)
+		var hosts []ImportedHost
+		if filepath.IsAbs(filePath) {
+			if entries, err := ParseSSHConfig(filePath); err == nil && len(entries) > 0 {
+				hosts = sshConfigHostsToImported(entries)
+			}
+		}
+		if len(hosts) == 0 {
+			hosts = parseOpenSSHConfigText(text)
+		}
 		if len(hosts) > 0 {
 			return ImportPreviewResult{DetectedFormat: "OpenSSH Config", Hosts: hosts}, nil
 		}
@@ -204,204 +218,291 @@ func ParseImportBytes(filename string, raw []byte) (ImportPreviewResult, error) 
 	return ImportPreviewResult{}, errors.New("未能识别该文件格式或文件中未包含有效的 SSH 主机配置")
 }
 
-// ImportParsedHosts saves selected ImportedHost entries into Shell profiles.
+// ImportParsedHosts saves selected ImportedHost entries into Shell profiles in a single batched store transaction.
 // When overrideGroup is empty, each host preserves its original folder/group from the source tool!
 // Second pass resolves ProxyJump references against newly imported hosts, existing saved hosts,
 // multi-hop comma/semicolon chains, or inline `user@host:port` jump addresses.
 func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile, error) {
 	overrideGroup = strings.TrimSpace(overrideGroup)
-	type savedEntry struct {
-		entry   ImportedHost
-		profile Profile
+	if len(entries) == 0 {
+		return []Profile{}, nil
 	}
-	pairs := make([]savedEntry, 0, len(entries))
-	lookup := make(map[string]string, len(entries)*3)
+	var created []Profile
+	err := withStore(func(dir string) error {
+		list, err := readProfiles(dir)
+		if err != nil {
+			return err
+		}
 
-	registerLookup := func(p Profile) {
-		add := func(k string) {
-			k = strings.ToLower(strings.TrimSpace(k))
-			if k != "" {
-				if _, exists := lookup[k]; !exists {
-					lookup[k] = p.ID
+		type savedEntry struct {
+			entry   ImportedHost
+			listIdx int
+		}
+		pairs := make([]savedEntry, 0, len(entries))
+		lookup := make(map[string]string, (len(list)+len(entries))*3)
+		byID := make(map[string]int, len(list)+len(entries))
+
+		registerLookup := func(p Profile) {
+			add := func(k string) {
+				k = strings.ToLower(strings.TrimSpace(k))
+				if k != "" {
+					if _, exists := lookup[k]; !exists {
+						lookup[k] = p.ID
+					}
 				}
 			}
+			add(p.Name)
+			add(p.Host)
+			add(fmt.Sprintf("%s:%d", p.Host, p.Port))
+			add(fmt.Sprintf("%s@%s", p.User, p.Host))
+			add(fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port))
 		}
-		add(p.Name)
-		add(p.Host)
-		add(fmt.Sprintf("%s:%d", p.Host, p.Port))
-		add(fmt.Sprintf("%s@%s", p.User, p.Host))
-		add(fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port))
-	}
 
-	// Pre-register already-saved hosts so imported configs can reference existing bastions.
-	if existing, err := Profiles(); err == nil {
-		for _, ep := range existing {
+		// Pre-register already-saved hosts so imported configs can reference existing bastions.
+		for idx, ep := range list {
+			byID[ep.ID] = idx
 			registerLookup(ep)
 		}
-	}
 
-	for _, e := range entries {
-		grp := strings.TrimSpace(e.Group)
-		if overrideGroup != "" {
-			grp = overrideGroup
-		}
-		auth := strings.ToLower(strings.TrimSpace(e.Auth))
-		keyPath := strings.TrimSpace(e.KeyPath)
-		if keyPath != "" {
-			keyPath = expandHome(keyPath)
-			if _, err := os.Stat(keyPath); err == nil {
-				auth = "key"
-			} else if auth == "key" {
-				// Private key path from another machine doesn't exist locally; fallback to password cleanly
-				auth = "password"
-				keyPath = ""
+		var vault map[string]credential
+		vaultLoaded := false
+		vaultDirty := false
+		stageSecret := func(saved Profile, sec string) error {
+			if sec == "" || len(sec) > 8192 || (saved.Auth != "password" && saved.Auth != "key") {
+				return nil
 			}
+			if !vaultLoaded {
+				v, err := readCredentialVault(dir)
+				if err != nil {
+					return err
+				}
+				vault = v
+				vaultLoaded = true
+			}
+			vault[saved.ID] = credential{For: identityKey(saved), Secret: sec}
+			vaultDirty = true
+			return nil
 		}
-		if auth != "password" && auth != "key" && auth != "agent" {
-			auth = "password"
-		}
-		port := e.Port
-		if port < 1 || port > 65535 {
-			port = 22
-		}
-		user := strings.TrimSpace(e.User)
-		if user == "" {
-			user = "root"
-		}
-		p := Profile{
-			Name:         strings.TrimSpace(e.Name),
-			Group:        grp,
-			Tags:         e.Tags,
-			Host:         strings.TrimSpace(e.Host),
-			Port:         port,
-			User:         user,
-			Auth:         auth,
-			KeyPath:      keyPath,
-			ProxyType:    strings.TrimSpace(e.ProxyType),
-			ProxyHost:    strings.TrimSpace(e.ProxyHost),
-			ProxyPort:    e.ProxyPort,
-			ProxyUser:    strings.TrimSpace(e.ProxyUser),
-			ForwardAgent: e.ForwardAgent,
-			KeepAliveSec: e.KeepAliveSec,
-			Notes:        strings.TrimSpace(e.Notes),
-		}
-		saved, err := SaveProfile(p)
-		if err != nil {
-			continue
-		}
-		// Immediately encrypt imported password or key passphrase into Windows DPAPI (never written in plaintext).
-		if auth == "password" && e.Password != "" {
-			_ = RememberSecret(saved, e.Password)
-		} else if auth == "key" && e.Passphrase != "" {
-			_ = RememberSecret(saved, e.Passphrase)
-		}
-		// Newly imported hosts take priority over older entries with the same alias.
-		if saved.Name != "" {
-			lookup[strings.ToLower(saved.Name)] = saved.ID
-		}
-		registerLookup(saved)
-		pairs = append(pairs, savedEntry{entry: e, profile: saved})
-	}
 
-	resolveOrCreateJump := func(spec, defaultUser string) string {
-		spec = strings.TrimSpace(spec)
-		if spec == "" {
-			return ""
+		profilesDirty := false
+		for _, e := range entries {
+			grp := strings.TrimSpace(e.Group)
+			if overrideGroup != "" {
+				grp = overrideGroup
+			}
+			auth := strings.ToLower(strings.TrimSpace(e.Auth))
+			keyPath := strings.TrimSpace(e.KeyPath)
+			if keyPath != "" {
+				keyPath = expandHome(keyPath)
+				if _, err := os.Stat(keyPath); err == nil {
+					auth = "key"
+				} else if auth == "key" {
+					// Private key path from another machine doesn't exist locally; fallback to password cleanly
+					auth = "password"
+					keyPath = ""
+				}
+			}
+			if auth != "password" && auth != "key" && auth != "agent" {
+				auth = "password"
+			}
+			port := e.Port
+			if port < 1 || port > 65535 {
+				port = 22
+			}
+			user := strings.TrimSpace(e.User)
+			if user == "" {
+				user = "root"
+			}
+			var tunnels []TunnelRule
+			if len(e.Tunnels) > 0 {
+				tunnels = append([]TunnelRule(nil), e.Tunnels...)
+			}
+			p := Profile{
+				Name:         strings.TrimSpace(e.Name),
+				Group:        grp,
+				Tags:         e.Tags,
+				Host:         strings.TrimSpace(e.Host),
+				Port:         port,
+				User:         user,
+				Auth:         auth,
+				KeyPath:      keyPath,
+				ProxyType:    strings.TrimSpace(e.ProxyType),
+				ProxyHost:    strings.TrimSpace(e.ProxyHost),
+				ProxyPort:    e.ProxyPort,
+				ProxyUser:    strings.TrimSpace(e.ProxyUser),
+				ForwardAgent: e.ForwardAgent,
+				KeepAliveSec: e.KeepAliveSec,
+				Notes:        strings.TrimSpace(e.Notes),
+				Tunnels:      tunnels,
+			}
+			saved, err := normalize(p)
+			if err != nil {
+				continue
+			}
+			id, err := newID()
+			if err != nil {
+				return err
+			}
+			saved.ID = id
+			listIdx := len(list)
+			list = append(list, saved)
+			byID[saved.ID] = listIdx
+			profilesDirty = true
+
+			// Stage imported password or key passphrase for single batched Windows DPAPI write (never written in plaintext).
+			if auth == "password" && e.Password != "" {
+				if err := stageSecret(saved, e.Password); err != nil {
+					return err
+				}
+			} else if auth == "key" && e.Passphrase != "" {
+				if err := stageSecret(saved, e.Passphrase); err != nil {
+					return err
+				}
+			}
+
+			// Newly imported hosts take priority over older entries with the same alias.
+			if saved.Name != "" {
+				lookup[strings.ToLower(saved.Name)] = saved.ID
+			}
+			registerLookup(saved)
+			pairs = append(pairs, savedEntry{entry: e, listIdx: listIdx})
 		}
-		if id, ok := lookup[strings.ToLower(spec)]; ok {
-			return id
-		}
-		// Try parsing inline jump syntax: [user@]host[:port] or [user@][ipv6]:port
-		jUser := defaultUser
-		rest := spec
-		if u, h, hasAt := strings.Cut(rest, "@"); hasAt && h != "" {
-			jUser = strings.TrimSpace(u)
-			rest = strings.TrimSpace(h)
-		}
-		jHost := rest
-		jPort := 22
-		if strings.HasPrefix(rest, "[") {
-			if closeIdx := strings.IndexByte(rest, ']'); closeIdx > 1 {
-				jHost = rest[1:closeIdx]
-				if tail := rest[closeIdx+1:]; strings.HasPrefix(tail, ":") {
-					if pNum, err := strconv.Atoi(tail[1:]); err == nil && pNum >= 1 && pNum <= 65535 {
+
+		resolveOrCreateJump := func(spec, defaultUser string) string {
+			spec = strings.TrimSpace(spec)
+			if spec == "" {
+				return ""
+			}
+			if id, ok := lookup[strings.ToLower(spec)]; ok {
+				return id
+			}
+			// Try parsing inline jump syntax: [user@]host[:port] or [user@][ipv6]:port
+			jUser := defaultUser
+			rest := spec
+			if u, h, hasAt := strings.Cut(rest, "@"); hasAt && h != "" {
+				jUser = strings.TrimSpace(u)
+				rest = strings.TrimSpace(h)
+			}
+			jHost := rest
+			jPort := 22
+			if strings.HasPrefix(rest, "[") {
+				if closeIdx := strings.IndexByte(rest, ']'); closeIdx > 1 {
+					jHost = rest[1:closeIdx]
+					if tail := rest[closeIdx+1:]; strings.HasPrefix(tail, ":") {
+						if pNum, err := strconv.Atoi(tail[1:]); err == nil && pNum >= 1 && pNum <= 65535 {
+							jPort = pNum
+						}
+					}
+				}
+			} else if strings.Count(rest, ":") == 1 {
+				if h, pStr, ok := strings.Cut(rest, ":"); ok {
+					if pNum, err := strconv.Atoi(pStr); err == nil && pNum >= 1 && pNum <= 65535 {
+						jHost = h
 						jPort = pNum
 					}
 				}
 			}
-		} else if strings.Count(rest, ":") == 1 {
-			if h, pStr, ok := strings.Cut(rest, ":"); ok {
-				if pNum, err := strconv.Atoi(pStr); err == nil && pNum >= 1 && pNum <= 65535 {
-					jHost = h
-					jPort = pNum
-				}
+			if id, ok := lookup[strings.ToLower(jHost)]; ok {
+				return id
 			}
+			if id, ok := lookup[strings.ToLower(fmt.Sprintf("%s:%d", jHost, jPort))]; ok {
+				return id
+			}
+			// Only auto-create an inline jump profile if it looks like a real IP/FQDN (contains '.' or ':').
+			if !strings.ContainsAny(jHost, ".:") {
+				return ""
+			}
+			if _, err := cleanHost(jHost); err != nil {
+				return ""
+			}
+			if jUser == "" {
+				jUser = "root"
+			}
+			jp, err := normalize(Profile{
+				Name:  jHost,
+				Group: "跳板机",
+				Host:  jHost,
+				Port:  jPort,
+				User:  jUser,
+				Auth:  "password",
+			})
+			if err != nil {
+				return ""
+			}
+			id, err := newID()
+			if err != nil {
+				return ""
+			}
+			jp.ID = id
+			listIdx := len(list)
+			list = append(list, jp)
+			byID[jp.ID] = listIdx
+			profilesDirty = true
+			registerLookup(jp)
+			pairs = append(pairs, savedEntry{listIdx: listIdx})
+			return jp.ID
 		}
-		if id, ok := lookup[strings.ToLower(jHost)]; ok {
-			return id
-		}
-		if id, ok := lookup[strings.ToLower(fmt.Sprintf("%s:%d", jHost, jPort))]; ok {
-			return id
-		}
-		// Only auto-create an inline jump profile if it looks like a real IP/FQDN (contains '.' or ':').
-		if !strings.ContainsAny(jHost, ".:") {
-			return ""
-		}
-		if _, err := cleanHost(jHost); err != nil {
-			return ""
-		}
-		if jUser == "" {
-			jUser = "root"
-		}
-		jp, err := SaveProfile(Profile{
-			Name:  jHost,
-			Group: "跳板机",
-			Host:  jHost,
-			Port:  jPort,
-			User:  jUser,
-			Auth:  "password",
-		})
-		if err != nil {
-			return ""
-		}
-		registerLookup(jp)
-		pairs = append(pairs, savedEntry{profile: jp})
-		return jp.ID
-	}
 
-	// Second pass: link ProxyJump references (including multi-hop chains like "bastion1,bastion2")
-	for i := range pairs {
-		rawJump := strings.TrimSpace(pairs[i].entry.ProxyJump)
-		if rawJump == "" {
-			continue
-		}
-		hops := strings.FieldsFunc(rawJump, func(r rune) bool { return r == ',' || r == ';' })
-		var prevID string
-		for _, hop := range hops {
-			jid := resolveOrCreateJump(hop, pairs[i].profile.User)
-			if jid == "" || jid == pairs[i].profile.ID {
+		// Second pass: link ProxyJump references in memory (including multi-hop chains like "bastion1,bastion2")
+		for i := range pairs {
+			rawJump := strings.TrimSpace(pairs[i].entry.ProxyJump)
+			if rawJump == "" {
 				continue
 			}
-			// Chain intermediate hops if multi-hop and hop doesn't already have a jump parent
-			if prevID != "" && prevID != jid {
-				if hp, ok, err := GetProfile(jid); err == nil && ok && hp.JumpHostID == "" {
-					hp.JumpHostID = prevID
-					_, _ = SaveProfile(hp)
+			selfID := list[pairs[i].listIdx].ID
+			selfUser := list[pairs[i].listIdx].User
+			hops := strings.FieldsFunc(rawJump, func(r rune) bool { return r == ',' || r == ';' })
+			var prevID string
+			for _, hop := range hops {
+				jid := resolveOrCreateJump(hop, selfUser)
+				if jid == "" || jid == selfID {
+					continue
 				}
+				// Chain intermediate hops if multi-hop and hop doesn't already have a jump parent
+				if prevID != "" && prevID != jid {
+					if hopIdx, ok := byID[jid]; ok && list[hopIdx].JumpHostID == "" {
+						list[hopIdx].JumpHostID = prevID
+						profilesDirty = true
+					}
+				}
+				prevID = jid
 			}
-			prevID = jid
-		}
-		if prevID != "" && prevID != pairs[i].profile.ID {
-			pairs[i].profile.JumpHostID = prevID
-			if updated, err := SaveProfile(pairs[i].profile); err == nil {
-				pairs[i].profile = updated
+			if prevID != "" && prevID != selfID {
+				list[pairs[i].listIdx].JumpHostID = prevID
+				profilesDirty = true
 			}
 		}
-	}
 
-	created := make([]Profile, 0, len(pairs))
-	for _, pr := range pairs {
-		created = append(created, pr.profile)
+		var replacements []storeReplacement
+		if profilesDirty {
+			data, err := marshalProfiles(list)
+			if err != nil {
+				return err
+			}
+			replacements = append(replacements, storeReplacement{configPath(dir, "profiles.json"), data})
+		}
+		if vaultDirty {
+			data, err := marshalProtected(credentialVault{Items: vault})
+			if err != nil {
+				return err
+			}
+			replacements = append(replacements, storeReplacement{credentialsVaultPath(dir), data})
+		}
+		if err := commitStoreReplacements(replacements); err != nil {
+			return err
+		}
+
+		created = make([]Profile, 0, len(pairs))
+		for _, pr := range pairs {
+			created = append(created, list[pr.listIdx])
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if created == nil {
+		created = []Profile{}
 	}
 	return created, nil
 }
@@ -1555,6 +1656,37 @@ func containsOpenSSHDirectives(text string) bool {
 		(strings.Contains(lower, "hostname") || strings.Contains(lower, "identityfile") || strings.Contains(lower, "proxyjump"))
 }
 
+func sshConfigHostsToImported(entries []SSHConfigHost) []ImportedHost {
+	out := make([]ImportedHost, 0, len(entries))
+	for _, e := range entries {
+		auth := "agent"
+		if e.PasswordAuth {
+			auth = "password"
+		}
+		if e.IdentityFile != "" {
+			auth = "key"
+		}
+		var tunnels []TunnelRule
+		if len(e.Tunnels) > 0 {
+			tunnels = append([]TunnelRule(nil), e.Tunnels...)
+		}
+		out = append(out, ImportedHost{
+			Name:         e.Alias,
+			Host:         e.HostName,
+			Port:         e.Port,
+			User:         e.User,
+			Auth:         auth,
+			KeyPath:      e.IdentityFile,
+			ProxyJump:    e.ProxyJump,
+			ForwardAgent: e.ForwardAgent,
+			KeepAliveSec: e.KeepAliveSec,
+			Tunnels:      tunnels,
+			SourceFormat: "OpenSSH",
+		})
+	}
+	return out
+}
+
 func parseOpenSSHConfigText(text string) []ImportedHost {
 	tmp, err := os.CreateTemp("", "shell-sshcfg-*")
 	if err != nil {
@@ -1567,29 +1699,7 @@ func parseOpenSSHConfigText(text string) []ImportedHost {
 	if err != nil {
 		return nil
 	}
-	out := make([]ImportedHost, 0, len(entries))
-	for _, e := range entries {
-		auth := "agent"
-		if e.PasswordAuth {
-			auth = "password"
-		}
-		if e.IdentityFile != "" {
-			auth = "key"
-		}
-		out = append(out, ImportedHost{
-			Name:         e.Alias,
-			Host:         e.HostName,
-			Port:         e.Port,
-			User:         e.User,
-			Auth:         auth,
-			KeyPath:      e.IdentityFile,
-			ProxyJump:    e.ProxyJump,
-			ForwardAgent: e.ForwardAgent,
-			KeepAliveSec: e.KeepAliveSec,
-			SourceFormat: "OpenSSH",
-		})
-	}
-	return out
+	return sshConfigHostsToImported(entries)
 }
 
 // --- 10. Plain text lines (`user@host:port` or `ssh -p 2222 user@host`) ---

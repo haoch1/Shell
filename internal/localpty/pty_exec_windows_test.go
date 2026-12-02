@@ -56,4 +56,28 @@ func TestLocalPTY_ExecInPTYRealConPTY(t *testing.T) {
 	if !resWrap.Interactive || !strings.Contains(resWrap.Output, "WRAP_OK_"+longArg) {
 		t.Fatalf("unexpected wrapped ConPTY ExecInPTY result: %+v", resWrap)
 	}
+
+	// Output > maxBytes (small 1 KiB cap) must still detect prompt in the 8 KiB sliding tail instead of timing out!
+	resBig, err := sess.ExecInPTY(ctx, `for /L %i in (1,1,80) do @echo LINE_%i_012345678901234567890123456789`, 1024, nil)
+	if err != nil {
+		t.Fatalf("ExecInPTY(oversized) failed: %v", err)
+	}
+	if resBig.StillRunning {
+		t.Fatalf("ExecInPTY(oversized) timed out instead of detecting prompt in sliding tail: %+v", resBig)
+	}
+	if !strings.Contains(resBig.Output, "已截断") {
+		t.Fatalf("expected truncation marker for oversized output, got %q", resBig.Output)
+	}
+
+	// Exiting the local shell mid-command must return promptly via <-s.done instead of hanging until deadline!
+	exitCtx, exitCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer exitCancel()
+	t0 := time.Now()
+	_, err = sess.ExecInPTY(exitCtx, "exit", 4096, nil)
+	if err == nil {
+		t.Fatal("expected error when local shell exits mid-command")
+	}
+	if time.Since(t0) > 3500*time.Millisecond {
+		t.Fatalf("ExecInPTY took too long to return after shell exit: %v", time.Since(t0))
+	}
 }

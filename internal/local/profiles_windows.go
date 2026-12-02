@@ -29,30 +29,31 @@ type TunnelRule struct {
 
 // Profile stores a saved SSH host configuration (without plaintext secrets).
 type Profile struct {
-	ID             string       `json:"id"`
-	Name           string       `json:"name"`
-	Group          string       `json:"group,omitempty"`
-	Tags           []string     `json:"tags,omitempty"`
-	Color          string       `json:"color,omitempty"` // "", "blue", "green", "orange", "red", "purple", "gray"
-	Icon           string       `json:"icon,omitempty"`  // "", "server", "linux", "docker", "database", "cloud", "gpu", "bastion", "terminal", "globe"
-	Pinned         bool         `json:"pinned,omitempty"`
-	Host           string       `json:"host"`
-	Port           int          `json:"port"`
-	User           string       `json:"user"`
-	Auth           string       `json:"auth"` // "password", "key", "agent"
-	KeyPath        string       `json:"keyPath,omitempty"`
-	JumpHostID     string       `json:"jumpHostId,omitempty"`
-	ProxyType      string       `json:"proxyType,omitempty"` // "", "none", "socks5", "http"
-	ProxyHost      string       `json:"proxyHost,omitempty"`
-	ProxyPort      int          `json:"proxyPort,omitempty"`
-	ProxyUser      string       `json:"proxyUser,omitempty"`
-	ForwardAgent   bool         `json:"forwardAgent,omitempty"`
-	KeepAliveSec   int          `json:"keepAliveSec,omitempty"`
-	StartupCommand string       `json:"startupCommand,omitempty"`
-	Notes          string       `json:"notes,omitempty"`
-	AgentAccess    string       `json:"agentAccess,omitempty"` // "", "readonly", "allow", "deny"
-	Tunnels        []TunnelRule `json:"tunnels,omitempty"`
-	LastUsedAt     int64        `json:"lastUsedAt,omitempty"`
+	ID               string       `json:"id"`
+	Name             string       `json:"name"`
+	Group            string       `json:"group,omitempty"`
+	Tags             []string     `json:"tags,omitempty"`
+	Color            string       `json:"color,omitempty"` // "", "blue", "green", "orange", "red", "purple", "gray"
+	Icon             string       `json:"icon,omitempty"`  // "", "server", "linux", "docker", "database", "cloud", "gpu", "bastion", "terminal", "globe"
+	Pinned           bool         `json:"pinned,omitempty"`
+	Host             string       `json:"host"`
+	Port             int          `json:"port"`
+	User             string       `json:"user"`
+	Auth             string       `json:"auth"` // "password", "key", "agent"
+	KeyPath          string       `json:"keyPath,omitempty"`
+	JumpHostID       string       `json:"jumpHostId,omitempty"`
+	ProxyType        string       `json:"proxyType,omitempty"` // "", "none", "socks5", "http"
+	ProxyHost        string       `json:"proxyHost,omitempty"`
+	ProxyPort        int          `json:"proxyPort,omitempty"`
+	ProxyUser        string       `json:"proxyUser,omitempty"`
+	HasProxyPassword bool         `json:"hasProxyPassword,omitempty"`
+	ForwardAgent     bool         `json:"forwardAgent,omitempty"`
+	KeepAliveSec     int          `json:"keepAliveSec,omitempty"`
+	StartupCommand   string       `json:"startupCommand,omitempty"`
+	Notes            string       `json:"notes,omitempty"`
+	AgentAccess      string       `json:"agentAccess,omitempty"` // "", "readonly", "allow", "deny"
+	Tunnels          []TunnelRule `json:"tunnels,omitempty"`
+	LastUsedAt       int64        `json:"lastUsedAt,omitempty"`
 }
 
 const profileLimit = 4 << 20
@@ -163,10 +164,12 @@ func normalize(p Profile) (Profile, error) {
 		p.ProxyHost = ""
 		p.ProxyPort = 0
 		p.ProxyUser = ""
+		p.HasProxyPassword = false
 	case "direct", "system":
 		p.ProxyHost = ""
 		p.ProxyPort = 0
 		p.ProxyUser = ""
+		p.HasProxyPassword = false
 	case "socks5", "http":
 		if p.ProxyHost == "" || p.ProxyPort < 1 || p.ProxyPort > 65535 {
 			return p, errors.New("启用 SOCKS5/HTTP 代理时请填写有效代理地址和端口")
@@ -292,14 +295,22 @@ func readProfiles(dir string) ([]Profile, error) {
 }
 
 func writeProfiles(dir string, profiles []Profile) error {
-	data, err := json.MarshalIndent(profiles, "", "  ")
+	data, err := marshalProfiles(profiles)
 	if err != nil {
 		return err
 	}
-	if len(data) > profileLimit {
-		return errors.New("连接配置超过 4 MiB 容量")
-	}
 	return writeAtomic(configPath(dir, "profiles.json"), data)
+}
+
+func marshalProfiles(profiles []Profile) ([]byte, error) {
+	data, err := json.MarshalIndent(profiles, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > profileLimit {
+		return nil, errors.New("连接配置超过 4 MiB 容量")
+	}
+	return data, nil
 }
 
 func Profiles() ([]Profile, error) {
@@ -352,8 +363,15 @@ func SaveProfile(p Profile) (Profile, error) {
 		}
 		for i := range list {
 			if list[i].ID == p.ID {
+				var dropSecrets []string
 				if identityKey(list[i]) != identityKey(p) {
-					if err := removeSecret(dir, p.ID); err != nil {
+					dropSecrets = append(dropSecrets, p.ID)
+				}
+				if (list[i].ProxyType == "socks5" || list[i].ProxyType == "http") && p.ProxyType != "socks5" && p.ProxyType != "http" {
+					dropSecrets = append(dropSecrets, proxySecretKey(p.ID))
+				}
+				if len(dropSecrets) > 0 {
+					if err := removeSecrets(dir, dropSecrets); err != nil {
 						return err
 					}
 				}
@@ -410,6 +428,7 @@ func DuplicateProfile(id string) (Profile, error) {
 				clone.ID = newid
 				clone.Name = item.Name + " 副本"
 				clone.Pinned = false
+				clone.HasProxyPassword = false
 				clone.LastUsedAt = 0
 				if len(item.Tags) > 0 {
 					clone.Tags = append([]string(nil), item.Tags...)
@@ -441,7 +460,7 @@ func DeleteProfile(id string) error {
 		}
 		for i := range list {
 			if list[i].ID == id {
-				if err := removeSecret(dir, id); err != nil {
+				if err := removeSecrets(dir, []string{id, proxySecretKey(id)}); err != nil {
 					return err
 				}
 				next := append(list[:i], list[i+1:]...)
@@ -490,7 +509,11 @@ func DeleteProfiles(ids []string) error {
 			next = append(next, item)
 		}
 		if len(removed) > 0 {
-			if err := removeSecrets(dir, removed); err != nil {
+			dropKeys := make([]string, 0, len(removed)*2)
+			for _, rid := range removed {
+				dropKeys = append(dropKeys, rid, proxySecretKey(rid))
+			}
+			if err := removeSecrets(dir, dropKeys); err != nil {
 				return err
 			}
 		}

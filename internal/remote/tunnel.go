@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type TunnelStatus struct {
 type activeTunnel struct {
 	spec     TunnelSpec
 	listener net.Listener
+	ctx      context.Context
+	cancel   context.CancelFunc
 	active   atomic.Bool
 	conns    atomic.Int64
 	bytesIn  atomic.Int64
@@ -81,6 +84,9 @@ func (t *activeTunnel) untrack(c net.Conn) {
 
 func (t *activeTunnel) close() {
 	t.active.Store(false)
+	if t.cancel != nil {
+		t.cancel()
+	}
 	if t.listener != nil {
 		_ = t.listener.Close()
 	}
@@ -105,32 +111,46 @@ func (s *Session) StartTunnel(spec TunnelSpec) (TunnelStatus, error) {
 	if spec.ID == "" {
 		return TunnelStatus{}, errors.New("转发规则缺少 ID")
 	}
-	if spec.BindPort < 1 || spec.BindPort > 65535 {
-		return TunnelStatus{}, errors.New("监听端口必须在 1 到 65535 之间")
+	if spec.BindPort < 0 || spec.BindPort > 65535 {
+		return TunnelStatus{}, errors.New("监听端口必须在 0 到 65535 之间")
 	}
+	switch spec.Mode {
+	case "local", "remote":
+		if spec.TargetHost == "" {
+			spec.TargetHost = "127.0.0.1"
+		}
+		if spec.TargetPort < 1 || spec.TargetPort > 65535 {
+			return TunnelStatus{}, errors.New("目标端口必须在 1 到 65535 之间")
+		}
+	case "dynamic":
+	default:
+		return TunnelStatus{}, errors.New("不支持的端口转发模式")
+	}
+
+	// Stop and remove any existing tunnel with the same ID BEFORE binding so restarting on the same port never hits EADDRINUSE.
+	s.tunnelMu.Lock()
+	if s.closed.Load() {
+		s.tunnelMu.Unlock()
+		return TunnelStatus{}, net.ErrClosed
+	}
+	prev := s.tunnels[spec.ID]
+	delete(s.tunnels, spec.ID)
+	s.tunnelMu.Unlock()
+	if prev != nil {
+		prev.close()
+	}
+
 	bindAddr := net.JoinHostPort(spec.BindHost, strconv.Itoa(spec.BindPort))
 
 	var ln net.Listener
 	var err error
 	switch spec.Mode {
 	case "local":
-		if spec.TargetHost == "" {
-			spec.TargetHost = "127.0.0.1"
-		}
-		if spec.TargetPort < 1 || spec.TargetPort > 65535 {
-			return TunnelStatus{}, errors.New("目标端口必须在 1 到 65535 之间")
-		}
 		ln, err = net.Listen("tcp", bindAddr)
 		if err != nil {
 			return TunnelStatus{}, fmt.Errorf("监听本地 %s 失败：%w", bindAddr, err)
 		}
 	case "remote":
-		if spec.TargetHost == "" {
-			spec.TargetHost = "127.0.0.1"
-		}
-		if spec.TargetPort < 1 || spec.TargetPort > 65535 {
-			return TunnelStatus{}, errors.New("目标端口必须在 1 到 65535 之间")
-		}
 		ln, err = s.client.Listen("tcp", bindAddr)
 		if err != nil {
 			return TunnelStatus{}, fmt.Errorf("远端监听 %s 失败：%w", bindAddr, err)
@@ -140,23 +160,51 @@ func (s *Session) StartTunnel(spec TunnelSpec) (TunnelStatus, error) {
 		if err != nil {
 			return TunnelStatus{}, fmt.Errorf("启动 SOCKS5 监听 %s 失败：%w", bindAddr, err)
 		}
-	default:
-		return TunnelStatus{}, errors.New("不支持的端口转发模式")
 	}
 
+	// Populate actual bound port when BindPort == 0 (ephemeral port).
+	if spec.BindPort == 0 && ln.Addr() != nil {
+		if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+			spec.BindPort = tcpAddr.Port
+		} else if _, portStr, splitErr := net.SplitHostPort(ln.Addr().String()); splitErr == nil {
+			if p, convErr := strconv.Atoi(portStr); convErr == nil && p > 0 {
+				spec.BindPort = p
+			}
+		}
+	}
+
+	parentCtx := s.sessionCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	tCtx, tCancel := context.WithCancel(parentCtx)
 	at := &activeTunnel{
 		spec:     spec,
 		listener: ln,
+		ctx:      tCtx,
+		cancel:   tCancel,
 		openSet:  make(map[net.Conn]struct{}),
 	}
 	at.active.Store(true)
 
 	s.tunnelMu.Lock()
+	if s.closed.Load() {
+		s.tunnelMu.Unlock()
+		at.close()
+		return TunnelStatus{}, net.ErrClosed
+	}
+	if s.tunnels == nil {
+		s.tunnels = make(map[string]*activeTunnel)
+	}
+	var raced *activeTunnel
 	if existing := s.tunnels[spec.ID]; existing != nil {
-		existing.close()
+		raced = existing
 	}
 	s.tunnels[spec.ID] = at
 	s.tunnelMu.Unlock()
+	if raced != nil {
+		raced.close()
+	}
 
 	go s.serveTunnel(at)
 	return at.status(), nil
@@ -191,19 +239,25 @@ func (s *Session) serveTunnel(t *activeTunnel) {
 			}()
 			switch t.spec.Mode {
 			case "local":
-				dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				dialCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
 				outConn, err := s.client.DialContext(dialCtx, "tcp", targetAddr)
 				cancel()
 				if err != nil {
-					t.lastErr.Store(err.Error())
+					if t.ctx.Err() == nil {
+						t.lastErr.Store(err.Error())
+					}
 					return
 				}
 				t.pipe(c, outConn)
 			case "remote":
+				dialCtx, cancel := context.WithTimeout(t.ctx, 10*time.Second)
 				dialer := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-				outConn, err := dialer.Dial("tcp", targetAddr)
+				outConn, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
+				cancel()
 				if err != nil {
-					t.lastErr.Store(err.Error())
+					if t.ctx.Err() == nil {
+						t.lastErr.Store(err.Error())
+					}
 					return
 				}
 				if tcp, ok := outConn.(*net.TCPConn); ok {
@@ -309,11 +363,17 @@ func (s *Session) handleSOCKS5(t *activeTunnel, c net.Conn) {
 	}
 	dest := net.JoinHostPort(host, strconv.Itoa(port))
 
-	dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	dialCtx, cancel := context.WithTimeout(t.ctx, 15*time.Second)
 	outConn, err := s.client.DialContext(dialCtx, "tcp", dest)
 	cancel()
 	if err != nil {
-		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		if t.ctx.Err() == nil {
+			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		}
+		return
+	}
+	if t.ctx.Err() != nil {
+		_ = outConn.Close()
 		return
 	}
 	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
@@ -341,6 +401,12 @@ func (s *Session) ListTunnels() []TunnelStatus {
 	for _, t := range s.tunnels {
 		out = append(out, t.status())
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ID != out[j].ID {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out
 }
 

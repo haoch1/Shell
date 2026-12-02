@@ -23,6 +23,7 @@ import (
 	"github.com/haoch1/Shell/internal/remote"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/windows"
 )
 
 type liveSession struct {
@@ -413,61 +414,69 @@ func (a *App) OpenDataDir() error {
 // --- Profiles ---
 
 type ProfileView struct {
-	ID             string             `json:"id"`
-	Name           string             `json:"name"`
-	Group          string             `json:"group,omitempty"`
-	Tags           []string           `json:"tags,omitempty"`
-	Color          string             `json:"color,omitempty"`
-	Icon           string             `json:"icon,omitempty"`
-	Pinned         bool               `json:"pinned,omitempty"`
-	Host           string             `json:"host"`
-	Port           int                `json:"port"`
-	User           string             `json:"user"`
-	Auth           string             `json:"auth"`
-	KeyPath        string             `json:"keyPath,omitempty"`
-	JumpHostID     string             `json:"jumpHostId,omitempty"`
-	ProxyType      string             `json:"proxyType,omitempty"`
-	ProxyHost      string             `json:"proxyHost,omitempty"`
-	ProxyPort      int                `json:"proxyPort,omitempty"`
-	ProxyUser      string             `json:"proxyUser,omitempty"`
-	ForwardAgent   bool               `json:"forwardAgent,omitempty"`
-	KeepAliveSec   int                `json:"keepAliveSec,omitempty"`
-	StartupCommand string             `json:"startupCommand,omitempty"`
-	Notes          string             `json:"notes,omitempty"`
-	AgentAccess    string             `json:"agentAccess,omitempty"`
-	Tunnels        []local.TunnelRule `json:"tunnels,omitempty"`
-	LastUsedAt     int64              `json:"lastUsedAt,omitempty"`
-	Remembered     bool               `json:"remembered"`
+	ID               string             `json:"id"`
+	Name             string             `json:"name"`
+	Group            string             `json:"group,omitempty"`
+	Tags             []string           `json:"tags,omitempty"`
+	Color            string             `json:"color,omitempty"`
+	Icon             string             `json:"icon,omitempty"`
+	Pinned           bool               `json:"pinned,omitempty"`
+	Host             string             `json:"host"`
+	Port             int                `json:"port"`
+	User             string             `json:"user"`
+	Auth             string             `json:"auth"`
+	KeyPath          string             `json:"keyPath,omitempty"`
+	JumpHostID       string             `json:"jumpHostId,omitempty"`
+	ProxyType        string             `json:"proxyType,omitempty"`
+	ProxyHost        string             `json:"proxyHost,omitempty"`
+	ProxyPort        int                `json:"proxyPort,omitempty"`
+	ProxyUser        string             `json:"proxyUser,omitempty"`
+	HasProxyPassword bool               `json:"hasProxyPassword,omitempty"`
+	ForwardAgent     bool               `json:"forwardAgent,omitempty"`
+	KeepAliveSec     int                `json:"keepAliveSec,omitempty"`
+	StartupCommand   string             `json:"startupCommand,omitempty"`
+	Notes            string             `json:"notes,omitempty"`
+	AgentAccess      string             `json:"agentAccess,omitempty"`
+	Tunnels          []local.TunnelRule `json:"tunnels,omitempty"`
+	LastUsedAt       int64              `json:"lastUsedAt,omitempty"`
+	Remembered       bool               `json:"remembered"`
 }
 
 func view(p local.Profile) (ProfileView, error) {
 	saved, err := local.HasSecret(p.ID)
+	hasProxyPassword := p.HasProxyPassword
+	if !hasProxyPassword && (p.ProxyType == "socks5" || p.ProxyType == "http") && p.ID != "" {
+		if ok, pErr := local.HasProxySecret(p.ID); pErr == nil {
+			hasProxyPassword = ok
+		}
+	}
 	return ProfileView{
-		ID:             p.ID,
-		Name:           p.Name,
-		Group:          p.Group,
-		Tags:           p.Tags,
-		Color:          p.Color,
-		Icon:           p.Icon,
-		Pinned:         p.Pinned,
-		Host:           p.Host,
-		Port:           p.Port,
-		User:           p.User,
-		Auth:           p.Auth,
-		KeyPath:        p.KeyPath,
-		JumpHostID:     p.JumpHostID,
-		ProxyType:      p.ProxyType,
-		ProxyHost:      p.ProxyHost,
-		ProxyPort:      p.ProxyPort,
-		ProxyUser:      p.ProxyUser,
-		ForwardAgent:   p.ForwardAgent,
-		KeepAliveSec:   p.KeepAliveSec,
-		StartupCommand: p.StartupCommand,
-		Notes:          p.Notes,
-		AgentAccess:    p.AgentAccess,
-		Tunnels:        p.Tunnels,
-		LastUsedAt:     p.LastUsedAt,
-		Remembered:     saved,
+		ID:               p.ID,
+		Name:             p.Name,
+		Group:            p.Group,
+		Tags:             p.Tags,
+		Color:            p.Color,
+		Icon:             p.Icon,
+		Pinned:           p.Pinned,
+		Host:             p.Host,
+		Port:             p.Port,
+		User:             p.User,
+		Auth:             p.Auth,
+		KeyPath:          p.KeyPath,
+		JumpHostID:       p.JumpHostID,
+		ProxyType:        p.ProxyType,
+		ProxyHost:        p.ProxyHost,
+		ProxyPort:        p.ProxyPort,
+		ProxyUser:        p.ProxyUser,
+		HasProxyPassword: hasProxyPassword,
+		ForwardAgent:     p.ForwardAgent,
+		KeepAliveSec:     p.KeepAliveSec,
+		StartupCommand:   p.StartupCommand,
+		Notes:            p.Notes,
+		AgentAccess:      p.AgentAccess,
+		Tunnels:          p.Tunnels,
+		LastUsedAt:       p.LastUsedAt,
+		Remembered:       saved,
 	}, err
 }
 
@@ -476,9 +485,12 @@ func (a *App) Profiles() ([]ProfileView, error) {
 	if err != nil {
 		return nil, err
 	}
-	ids := make([]string, len(rows))
-	for i, p := range rows {
-		ids[i] = p.ID
+	ids := make([]string, 0, len(rows)*2)
+	for _, p := range rows {
+		ids = append(ids, p.ID)
+		if p.ID != "" && (p.ProxyType == "socks5" || p.ProxyType == "http") {
+			ids = append(ids, "proxy:"+p.ID)
+		}
 	}
 	savedMap, err := local.SecretIDs(ids)
 	if err != nil {
@@ -486,38 +498,57 @@ func (a *App) Profiles() ([]ProfileView, error) {
 	}
 	result := make([]ProfileView, 0, len(rows))
 	for _, p := range rows {
+		hasProxyPassword := p.HasProxyPassword
+		if !hasProxyPassword && (p.ProxyType == "socks5" || p.ProxyType == "http") {
+			hasProxyPassword = savedMap["proxy:"+p.ID]
+		}
 		result = append(result, ProfileView{
-			ID:             p.ID,
-			Name:           p.Name,
-			Group:          p.Group,
-			Tags:           p.Tags,
-			Color:          p.Color,
-			Icon:           p.Icon,
-			Pinned:         p.Pinned,
-			Host:           p.Host,
-			Port:           p.Port,
-			User:           p.User,
-			Auth:           p.Auth,
-			KeyPath:        p.KeyPath,
-			JumpHostID:     p.JumpHostID,
-			ProxyType:      p.ProxyType,
-			ProxyHost:      p.ProxyHost,
-			ProxyPort:      p.ProxyPort,
-			ProxyUser:      p.ProxyUser,
-			ForwardAgent:   p.ForwardAgent,
-			KeepAliveSec:   p.KeepAliveSec,
-			StartupCommand: p.StartupCommand,
-			Notes:          p.Notes,
-			AgentAccess:    p.AgentAccess,
-			Tunnels:        p.Tunnels,
-			LastUsedAt:     p.LastUsedAt,
-			Remembered:     savedMap[p.ID],
+			ID:               p.ID,
+			Name:             p.Name,
+			Group:            p.Group,
+			Tags:             p.Tags,
+			Color:            p.Color,
+			Icon:             p.Icon,
+			Pinned:           p.Pinned,
+			Host:             p.Host,
+			Port:             p.Port,
+			User:             p.User,
+			Auth:             p.Auth,
+			KeyPath:          p.KeyPath,
+			JumpHostID:       p.JumpHostID,
+			ProxyType:        p.ProxyType,
+			ProxyHost:        p.ProxyHost,
+			ProxyPort:        p.ProxyPort,
+			ProxyUser:        p.ProxyUser,
+			HasProxyPassword: hasProxyPassword,
+			ForwardAgent:     p.ForwardAgent,
+			KeepAliveSec:     p.KeepAliveSec,
+			StartupCommand:   p.StartupCommand,
+			Notes:            p.Notes,
+			AgentAccess:      p.AgentAccess,
+			Tunnels:          p.Tunnels,
+			LastUsedAt:       p.LastUsedAt,
+			Remembered:       savedMap[p.ID],
 		})
 	}
 	return result, nil
 }
 
+func preserveProxyPasswordFlag(p *local.Profile) {
+	if p == nil || p.HasProxyPassword || strings.TrimSpace(p.ID) == "" {
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(p.ProxyType))
+	if mode != "socks5" && mode != "http" {
+		return
+	}
+	if has, err := local.HasProxySecret(p.ID); err == nil && has {
+		p.HasProxyPassword = true
+	}
+}
+
 func (a *App) SaveProfile(p local.Profile) (ProfileView, error) {
+	preserveProxyPasswordFlag(&p)
 	saved, err := local.SaveProfile(p)
 	if err != nil {
 		return ProfileView{}, err
@@ -552,6 +583,7 @@ func (a *App) SaveProfileWithSecret(p local.Profile, secret string, remember boo
 			}
 		}
 	}
+	preserveProxyPasswordFlag(&p)
 	saved, err := local.SaveProfile(p)
 	if err != nil {
 		return ProfileView{}, err
@@ -612,6 +644,36 @@ func (a *App) ForgetSecret(id string) error {
 		a.retirePooledJumpsByProfile(id)
 	}
 	return err
+}
+
+func (a *App) SaveProxySecret(profileID, secret string) error {
+	if err := local.SaveProxySecret(profileID, secret); err != nil {
+		return err
+	}
+	a.invalidateProfileCache()
+	if id := strings.TrimSpace(profileID); id == "" || strings.EqualFold(id, "global") {
+		a.retirePooledJumpsByProfile("")
+	} else {
+		a.retirePooledJumpsByProfile(id)
+	}
+	return nil
+}
+
+func (a *App) LoadProxySecret(profileID string) (string, error) {
+	return local.LoadProxySecret(profileID)
+}
+
+func (a *App) DeleteProxySecret(profileID string) error {
+	if err := local.DeleteProxySecret(profileID); err != nil {
+		return err
+	}
+	a.invalidateProfileCache()
+	if id := strings.TrimSpace(profileID); id == "" || strings.EqualFold(id, "global") {
+		a.retirePooledJumpsByProfile("")
+	} else {
+		a.retirePooledJumpsByProfile(id)
+	}
+	return nil
 }
 
 func (a *App) PickKey() (string, error) {
@@ -681,6 +743,9 @@ func (a *App) challenge(ctx context.Context, id, host, user, instruction string,
 	if len(questions) == 0 {
 		return []string{}, nil
 	}
+	if a.ctx == nil {
+		return nil, errors.New("当前界面未就绪，无法完成交互式认证")
+	}
 	ch := make(chan challengeReply, 1)
 	a.mu.Lock()
 	a.challenges[id] = ch
@@ -720,6 +785,9 @@ func (a *App) confirmChanged(ctx context.Context, id, host, algo, newFingerprint
 }
 
 func (a *App) confirmHostKey(ctx context.Context, id, host, algo, fingerprint, oldFingerprint string, changed bool) bool {
+	if a.ctx == nil {
+		return false
+	}
 	ch := make(chan bool, 1)
 	a.mu.Lock()
 	a.verify[id] = ch
@@ -758,11 +826,19 @@ func effectiveProxyConfig(p local.Profile, st local.AppSettings) remote.ProxyCon
 	case "system":
 		return remote.ProxyConfig{Type: "system"}
 	case "socks5", "http":
+		password := ""
+		if strings.TrimSpace(p.ID) != "" {
+			target := local.ProxyTargetFingerprint(mode, p.ProxyHost, p.ProxyPort, p.ProxyUser)
+			if sec, err := local.LoadProxySecretForTarget(p.ID, target); err == nil {
+				password = sec
+			}
+		}
 		return remote.ProxyConfig{
-			Type: mode,
-			Host: p.ProxyHost,
-			Port: p.ProxyPort,
-			User: p.ProxyUser,
+			Type:     mode,
+			Host:     p.ProxyHost,
+			Port:     p.ProxyPort,
+			User:     strings.TrimSpace(p.ProxyUser),
+			Password: password,
 		}
 	default:
 		// Inherit global proxy routing preference ("direct", "system", "socks5", or "http")
@@ -774,11 +850,17 @@ func effectiveProxyConfig(p local.Profile, st local.AppSettings) remote.ProxyCon
 			return remote.ProxyConfig{Type: "system"}
 		}
 		if (gMode == "socks5" || gMode == "http") && st.ProxyHost != "" && st.ProxyPort > 0 {
+			password := ""
+			target := local.ProxyTargetFingerprint(gMode, st.ProxyHost, st.ProxyPort, st.ProxyUser)
+			if sec, err := local.LoadProxySecretForTarget("global", target); err == nil {
+				password = sec
+			}
 			return remote.ProxyConfig{
-				Type: gMode,
-				Host: st.ProxyHost,
-				Port: st.ProxyPort,
-				User: st.ProxyUser,
+				Type:     gMode,
+				Host:     st.ProxyHost,
+				Port:     st.ProxyPort,
+				User:     strings.TrimSpace(st.ProxyUser),
+				Password: password,
 			}
 		}
 		return remote.ProxyConfig{Type: "direct"}
@@ -915,6 +997,12 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 		Challenge: func(user, instruction string, questions []string, echo []bool) ([]string, error) {
 			return a.challenge(ctx, id, p.Host, user, instruction, questions, echo)
 		},
+		ChallengeWithHost: func(host, user, instruction string, questions []string, echo []bool) ([]string, error) {
+			if strings.TrimSpace(host) == "" {
+				host = p.Host
+			}
+			return a.challenge(ctx, id, host, user, instruction, questions, echo)
+		},
 		OnReady: func(ready *remote.Session) {
 			a.mu.Lock()
 			active := a.live[id] == entry
@@ -979,7 +1067,7 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 			}
 		}
 		if rem && sec != "" && prof.ID != "" && prof.Auth != "agent" {
-			if err := local.RememberSecret(prof, sec); err != nil {
+			if err := local.RememberSecret(prof, sec); err != nil && a.ctx != nil {
 				runtime.EventsEmit(a.ctx, "shell:notice", "连接已建立，但未能记住凭据："+err.Error())
 			}
 		}
@@ -996,12 +1084,107 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 				TargetHost: tr.TargetHost,
 				TargetPort: tr.TargetPort,
 			})
-			if tErr != nil {
+			if tErr != nil && a.ctx != nil {
 				runtime.EventsEmit(a.ctx, "shell:notice", fmt.Sprintf("自动启动端口转发「%s」失败：%v", tr.Name, tErr))
 			}
 		}
 	}(p, secret, remember, s)
 	return nil
+}
+
+// TestConnection tests SSH reachability, authentication, and non-interactive keepalive RTT (ms)
+// for a draft or saved profile (resolving jump chain, proxy, stored secret, and host-key trust).
+func (a *App) TestConnection(p local.Profile, secret string) (int64, error) {
+	p.Host = strings.TrimSpace(p.Host)
+	p.User = strings.TrimSpace(p.User)
+	p.KeyPath = strings.TrimSpace(p.KeyPath)
+	p.Auth = strings.ToLower(strings.TrimSpace(p.Auth))
+	p.JumpHostID = strings.TrimSpace(p.JumpHostID)
+
+	if p.Host == "" {
+		return 0, errors.New("请填写有效的主机地址")
+	}
+	if p.User == "" {
+		return 0, errors.New("请填写有效的 SSH 用户名")
+	}
+	if p.Port == 0 {
+		p.Port = 22
+	}
+	if p.Port < 1 || p.Port > 65535 {
+		return 0, errors.New("端口必须在 1 到 65535 之间")
+	}
+	switch p.Auth {
+	case "", "password":
+		p.Auth = "password"
+	case "agent":
+	case "key":
+		if p.KeyPath == "" {
+			return 0, errors.New("密钥认证需要有效的私钥文件路径")
+		}
+	default:
+		return 0, errors.New("请选择密码、私钥文件或 SSH Agent 认证")
+	}
+
+	if secret == "" && p.ID != "" && (p.Auth == "password" || p.Auth == "key") {
+		var err error
+		if secret, err = local.LoadSecret(p); err != nil {
+			return 0, err
+		}
+	}
+
+	settings, _ := a.getCachedSettings()
+	visited := map[string]bool{}
+	if p.ID != "" {
+		visited[p.ID] = true
+	}
+	jumpCfg, err := a.resolveJumpChain(p.JumpHostID, settings, visited, 1)
+	if err != nil {
+		return 0, err
+	}
+	for hop := jumpCfg; hop != nil; hop = hop.Jump {
+		if err := a.loadJumpCredential(hop); err != nil {
+			return 0, err
+		}
+	}
+
+	cfg := remote.Config{
+		Host:         p.Host,
+		User:         p.User,
+		Port:         p.Port,
+		Auth:         p.Auth,
+		KeyPath:      p.KeyPath,
+		ForwardAgent: p.ForwardAgent,
+		Proxy:        effectiveProxyConfig(p, settings),
+		Jump:         jumpCfg,
+		ProfileID:    p.ID,
+	}
+	if p.Auth == "key" {
+		cfg.Passphrase = secret
+	} else if p.Auth == "password" {
+		cfg.Password = secret
+	}
+
+	testID := "test-" + newTransferID()
+	ctx, cancel := context.WithTimeout(a.baseContext(), 25*time.Second)
+	defer cancel()
+
+	return remote.TestConnection(ctx, cfg, remote.Callbacks{
+		Verify: func(host, algorithm, fingerprint string) bool {
+			return a.confirm(ctx, testID, host, algorithm, fingerprint)
+		},
+		VerifyChanged: func(host, algorithm, newFingerprint, oldFingerprint string) bool {
+			return a.confirmChanged(ctx, testID, host, algorithm, newFingerprint, oldFingerprint)
+		},
+		Challenge: func(user, instruction string, questions []string, echo []bool) ([]string, error) {
+			return a.challenge(ctx, testID, p.Host, user, instruction, questions, echo)
+		},
+		ChallengeWithHost: func(host, user, instruction string, questions []string, echo []bool) ([]string, error) {
+			if strings.TrimSpace(host) == "" {
+				host = p.Host
+			}
+			return a.challenge(ctx, testID, host, user, instruction, questions, echo)
+		},
+	})
 }
 
 func (a *App) get(id string) (*remote.Session, error) {
@@ -1210,7 +1393,7 @@ func (a *App) FetchStats(id string) (remote.ServerStats, error) {
 	if err != nil {
 		return remote.ServerStats{}, err
 	}
-	return s.FetchStats(a.ctx)
+	return s.FetchStats(a.baseContext())
 }
 
 func (a *App) InstallPublicKey(id, pubKey string) error {
@@ -1218,14 +1401,66 @@ func (a *App) InstallPublicKey(id, pubKey string) error {
 	if err != nil {
 		return err
 	}
-	return s.InstallPublicKey(a.ctx, pubKey)
+	return s.InstallPublicKey(a.baseContext(), pubKey)
+}
+
+var saveTranscriptDialog = func(ctx context.Context, opts runtime.SaveDialogOptions) (string, error) {
+	if ctx == nil {
+		return "", errors.New("窗口尚未就绪")
+	}
+	return runtime.SaveFileDialog(ctx, opts)
+}
+
+func writeTranscriptAtomic(dest string, data []byte) error {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".shell-transcript-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	_, writeErr := tmp.Write(data)
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	from, err := windows.UTF16PtrFromString(tmpPath)
+	if err != nil {
+		return err
+	}
+	to, err := windows.UTF16PtrFromString(dest)
+	if err != nil {
+		return err
+	}
+	var moveErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		moveErr = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		if moveErr == nil {
+			return nil
+		}
+		if !errors.Is(moveErr, windows.ERROR_ACCESS_DENIED) && !errors.Is(moveErr, windows.ERROR_SHARING_VIOLATION) {
+			return moveErr
+		}
+		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
+	}
+	return moveErr
 }
 
 func (a *App) SaveTranscript(defaultName, content string) (string, error) {
 	if defaultName == "" {
 		defaultName = "shell-session.log"
 	}
-	dest, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+	dest, err := saveTranscriptDialog(a.ctx, runtime.SaveDialogOptions{
 		Title:           "导出终端日志",
 		DefaultFilename: defaultName,
 		Filters: []runtime.FileFilter{
@@ -1236,7 +1471,7 @@ func (a *App) SaveTranscript(defaultName, content string) (string, error) {
 	if err != nil || dest == "" {
 		return "", err
 	}
-	if err := os.WriteFile(dest, []byte(content), 0644); err != nil {
+	if err := writeTranscriptAtomic(dest, []byte(content)); err != nil {
 		return "", err
 	}
 	return dest, nil
@@ -1265,7 +1500,7 @@ func (a *App) BrowseDirectory(id, dir string) (remote.DirectoryListing, error) {
 	if err != nil {
 		return remote.DirectoryListing{}, err
 	}
-	return s.BrowseDirectory(a.ctx, dir)
+	return s.BrowseDirectory(a.baseContext(), dir)
 }
 
 func (a *App) ResolveFileLink(id, filePath string) (remote.Entry, error) {
@@ -1463,7 +1698,7 @@ func (a *App) DeleteRemote(id, targetPath string) error {
 	if err != nil {
 		return err
 	}
-	return s.Delete(targetPath)
+	return s.DeleteContext(a.baseContext(), targetPath)
 }
 
 func (a *App) ChmodRemote(id, remotePath string, mode uint32) error {

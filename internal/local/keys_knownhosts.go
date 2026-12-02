@@ -11,12 +11,114 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/windows"
 )
+
+var knownHostsLock sync.Mutex
+
+// withKnownHostsLock serializes known_hosts access using runtime/known_hosts.lock
+// so local UI edits coordinate with internal/remote/trust.go without cross-lock races.
+func withKnownHostsLock(op func(string) error) error {
+	knownHostsLock.Lock()
+	defer knownHostsLock.Unlock()
+
+	dir, err := DataDir()
+	if err != nil {
+		return err
+	}
+	for _, sub := range []string{
+		dir,
+		filepath.Join(dir, "security"),
+		filepath.Join(dir, "runtime"),
+	} {
+		if err := os.MkdirAll(sub, 0700); err != nil {
+			return err
+		}
+	}
+	f, err := os.OpenFile(runtimePath(dir, "known_hosts.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	handle := windows.Handle(f.Fd())
+	var offset windows.Overlapped
+	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset); err != nil {
+		return err
+	}
+	defer windows.UnlockFileEx(handle, 0, 1, 0, &offset)
+	return op(dir)
+}
+
+// restrictPrivateKeyACL replaces the file's DACL with a protected NTFS DACL granting
+// GENERIC_ALL exclusively to the current user SID and NT AUTHORITY\SYSTEM.
+// This strips inherited permissions so Windows OpenSSH (ssh.exe / ssh-add) accepts the key.
+func restrictPrivateKeyACL(path string) error {
+	tokUser, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("读取当前用户 SID 失败：%w", err)
+	}
+	userSID, err := tokUser.User.Sid.Copy()
+	if err != nil {
+		return fmt.Errorf("复制当前用户 SID 失败：%w", err)
+	}
+	systemSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	if err != nil {
+		return fmt.Errorf("构建 SYSTEM SID 失败：%w", err)
+	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(userSID)
+	pinner.Pin(systemSID)
+
+	entries := []windows.EXPLICIT_ACCESS{
+		{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_USER,
+				TrusteeValue: windows.TrusteeValueFromSID(userSID),
+			},
+		},
+	}
+	if !userSID.Equals(systemSID) {
+		entries = append(entries, windows.EXPLICIT_ACCESS{
+			AccessPermissions: windows.GENERIC_ALL,
+			AccessMode:        windows.GRANT_ACCESS,
+			Inheritance:       windows.NO_INHERITANCE,
+			Trustee: windows.TRUSTEE{
+				TrusteeForm:  windows.TRUSTEE_IS_SID,
+				TrusteeType:  windows.TRUSTEE_IS_WELL_KNOWN_GROUP,
+				TrusteeValue: windows.TrusteeValueFromSID(systemSID),
+			},
+		})
+	}
+	dacl, err := windows.ACLFromEntries(entries, nil)
+	if err != nil {
+		return fmt.Errorf("构建私钥 NTFS DACL 失败：%w", err)
+	}
+	pinner.Pin(dacl)
+	if err := windows.SetNamedSecurityInfo(
+		path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	); err != nil {
+		return fmt.Errorf("设置私钥文件 NTFS 权限失败：%w", err)
+	}
+	return nil
+}
 
 // KnownHostEntry describes one pinned host key record in %LOCALAPPDATA%\Shell\security\known_hosts.
 type KnownHostEntry struct {
@@ -28,7 +130,7 @@ type KnownHostEntry struct {
 
 func ListKnownHosts() ([]KnownHostEntry, error) {
 	var out []KnownHostEntry
-	err := withStore(func(dir string) error {
+	err := withKnownHostsLock(func(dir string) error {
 		data, err := readLimited(securityPath(dir, "known_hosts"), 8<<20)
 		if errors.Is(err, os.ErrNotExist) {
 			out = []KnownHostEntry{}
@@ -85,7 +187,7 @@ func RemoveKnownHosts(targetLines []int) error {
 	if len(drop) == 0 {
 		return nil
 	}
-	return withStore(func(dir string) error {
+	return withKnownHostsLock(func(dir string) error {
 		p := securityPath(dir, "known_hosts")
 		data, err := readLimited(p, 8<<20)
 		if errors.Is(err, os.ErrNotExist) {
@@ -115,7 +217,7 @@ func RemoveKnownHosts(targetLines []int) error {
 
 // ClearKnownHosts removes all pinned host key entries atomically.
 func ClearKnownHosts() error {
-	return withStore(func(dir string) error {
+	return withKnownHostsLock(func(dir string) error {
 		p := securityPath(dir, "known_hosts")
 		if _, err := os.Stat(p); errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -164,11 +266,13 @@ func ListLocalKeys() ([]LocalKeyInfo, error) {
 		if err != nil || !bytes.Contains(data, []byte("PRIVATE KEY-----")) {
 			continue
 		}
+		// Strip UTF-8 BOM if the PEM file was edited on Windows (matching internal/remote/session.go).
+		keyBytes := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 		info := LocalKeyInfo{
 			Name: name,
 			Path: full,
 		}
-		if signer, err := ssh.ParsePrivateKey(data); err == nil {
+		if signer, err := ssh.ParsePrivateKey(keyBytes); err == nil {
 			pub := signer.PublicKey()
 			info.KeyType = pub.Type()
 			info.Fingerprint = ssh.FingerprintSHA256(pub)
@@ -182,6 +286,7 @@ func ListLocalKeys() ([]LocalKeyInfo, error) {
 		}
 		pubPath := full + ".pub"
 		if pubBytes, err := readLimited(pubPath, 64<<10); err == nil {
+			pubBytes = bytes.TrimPrefix(pubBytes, []byte{0xEF, 0xBB, 0xBF})
 			info.PublicPath = pubPath
 			info.HasPublic = true
 			trimmed := strings.TrimSpace(string(pubBytes))
@@ -276,6 +381,11 @@ func GenerateKey(name, algo, passphrase, comment string) (LocalKeyInfo, error) {
 		if errors.Is(err, os.ErrExist) {
 			return LocalKeyInfo{}, fmt.Errorf("密钥文件 %s 已存在，请更换名称", name)
 		}
+		return LocalKeyInfo{}, err
+	}
+	if err := restrictPrivateKeyACL(privPath); err != nil {
+		f.Close()
+		os.Remove(privPath)
 		return LocalKeyInfo{}, err
 	}
 	if _, err := f.Write(privBytes); err != nil {

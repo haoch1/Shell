@@ -52,13 +52,14 @@ func DefaultPolicyConfig() PolicyConfig {
 
 // CommandSegment represents one parsed atomic command inside a compound shell pipeline/chain.
 type CommandSegment struct {
-	Raw      string   `json:"raw"`
-	Program  string   `json:"program"`
-	Args     []string `json:"args"`
-	Wrapped  bool     `json:"wrapped"` // true if preceded by sudo/su/doas/env
-	HasRedir bool     `json:"hasRedir"`
-	Risk     string   `json:"risk"` // "safe", "caution", "danger"
-	Reason   string   `json:"reason,omitempty"`
+	Raw              string   `json:"raw"`
+	Program          string   `json:"program"`
+	Args             []string `json:"args"`
+	Wrapped          bool     `json:"wrapped"` // true if preceded by sudo/su/doas/env
+	malformedHeredoc bool
+	HasRedir         bool   `json:"hasRedir"`
+	Risk             string `json:"risk"` // "safe", "caution", "danger"
+	Reason           string `json:"reason,omitempty"`
 }
 
 // Evaluation holds the structured permission verdict for an Agent tool call.
@@ -144,7 +145,7 @@ type heredocSpec struct {
 
 // extractHeredocSpecs scans a single shell command line (outside quotes) for POSIX heredocs
 // (`<<EOF`, `<<'PY'`, `<<"EOF"`, `<<-EOF`), ignoring `<<<` here-strings.
-func extractHeredocSpecs(line string) []heredocSpec {
+func extractHeredocSpecs(line string) ([]heredocSpec, bool) {
 	var specs []heredocSpec
 	runes := []rune(line)
 	inSingle, inDouble, escaped := false, false, false
@@ -190,30 +191,33 @@ func extractHeredocSpecs(line string) []heredocSpec {
 			var d strings.Builder
 			quoted := false
 			var qChar rune
-			dEsc := false
 			for j < len(runes) {
 				r := runes[j]
-				if dEsc {
-					d.WriteRune(r)
-					dEsc = false
-					j++
-					continue
-				}
 				if qChar != 0 {
 					if r == qChar {
 						qChar = 0
 						j++
 						continue
 					}
+					if qChar == '"' && r == '\\' && j+1 < len(runes) && strings.ContainsRune("\"\\$`", runes[j+1]) {
+						j++
+						r = runes[j]
+					}
 					d.WriteRune(r)
 					j++
 					continue
 				}
 				if r == '\\' {
+					if j+1 == len(runes) {
+						return specs, false
+					}
 					quoted = true
-					dEsc = true
-					j++
+					d.WriteRune(runes[j+1])
+					j += 2
 					continue
+				}
+				if r == '$' && j+1 < len(runes) && (runes[j+1] == '\'' || runes[j+1] == '"' || runes[j+1] == '(') {
+					return specs, false
 				}
 				if r == '\'' || r == '"' {
 					quoted = true
@@ -221,23 +225,132 @@ func extractHeredocSpecs(line string) []heredocSpec {
 					j++
 					continue
 				}
-				if r == ' ' || r == '\t' || r == ';' || r == '&' || r == '|' || r == '>' || r == '<' || r == ')' {
+				if strings.ContainsRune(" \t\n;&|><()", r) {
 					break
 				}
 				d.WriteRune(r)
 				j++
 			}
-			if d.Len() > 0 {
-				specs = append(specs, heredocSpec{
-					delim:     d.String(),
-					stripTabs: stripTabs,
-					quoted:    quoted,
-				})
+			if qChar != 0 || (d.Len() == 0 && !quoted) {
+				return specs, false
 			}
+			specs = append(specs, heredocSpec{delim: d.String(), stripTabs: stripTabs, quoted: quoted})
 			i = j - 1
 		}
 	}
-	return specs
+	return specs, true
+}
+
+// readHeredocLine removes unquoted backslash-newline pairs before delimiter
+// matching and expansion scanning. An escaped backslash stays in the body.
+func readHeredocLine(runes []rune, pos int, quoted bool) (string, int, bool) {
+	var line strings.Builder
+	continued := false
+	for pos < len(runes) {
+		ch := runes[pos]
+		pos++
+		if ch == '\n' {
+			return line.String(), pos, true
+		}
+		if !quoted && ch == '\\' && pos < len(runes) {
+			next := runes[pos]
+			if next == '\n' {
+				pos++
+				continued = true
+				continue
+			}
+			if strings.ContainsRune("\\$`", next) {
+				line.WriteRune(ch)
+				ch = next
+				pos++
+			}
+		}
+		line.WriteRune(ch)
+		continued = false
+	}
+	return line.String(), pos, !continued
+}
+
+// extractHeredocSubstitutions scans an unquoted POSIX heredoc body for $(...) and backtick
+// command substitutions. Quotes are literal inside unquoted heredocs while backslashes escape $, `, \, and newline.
+func extractHeredocSubstitutions(body string) []string {
+	var subs []string
+	br := []rune(body)
+	for i := 0; i < len(br); i++ {
+		ch := br[i]
+		if ch == '\\' {
+			if i+1 < len(br) {
+				i++
+			}
+			continue
+		}
+		if ch == '$' && i+1 < len(br) && br[i+1] == '(' {
+			depth := 1
+			inS, inD, esc := false, false, false
+			j := i + 2
+			for j < len(br) && depth > 0 {
+				r := br[j]
+				if esc {
+					esc = false
+					j++
+					continue
+				}
+				if r == '\\' && !inS {
+					esc = true
+					j++
+					continue
+				}
+				if r == '\'' && !inD {
+					inS = !inS
+					j++
+					continue
+				}
+				if r == '"' && !inS {
+					inD = !inD
+					j++
+					continue
+				}
+				if !inS && !inD {
+					if r == '(' {
+						depth++
+					} else if r == ')' {
+						depth--
+					}
+				}
+				j++
+			}
+			if depth == 0 {
+				inner := strings.TrimSpace(string(br[i+2 : j-1]))
+				if inner != "" {
+					subs = append(subs, inner)
+				}
+				i = j - 1
+				continue
+			}
+		}
+		if ch == '`' {
+			j := i + 1
+			for j < len(br) {
+				if br[j] == '\\' && j+1 < len(br) {
+					j += 2
+					continue
+				}
+				if br[j] == '`' {
+					break
+				}
+				j++
+			}
+			if j < len(br) {
+				inner := strings.TrimSpace(string(br[i+1 : j]))
+				if inner != "" {
+					subs = append(subs, inner)
+				}
+				i = j
+				continue
+			}
+		}
+	}
+	return subs
 }
 
 // SplitShellSegments lexes a shell command line into atomic command segments, respecting quotes,
@@ -250,6 +363,7 @@ func SplitShellSegments(command string) []CommandSegment {
 	var cur strings.Builder
 	var curLine strings.Builder
 	var subshells []string
+	malformedHeredoc := false
 
 	inSingle := false
 	inDouble := false
@@ -273,6 +387,10 @@ func SplitShellSegments(command string) []CommandSegment {
 			continue
 		}
 		if ch == '\\' && !inSingle {
+			if i+1 < len(runes) && runes[i+1] == '\n' {
+				i++
+				continue
+			}
 			cur.WriteRune(ch)
 			curLine.WriteRune(ch)
 			escaped = true
@@ -333,32 +451,37 @@ func SplitShellSegments(command string) []CommandSegment {
 
 		if !inSingle && !inDouble {
 			if ch == '\n' {
-				heredocs := extractHeredocSpecs(curLine.String())
+				heredocs, delimited := extractHeredocSpecs(curLine.String())
+				malformedHeredoc = malformedHeredoc || !delimited
 				curLine.Reset()
 				flush()
 				// Consume any heredoc bodies attached to the line we just ended so embedded
-				// script lines (e.g. Python/SQL/config text) are not mis-parsed as shell commands.
+				// script lines (e.g. Python/SQL/config text) are not mis-parsed as shell commands,
+				// while still scanning unquoted heredocs (<<EOF) for $(...) / backtick substitutions.
 				if len(heredocs) > 0 {
 					pos := i + 1
 					for _, hd := range heredocs {
+						var body strings.Builder
+						closed := false
 						for pos < len(runes) {
-							lineEnd := pos
-							for lineEnd < len(runes) && runes[lineEnd] != '\n' {
-								lineEnd++
-							}
-							lineStr := string(runes[pos:lineEnd])
+							lineStr, next, complete := readHeredocLine(runes, pos, hd.quoted)
+							pos = next
 							check := lineStr
 							if hd.stripTabs {
 								check = strings.TrimLeft(check, "\t")
 							}
-							if lineEnd < len(runes) {
-								pos = lineEnd + 1
-							} else {
-								pos = lineEnd
-							}
-							if check == hd.delim {
+							if complete && check == hd.delim {
+								closed = true
 								break
 							}
+							if !hd.quoted {
+								body.WriteString(lineStr)
+								body.WriteByte('\n')
+							}
+						}
+						malformedHeredoc = malformedHeredoc || !closed
+						if !hd.quoted && body.Len() > 0 {
+							subshells = append(subshells, extractHeredocSubstitutions(body.String())...)
 						}
 					}
 					i = pos - 1
@@ -387,6 +510,9 @@ func SplitShellSegments(command string) []CommandSegment {
 		cur.WriteRune(ch)
 		curLine.WriteRune(ch)
 	}
+	if specs, valid := extractHeredocSpecs(curLine.String()); len(specs) > 0 || !valid {
+		malformedHeredoc = true
+	}
 	flush()
 
 	segments := make([]CommandSegment, 0, len(rawChunks)+len(subshells))
@@ -397,6 +523,12 @@ func SplitShellSegments(command string) []CommandSegment {
 		for _, nested := range SplitShellSegments(sub) {
 			segments = append(segments, nested)
 		}
+	}
+	if malformedHeredoc {
+		segments = append(segments, CommandSegment{
+			Risk: "caution", Wrapped: true, malformedHeredoc: true,
+			Reason: "无法确定 heredoc 的结束位置",
+		})
 	}
 	return segments
 }
@@ -687,11 +819,13 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 	}
 
 	// 2. Structural split & per-segment risk analysis
-	segments := SplitShellSegments(trimmed)
+	segments := SplitShellSegments(command)
 	highestRisk := "safe"
 	reason := "只读查询命令"
+	incompleteHeredoc := false
 	rank := map[string]int{"safe": 0, "caution": 1, "danger": 2}
 	for _, seg := range segments {
+		incompleteHeredoc = incompleteHeredoc || seg.malformedHeredoc
 		if rank[seg.Risk] > rank[highestRisk] {
 			highestRisk = seg.Risk
 			if seg.Reason != "" {
@@ -705,7 +839,7 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 	}
 
 	// 3. Full-auto highest privilege mode: delegate everything without prompting
-	if mode == ModeFullAuto {
+	if mode == ModeFullAuto && !incompleteHeredoc {
 		return Evaluation{Decision: DecisionAllow, Risk: highestRisk, Reason: "完全托管模式自动放行", Segments: segments}
 	}
 
@@ -719,6 +853,10 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 				return Evaluation{Decision: DecisionDeny, Risk: "danger", Reason: "子命令命中禁止规则：" + pat, Segments: segments}
 			}
 		}
+	}
+
+	if incompleteHeredoc && mode != ModeReadOnly {
+		return Evaluation{Decision: DecisionAsk, Risk: highestRisk, Reason: "无法确定 heredoc 的结束位置", Segments: segments}
 	}
 
 	// 5. Explicit user ALLOW rules (only if not danger and not in readonly mode blocking writes)
@@ -770,8 +908,9 @@ func EvaluatePath(remotePath string, write bool, cfg PolicyConfig, hostAccess st
 		return Evaluation{Decision: DecisionAllow, Risk: "safe", Reason: "完全托管模式允许读取远端文件"}
 	}
 	cleaned := path.Clean(strings.TrimSpace(remotePath))
+	rooted := "/" + strings.TrimPrefix(cleaned, "/")
 	for _, pat := range cfg.DeniedPaths {
-		if MatchGlob(pat, cleaned) || MatchGlob(pat, path.Base(cleaned)) {
+		if MatchGlob(pat, cleaned) || MatchGlob(pat, rooted) || MatchGlob(pat, path.Base(cleaned)) {
 			return Evaluation{Decision: DecisionDeny, Risk: "danger", Reason: "命中敏感路径保护规则：" + pat}
 		}
 	}

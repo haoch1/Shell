@@ -3,6 +3,7 @@ package local
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -109,6 +110,49 @@ func writeAtomic(path string, data []byte) error {
 		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
 	}
 	return moveErr
+}
+
+type storeReplacement struct {
+	path string
+	data []byte
+}
+
+// commitStoreReplacements publishes fully serialized payloads under the store lock.
+func commitStoreReplacements(replacements []storeReplacement) error {
+	type snapshot struct {
+		data   []byte
+		exists bool
+	}
+	previous := make([]snapshot, len(replacements))
+	for i, replacement := range replacements {
+		data, err := os.ReadFile(replacement.path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("读取导入前的 %s：%w", filepath.Base(replacement.path), err)
+		}
+		previous[i] = snapshot{data: data, exists: err == nil}
+	}
+	for i, replacement := range replacements {
+		if err := writeAtomic(replacement.path, replacement.data); err != nil {
+			failure := fmt.Errorf("导入 %s：%w", filepath.Base(replacement.path), err)
+			for j := i - 1; j >= 0; j-- {
+				path := replacements[j].path
+				var restoreErr error
+				if previous[j].exists {
+					restoreErr = writeAtomic(path, previous[j].data)
+				} else {
+					restoreErr = os.Remove(path)
+					if errors.Is(restoreErr, os.ErrNotExist) {
+						restoreErr = nil
+					}
+				}
+				if restoreErr != nil {
+					failure = errors.Join(failure, fmt.Errorf("恢复 %s：%w", filepath.Base(path), restoreErr))
+				}
+			}
+			return failure
+		}
+	}
+	return nil
 }
 
 // SetProfilesGroup updates Group atomically for all matching profile IDs under a single store lock.

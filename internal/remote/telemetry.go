@@ -33,33 +33,60 @@ type ServerStats struct {
 	CollectedAt int64   `json:"collectedAt"`
 }
 
-// telemetryStaticAndDynamic runs once on the first sample (zero sleep!).
+// telemetryDynamicBody collects live CPU/Mem/Swap/Disk/Net/Load/Uptime with a single merged awk
+// for /proc/meminfo + /proc/net/dev on Linux, and a clean Darwin/FreeBSD fallback when /proc is absent.
+const telemetryDynamicBody = `
+if [ -r /proc/uptime ] || [ -r /proc/meminfo ] || [ -r /proc/stat ]; then
+  if [ -r /proc/uptime ]; then read u _ < /proc/uptime; echo "U:${u%%.*}"; fi
+  if [ -r /proc/loadavg ]; then read l1 l2 l3 pr _ < /proc/loadavg; echo "L:$l1 $l2 $l3 $pr"; fi
+  if [ -r /proc/stat ]; then read _ a b c d e f g _ < /proc/stat; echo "P:$a $b $c $d $e $f $g"; fi
+  f=""
+  [ -r /proc/meminfo ] && f="$f /proc/meminfo"
+  [ -r /proc/net/dev ] && f="$f /proc/net/dev"
+  [ -n "$f" ] && awk "FILENAME==\"/proc/meminfo\"{if(\$1==\"MemTotal:\")t=\$2;else if(\$1==\"MemAvailable:\")a=\$2;else if(\$1==\"MemFree:\")f=\$2;else if(\$1==\"Buffers:\")b=\$2;else if(\$1==\"Cached:\")c=\$2;else if(\$1==\"SwapTotal:\")st=\$2;else if(\$1==\"SwapFree:\")sf=\$2} FILENAME==\"/proc/net/dev\"&&FNR>2{hasn=1;sub(/:/,\" \");if(\$1!=\"lo\"){rx+=\$2;tx+=\$10}} END{if(t>0){if(a==0)a=f+b+c;print \"M:\"int(t/1024),int((t-a)/1024);if(st>0)print \"S:\"int(st/1024),int((st-sf)/1024)} if(hasn)printf \"N:%.0f %.0f\n\",rx,tx}" $f 2>/dev/null
+else
+  bt=$(sysctl -n kern.boottime 2>/dev/null | awk "{for(i=1;i<=NF;i++)if(\$i==\"sec\"&&\$(i+1)==\"=\"){gsub(/,/,\"\",\$(i+2));print \$(i+2);exit}}")
+  [ -n "$bt" ] && echo "U:$(($(date +%s)-bt))"
+  sysctl -n vm.loadavg 2>/dev/null | awk "{gsub(/[{}]/,\"\");if(NF>=3)print \"L:\"\$1,\$2,\$3}"
+  cp=$(sysctl -n kern.cp_time 2>/dev/null)
+  if [ -n "$cp" ]; then
+    set -- $cp
+    [ $# -ge 5 ] && echo "P:$1 $2 $3 $5 0 $4 0"
+  elif command -v top >/dev/null 2>&1; then
+    top -l 1 -n 0 -s 0 2>/dev/null | awk "/CPU usage:/{gsub(/%/,\"\");print \"A:\"\$3+\$5;exit}"
+  fi
+  if command -v vm_stat >/dev/null 2>&1; then
+    tot=$(sysctl -n hw.memsize 2>/dev/null)
+    vm_stat 2>/dev/null | awk -v t="$tot" "/page size of/{ps=\$8} /^Pages active:/{ac=\$3} /^Pages wired down:/{wi=\$4} /^Pages occupied by compressor:/{co=\$5} END{if(ps==0)ps=4096;gsub(/\./,\"\",ac);gsub(/\./,\"\",wi);gsub(/\./,\"\",co);if(t>0)print \"M:\"int(t/1048576),int(((ac+wi+co)*ps)/1048576)}"
+  else
+    tot=$(sysctl -n hw.physmem 2>/dev/null)
+    ps=$(sysctl -n hw.pagesize 2>/dev/null)
+    fr=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null)
+    inact=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null)
+    if [ -n "$tot" ] && [ -n "$ps" ]; then
+      awk -v t="$tot" -v p="$ps" -v f="${fr:-0}" -v ia="${inact:-0}" "BEGIN{avail=(f+ia)*p;used=t-avail;if(used<0)used=0;print \"M:\"int(t/1048576),int(used/1048576)}"
+    fi
+  fi
+  netstat -ibn 2>/dev/null | awk "NR>1&&\$1!~/^lo/&&\$3~/^<Link#/{if(NF>=11&&\$11~/^[0-9]+$/){rx+=\$8;tx+=\$11}else if(NF>=10){rx+=\$7;tx+=\$10}} END{if(rx>0||tx>0)printf \"N:%.0f %.0f\n\",rx,tx}"
+fi
+df -Pk / 2>/dev/null | awk "NR==2{print \"D:\"\$2,\$3,\$5}"
+`
+
+// telemetryFullScript runs once on the first sample (zero sleep!).
 const telemetryFullScript = `sh -c '
 echo "H:$(hostname 2>/dev/null || uname -n)"
 echo "K:$(uname -sr 2>/dev/null)"
 if [ -r /etc/os-release ]; then
   echo "O:$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-$NAME}")"
+elif command -v sw_vers >/dev/null 2>&1; then
+  echo "O:$(sw_vers -productName 2>/dev/null) $(sw_vers -productVersion 2>/dev/null)"
 else
-  echo "O:$(uname -s 2>/dev/null)"
+  echo "O:$(uname -sr 2>/dev/null || uname -s 2>/dev/null)"
 fi
-echo "C:$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"
-if [ -r /proc/uptime ]; then read u _ < /proc/uptime; echo "U:${u%%.*}"; fi
-if [ -r /proc/loadavg ]; then read l1 l2 l3 pr _ < /proc/loadavg; echo "L:$l1 $l2 $l3 $pr"; fi
-if [ -r /proc/stat ]; then read _ a b c d e f g _ < /proc/stat; echo "P:$a $b $c $d $e $f $g"; fi
-if [ -r /proc/meminfo ]; then awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f+b+c; print \"M:\"int(t/1024),int((t-a)/1024); if(st>0) print \"S:\"int(st/1024),int((st-sf)/1024)}" /proc/meminfo 2>/dev/null; fi
-df -Pk / 2>/dev/null | awk "NR==2{print \"D:\"\$2,\$3,\$5}"
-if [ -r /proc/net/dev ]; then awk "NR>2 && \$1!~/^lo:/{rx+=\$2; tx+=\$10} END{printf \"N:%.0f %.0f\n\", rx, tx}" /proc/net/dev 2>/dev/null; fi
-'`
+echo "C:$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"` + telemetryDynamicBody + `'`
 
 // telemetryFastScript runs on subsequent ticks: zero sleep, no hostname/uname/os-release forks.
-const telemetryFastScript = `sh -c '
-if [ -r /proc/uptime ]; then read u _ < /proc/uptime; echo "U:${u%%.*}"; fi
-if [ -r /proc/loadavg ]; then read l1 l2 l3 pr _ < /proc/loadavg; echo "L:$l1 $l2 $l3 $pr"; fi
-if [ -r /proc/stat ]; then read _ a b c d e f g _ < /proc/stat; echo "P:$a $b $c $d $e $f $g"; fi
-if [ -r /proc/meminfo ]; then awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f+b+c; print \"M:\"int(t/1024),int((t-a)/1024); if(st>0) print \"S:\"int(st/1024),int((st-sf)/1024)}" /proc/meminfo 2>/dev/null; fi
-df -Pk / 2>/dev/null | awk "NR==2{print \"D:\"\$2,\$3,\$5}"
-if [ -r /proc/net/dev ]; then awk "NR>2 && \$1!~/^lo:/{rx+=\$2; tx+=\$10} END{printf \"N:%.0f %.0f\n\", rx, tx}" /proc/net/dev 2>/dev/null; fi
-'`
+const telemetryFastScript = `sh -c '` + telemetryDynamicBody + `'`
 
 // FetchStats samples live Linux/POSIX telemetry with zero remote sleep and static metadata caching.
 func (s *Session) FetchStats(ctx context.Context) (ServerStats, error) {
@@ -113,10 +140,14 @@ func (s *Session) FetchStats(ctx context.Context) (ServerStats, error) {
 	}
 	s.statsMu.Unlock()
 
+	if rtt < 1 {
+		rtt = 1
+	}
 	if s.LatencyMs() > 0 {
 		stats.LatencyMs = s.LatencyMs()
 	} else {
-		stats.LatencyMs = rtt
+		s.latencyMs.CompareAndSwap(0, rtt)
+		stats.LatencyMs = s.LatencyMs()
 	}
 	stats.CollectedAt = time.Now().Unix()
 	return stats, nil
@@ -198,6 +229,18 @@ func parseTelemetryWithCPU(raw string) (ServerStats, [7]float64, bool) {
 					snap[i], _ = strconv.ParseFloat(parts[i], 64)
 				}
 				hasSnap = true
+			}
+		case 'A':
+			if !hasSnap {
+				if pct, err := strconv.ParseFloat(strings.TrimSuffix(val, "%"), 64); err == nil {
+					if pct < 0 {
+						pct = 0
+					}
+					if pct > 100 {
+						pct = 100
+					}
+					st.CPUPercent = math.Round(pct*10) / 10
+				}
 			}
 		case 'M':
 			parts := strings.Fields(val)

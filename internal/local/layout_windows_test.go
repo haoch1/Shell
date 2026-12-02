@@ -121,7 +121,7 @@ func TestCleanV16DirectoryLayoutZeroLooseRootFiles(t *testing.T) {
 		"config":   {"agent.json", "profiles.json", "settings.json", "snippets.json"},
 		"security": {"agent-token.dpapi", "credentials.dpapi", "known_hosts"},
 		"logs":     {"audit.jsonl"},
-		"runtime":  {"bridge.json", "store.lock"},
+		"runtime":  {"bridge.json", "known_hosts.lock", "store.lock"},
 	}
 	for sub, want := range expectedSubfiles {
 		entries, err := os.ReadDir(filepath.Join(dir, sub))

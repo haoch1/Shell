@@ -418,6 +418,10 @@ func TestAppJumpPoolReuseLiveSessionAndIdleEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect bastion directly failed: %v", err)
 	}
+	// The mock increments handshakes before it starts replying to keepalives.
+	if _, _, err := bEntry.session.Client().SendRequest("keepalive@openssh.com", true, nil); err != nil {
+		t.Fatalf("direct bastion keepalive failed: %v", err)
+	}
 	if got := bastion.handshakes.Load(); got != 2 {
 		t.Fatalf("expected 2nd bastion handshake for direct bastion session, got %d", got)
 	}

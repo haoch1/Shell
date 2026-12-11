@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Radio, X } from 'lucide-react';
 import type {
   AgentApprovalRequest,
@@ -12,7 +12,6 @@ import type {
   HostVerifyRequest,
   LocalShellProfile,
   Profile,
-  ServerStats,
   SessionRecord,
   Snippet,
   TabProgressState,
@@ -24,41 +23,75 @@ import type {
 } from './types/shell';
 import { errorMessage, getApi, hasDesktopBridge, onDesktopEvent } from './lib/bridge';
 import { resolveTerminalTheme, syncTerminalThemeForAppearance } from './lib/themes';
-import { decodeBase64, encodeBase64, terminalBus } from './lib/terminalBus';
+import { decodeBase64, encodeBase64, terminalBus, UTF8_ENCODER } from './lib/terminalBus';
 import { connectIfOpen, reconnectSecret, sameSessionTarget } from './lib/sessionAttempt';
+import { telemetryStore, toastStore, transferStore } from './lib/runtimeStores';
 import {
-  applySnippetVars,
   collectLeaves,
   extractSnippetVarSpecs,
   randomId,
   removePaneNode,
   replacePaneSession,
+  shellQuoteArg,
   splitPaneNode,
   updateSplitRatio,
-  type SnippetVarSpec,
 } from './lib/utils';
 import { Titlebar, type TabVisualMeta } from './components/Titlebar';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
-import { SplitWorkspace } from './components/SplitWorkspace';
-import { detachPaneToTab, equalizeSplitAt, findAdjacentPane, movePane, type FocusDirection } from './lib/paneLayout';
+import {
+  connectedProfilePanes,
+  detachPaneToTab,
+  equalizeSplitAt,
+  findAdjacentPane,
+  movePane,
+  type Edge,
+  type FocusDirection,
+  type PaneSource,
+} from './lib/paneLayout';
 import { usePaneDrag } from './lib/usePaneDrag';
 import { StatusBar } from './components/StatusBar';
-import { SftpDrawer } from './components/SftpDrawer';
-import { TunnelsDrawer } from './components/TunnelsDrawer';
-import { SnippetsDrawer } from './components/SnippetsDrawer';
-import { HostModal } from './components/HostModal';
-import { CommandPalette } from './components/CommandPalette';
-import { SSHConfigImportModal } from './components/SSHConfigImportModal';
-import { HostExportModal } from './components/HostExportModal';
-import { SettingsModal, type SettingsTab } from './components/SettingsModal';
-import { RemoteEditorModal } from './components/RemoteEditorModal';
-import { TerminalSearchBar } from './components/TerminalSearchBar';
-import { ChallengeDialog, VerifyHostDialog } from './components/SecurityDialogs';
-import { AgentApprovalDialog } from './components/AgentApprovalDialog';
+import { ToastHost } from './components/ToastHost';
+import type { SettingsTab } from './components/SettingsModal';
 import { DEFAULT_TERMINAL_FONT } from './lib/terminalFont';
 import { TooltipProvider } from './components/ui/Tooltip';
 import { detectOSIconFromText } from './components/HostIcon';
+import { useDismissibleLayer } from './hooks/useDismissibleLayer';
+
+const loadSplitWorkspace = () => import('./components/SplitWorkspace');
+const SplitWorkspace = React.lazy(() => loadSplitWorkspace().then((m) => ({ default: m.SplitWorkspace })));
+const SftpDrawer = React.lazy(() => import('./components/SftpDrawer').then((m) => ({ default: m.SftpDrawer })));
+const TunnelsDrawer = React.lazy(() => import('./components/TunnelsDrawer').then((m) => ({ default: m.TunnelsDrawer })));
+const SnippetsDrawer = React.lazy(() => import('./components/SnippetsDrawer').then((m) => ({ default: m.SnippetsDrawer })));
+const HostModal = React.lazy(() => import('./components/HostModal').then((m) => ({ default: m.HostModal })));
+const CommandPalette = React.lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
+const SSHConfigImportModal = React.lazy(() =>
+  import('./components/SSHConfigImportModal').then((m) => ({ default: m.SSHConfigImportModal })),
+);
+const HostExportModal = React.lazy(() =>
+  import('./components/HostExportModal').then((m) => ({ default: m.HostExportModal })),
+);
+const SettingsModal = React.lazy(() => import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })));
+const RemoteEditorModal = React.lazy(() =>
+  import('./components/RemoteEditorModal').then((m) => ({ default: m.RemoteEditorModal })),
+);
+const TerminalSearchBar = React.lazy(() =>
+  import('./components/TerminalSearchBar').then((m) => ({ default: m.TerminalSearchBar })),
+);
+const VerifyHostDialog = React.lazy(() =>
+  import('./components/SecurityDialogs').then((m) => ({ default: m.VerifyHostDialog })),
+);
+const ChallengeDialog = React.lazy(() =>
+  import('./components/SecurityDialogs').then((m) => ({ default: m.ChallengeDialog })),
+);
+const AgentApprovalDialog = React.lazy(() =>
+  import('./components/AgentApprovalDialog').then((m) => ({ default: m.AgentApprovalDialog })),
+);
+const SnippetVarModal = React.lazy(() =>
+  import('./components/SnippetVarModal').then((m) => ({ default: m.SnippetVarModal })),
+);
+
+const EMPTY_GROUP_ORDER: string[] = [];
 
 type DrawerPhase = 'closed' | 'opening' | 'open' | 'closing';
 
@@ -221,9 +254,7 @@ export const App: React.FC = () => {
   const [sftpNavNonce, setSftpNavNonce] = useState(0);
   const [snippetVarPrompt, setSnippetVarPrompt] = useState<{
     snippet: Snippet;
-    vars: SnippetVarSpec[];
-    values: Record<string, string>;
-    execute: boolean;
+    mode: 'insert' | 'run';
   } | null>(null);
 
   // Security & Agent Approval dialogs
@@ -231,12 +262,8 @@ export const App: React.FC = () => {
   const [challengeQueue, setChallengeQueue] = useState<ChallengeRequest[]>([]);
   const [approvalQueue, setApprovalQueue] = useState<AgentApprovalRequest[]>([]);
 
-  // Telemetry & transfers
-  const [statsBySession, setStatsBySession] = useState<Record<string, ServerStats>>({});
-  const [netRateBySession, setNetRateBySession] = useState<Record<string, { rxPerSec: number; txPerSec: number }>>({});
+  // Telemetry & update state (transfers, stats, latency, and toasts live in runtimeStores.ts)
   const [tunnelsCountBySession, setTunnelsCountBySession] = useState<Record<string, number>>({});
-  const [transfers, setTransfers] = useState<TransferProgress[]>([]);
-  const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -254,13 +281,16 @@ export const App: React.FC = () => {
   const lastConnectAtRef = useRef<Map<string, number>>(new Map());
   const autoCheckedRef = useRef(false);
   const checkingUpdateRef = useRef(false);
-  const textEncoderRef = useRef(new TextEncoder());
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const activeTabIdRef = useRef(activeTabId);
   activeTabIdRef.current = activeTabId;
+  const drawerRef = useRef(drawer);
+  drawerRef.current = drawer;
+  const renderedDrawerRef = useRef(renderedDrawer);
+  renderedDrawerRef.current = renderedDrawer;
   const profilesRef = useRef(profiles);
   profilesRef.current = profiles;
   const localShellsRef = useRef(localShells);
@@ -269,11 +299,32 @@ export const App: React.FC = () => {
   settingsRef.current = settings;
 
   const toast = useCallback((text: string) => {
-    const id = Date.now() + Math.random();
-    setToasts((prev) => [...prev.slice(-2), { id, text }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 2800);
+    toastStore.push(text);
+  }, []);
+
+  const updateTunnelsCount = useCallback((sessionId: string, count: number) => {
+    setTunnelsCountBySession((prev) => (prev[sessionId] === count ? prev : { ...prev, [sessionId]: count }));
+  }, []);
+
+  // Warm the SplitWorkspace + xterm bundle during idle time after first paint so the first connect feels instant.
+  useEffect(() => {
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const id = w.requestIdleCallback(
+        () => {
+          void loadSplitWorkspace();
+        },
+        { timeout: 1500 },
+      );
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const timer = window.setTimeout(() => {
+      void loadSplitWorkspace();
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, []);
 
   // Resolve effective light/dark appearance
@@ -292,6 +343,8 @@ export const App: React.FC = () => {
     [settings.terminalTheme, baseDark],
   );
   const effectiveDark = activePalette.isDark;
+  const effectiveDarkRef = useRef(effectiveDark);
+  effectiveDarkRef.current = effectiveDark;
   const workspaceSettings = useMemo(
     () => (settings.theme === 'system' ? { ...settings } : settings),
     [settings, effectiveDark],
@@ -505,6 +558,40 @@ export const App: React.FC = () => {
     const timer = window.setTimeout(run, 48);
   }, []);
 
+  const validateSplitTarget = useCallback(
+    (split: SplitTarget): boolean => {
+      const tab = tabsRef.current.find((t) => t.id === split.tabId);
+      const leaves = tab ? collectLeaves(tab.root) : [];
+      if (!leaves.some((l) => l.paneId === split.paneId)) {
+        toast('原窗格已关闭');
+        return false;
+      }
+      if (leaves.length >= 6) {
+        toast('单个标签最多支持 6 个分屏');
+        return false;
+      }
+      return true;
+    },
+    [toast],
+  );
+
+  const fitAndSyncSessionSize = useCallback(
+    (sessionId: string, initialCols: number, initialRows: number, focus = false) => {
+      const latestCtrl = terminalBus.get(sessionId);
+      if (!latestCtrl) return;
+      latestCtrl.fit();
+      const nextSizeKey = `${latestCtrl.term.cols}x${latestCtrl.term.rows}`;
+      lastSizeRef.current.set(sessionId, nextSizeKey);
+      if (latestCtrl.term.cols !== initialCols || latestCtrl.term.rows !== initialRows) {
+        void getApi().Resize(sessionId, latestCtrl.term.cols, latestCtrl.term.rows).catch(() => {});
+      }
+      if (focus) {
+        latestCtrl.focus();
+      }
+    },
+    [],
+  );
+
   // Start an SSH connection for a newly allocated session ID
   const startSSHConnection = useCallback(
     (sessionId: string, profile: Profile, secret: string, remember: boolean, requestedProfile = '') => {
@@ -544,23 +631,10 @@ export const App: React.FC = () => {
               },
             };
           });
-          const latestCtrl = terminalBus.get(sessionId);
-          if (latestCtrl) {
-            latestCtrl.fit();
-            const nextSizeKey = `${latestCtrl.term.cols}x${latestCtrl.term.rows}`;
-            lastSizeRef.current.set(sessionId, nextSizeKey);
-            if (latestCtrl.term.cols !== cols || latestCtrl.term.rows !== rows) {
-              void api.Resize(sessionId, latestCtrl.term.cols, latestCtrl.term.rows).catch(() => {});
-            }
-          }
+          fitAndSyncSessionSize(sessionId, cols, rows);
           void api
             .ListTunnels(sessionId)
-            .then((ts) =>
-              setTunnelsCountBySession((prev) => ({
-                ...prev,
-                [sessionId]: (ts || []).filter((t) => t.active).length,
-              })),
-            )
+            .then((ts) => updateTunnelsCount(sessionId, (ts || []).filter((t) => t.active).length))
             .catch(() => {});
           void api.Profiles().then(setProfiles).catch(() => {});
         } catch (err) {
@@ -624,23 +698,12 @@ export const App: React.FC = () => {
         }
       });
     },
-    [attachSessionWS, scheduleAutoReconnect],
+    [attachSessionWS, fitAndSyncSessionSize, scheduleAfterPaint, scheduleAutoReconnect, updateTunnelsCount],
   );
 
   const openSession = useCallback(
     (profile: Profile, secret = '', remember = Boolean(profile.remembered), requestedProfile = '', split?: SplitTarget) => {
-      if (split) {
-        const tab = tabsRef.current.find(t => t.id === split.tabId);
-        const leaves = tab ? collectLeaves(tab.root) : [];
-        if (!leaves.some(l => l.paneId === split.paneId)) {
-          toast('原窗格已关闭');
-          return;
-        }
-        if (leaves.length >= 6) {
-          toast('单个标签最多支持 6 个分屏');
-          return;
-        }
-      }
+      if (split && !validateSplitTarget(split)) return;
       const sessionId = randomId();
       const paneId = randomId();
       const tabId = split?.tabId ?? randomId();
@@ -679,7 +742,7 @@ export const App: React.FC = () => {
       setActiveTabId(tabId);
       startSSHConnection(sessionId, profile, secret, remember, requestedProfile);
     },
-    [startSSHConnection, toast],
+    [startSSHConnection, validateSplitTarget],
   );
 
   const resolveTargetLocalShell = useCallback((shellId?: string): LocalShellProfile => {
@@ -726,7 +789,7 @@ export const App: React.FC = () => {
                 : sh.id === 'git-bash'
                   ? `\x1b[32muser@desktop\x1b[0m \x1b[35mMINGW64\x1b[0m \x1b[33m~\x1b[0m\r\n$ `
                   : `${sh.name}\r\n\x1b[36mPS C:\\Users\\user>\x1b[0m `;
-          terminalBus.writeBytes(sessionId, textEncoderRef.current.encode(banner));
+          terminalBus.writeBytes(sessionId, UTF8_ENCODER.encode(banner));
         };
 
         if (!hasDesktopBridge()) {
@@ -785,16 +848,7 @@ export const App: React.FC = () => {
               ),
             );
           }
-          const latestCtrl = terminalBus.get(sessionId);
-          if (latestCtrl) {
-            latestCtrl.fit();
-            const nextSizeKey = `${latestCtrl.term.cols}x${latestCtrl.term.rows}`;
-            lastSizeRef.current.set(sessionId, nextSizeKey);
-            if (latestCtrl.term.cols !== cols || latestCtrl.term.rows !== rows) {
-              void api.Resize(sessionId, latestCtrl.term.cols, latestCtrl.term.rows).catch(() => {});
-            }
-            latestCtrl.focus();
-          }
+          fitAndSyncSessionSize(sessionId, cols, rows, true);
         } catch (err) {
           if (attempt.signal.aborted) return;
           const msg = errorMessage(err);
@@ -822,23 +876,12 @@ export const App: React.FC = () => {
         }
       });
     },
-    [attachSessionWS, toast],
+    [attachSessionWS, fitAndSyncSessionSize, scheduleAfterPaint, toast],
   );
 
   const openLocalTerminal = useCallback(
     (shellId?: string, split?: SplitTarget, cwd = '') => {
-      if (split) {
-        const tab = tabsRef.current.find((t) => t.id === split.tabId);
-        const leaves = tab ? collectLeaves(tab.root) : [];
-        if (!leaves.some((l) => l.paneId === split.paneId)) {
-          toast('原窗格已关闭');
-          return;
-        }
-        if (leaves.length >= 6) {
-          toast('单个标签最多支持 6 个分屏');
-          return;
-        }
-      }
+      if (split && !validateSplitTarget(split)) return;
       const shell = resolveTargetLocalShell(shellId);
       const sessionId = randomId();
       const paneId = randomId();
@@ -893,7 +936,7 @@ export const App: React.FC = () => {
       setActiveTabId(tabId);
       startLocalConnection(sessionId, shell, cwd);
     },
-    [resolveTargetLocalShell, startLocalConnection, toast],
+    [resolveTargetLocalShell, startLocalConnection, validateSplitTarget],
   );
 
   const connectOrPromptProfile = useCallback(
@@ -1125,11 +1168,7 @@ export const App: React.FC = () => {
         });
       }),
       onDesktopEvent<[string, number]>('ssh:latency', (id, ms) => {
-        setSessions((prev) => {
-          const cur = prev[id];
-          if (!cur) return prev;
-          return { ...prev, [id]: { ...cur, latencyMs: ms } };
-        });
+        telemetryStore.setLatency(id, ms);
       }),
       onDesktopEvent<[HostVerifyRequest]>('ssh:verify', (req) => {
         setVerifyQueue((q) => [...q, req]);
@@ -1166,15 +1205,7 @@ export const App: React.FC = () => {
         }
       }),
       onDesktopEvent<[TransferProgress]>('sftp:progress', (prog) => {
-        setTransfers((prev) => {
-          const idx = prev.findIndex((p) => p.transferId === prog.transferId);
-          if (idx >= 0) {
-            const next = [...prev];
-            next[idx] = prog;
-            return next;
-          }
-          return [...prev.slice(-15), prog];
-        });
+        transferStore.upsert(prog);
       }),
       onDesktopEvent<[string]>('shell:notice', (msg) => {
         if (msg) toast(msg);
@@ -1258,6 +1289,31 @@ export const App: React.FC = () => {
       return changed ? next : prev;
     });
   }, [activeTabId]);
+
+  const prevLivePanesRef = useRef<ReturnType<typeof connectedProfilePanes>>(new Map());
+  const livePanesByProfile = useMemo(() => {
+    const next = connectedProfilePanes(profiles, tabs, sessions, activeTabId);
+    const prev = prevLivePanesRef.current;
+    if (prev.size === next.size) {
+      let same = true;
+      for (const [key, val] of next) {
+        const old = prev.get(key);
+        if (
+          !old ||
+          old.source.tabId !== val.source.tabId ||
+          old.source.paneId !== val.source.paneId ||
+          old.priority !== val.priority ||
+          old.startedAt !== val.startedAt
+        ) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return prev;
+    }
+    prevLivePanesRef.current = next;
+    return next;
+  }, [profiles, tabs, sessions, activeTabId]);
 
   const tabMetaById = useMemo<Record<string, TabVisualMeta>>(() => {
     const meta: Record<string, TabVisualMeta> = {};
@@ -1373,7 +1429,11 @@ export const App: React.FC = () => {
   }, [visibleDrawer, clearDrawerTimer, settleOpenDrawer, finishCloseDrawer]);
 
   useLayoutEffect(() => {
-    if (drawerPhase === 'open' || drawerPhase === 'closing' || drawerPhase === 'closed') {
+    if (drawerPhase === 'open') {
+      terminalBus.endLayoutTransition('drawer', { animateSettle: true });
+    } else if (drawerPhase === 'closing') {
+      terminalBus.endLayoutTransition('drawer', { animateSettle: true });
+    } else if (drawerPhase === 'closed') {
       terminalBus.endLayoutTransition('drawer', { animateSettle: true });
     }
   }, [drawerPhase]);
@@ -1421,17 +1481,16 @@ export const App: React.FC = () => {
         const st = await getApi().FetchStats(sid);
         if (canceled) return;
         const now = Date.now();
+        let nextNetRate: { rxPerSec: number; txPerSec: number } | undefined;
         if (prevNet && st.netRxBytes >= prevNet.rx && st.netTxBytes >= prevNet.tx) {
           const dt = Math.max(0.5, (now - prevNet.ts) / 1000);
-          const rxPerSec = Math.round((st.netRxBytes - prevNet.rx) / dt);
-          const txPerSec = Math.round((st.netTxBytes - prevNet.tx) / dt);
-          setNetRateBySession((prev) => ({
-            ...prev,
-            [sid]: { rxPerSec, txPerSec },
-          }));
+          nextNetRate = {
+            rxPerSec: Math.round((st.netRxBytes - prevNet.rx) / dt),
+            txPerSec: Math.round((st.netTxBytes - prevNet.tx) / dt),
+          };
         }
         prevNet = { rx: st.netRxBytes, tx: st.netTxBytes, ts: now };
-        setStatsBySession((prev) => ({ ...prev, [sid]: st }));
+        telemetryStore.setStats(sid, st, nextNetRate);
 
         // Auto-detect authentic OS icon (Ubuntu/Debian/CentOS/Rocky/Alpine/Arch/Fedora...) when profile icon is Auto
         if (!osSynced && st.os && profId) {
@@ -1474,11 +1533,6 @@ export const App: React.FC = () => {
     setSidebarOpen((v) => !v);
   }, [finishSidebarTransition]);
 
-  useEffect(() => {
-    const frame = requestAnimationFrame(() => terminalBus.fitAll());
-    return () => cancelAnimationFrame(frame);
-  }, [activeTabId]);
-
   const openTerminalSearch = useCallback(() => {
     setSearchOpen(true);
     setSearchFocusNonce((n) => n + 1);
@@ -1512,7 +1566,7 @@ export const App: React.FC = () => {
   const writeSessionInput = useCallback((sessionId: string, data: string | Uint8Array) => {
     const s = sessionsRef.current[sessionId];
     if (!s || s.state === 'closed') return;
-    const bytes = typeof data === 'string' ? textEncoderRef.current.encode(data) : data;
+    const bytes = typeof data === 'string' ? UTF8_ENCODER.encode(data) : data;
     // Fast path: send raw binary frame directly over loopback WebSocket (<0.1ms, zero Base64, zero Promise queue!).
     const ws = wsMapRef.current.get(sessionId);
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1593,12 +1647,12 @@ export const App: React.FC = () => {
           return { ...prev, [targetSession.id]: { ...cur, sftpDir: cleanDir } };
         });
       }
-      if (renderedDrawer === 'sftp') {
+      if (renderedDrawerRef.current === 'sftp') {
         setSftpNavNonce((n) => n + 1);
       }
       setDrawer('sftp');
     },
-    [renderedDrawer],
+    [],
   );
 
   const handleTerminalProgress = useCallback((sessionId: string, progress: TabProgressState | null) => {
@@ -1647,11 +1701,7 @@ export const App: React.FC = () => {
       try {
         const ms = await api.ProbeSession(sessionId);
         const rounded = Math.max(0, Math.round(ms));
-        setSessions((prev) => {
-          const cur = prev[sessionId];
-          if (!cur) return prev;
-          return { ...prev, [sessionId]: { ...cur, latencyMs: rounded } };
-        });
+        telemetryStore.setLatency(sessionId, rounded);
         toast(`连接正常 · 延迟 ${rounded} ms`);
       } catch (ex) {
         toast(`连接探测失败：${errorMessage(ex)}`);
@@ -1753,6 +1803,14 @@ export const App: React.FC = () => {
     }
     writeChainsRef.current.delete(sessionId);
     lastSizeRef.current.delete(sessionId);
+    telemetryStore.clearSession(sessionId);
+    transferStore.clearForSession(sessionId);
+    setTunnelsCountBySession((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
     setVerifyQueue((q) => q.filter((r) => r.id !== sessionId));
     setChallengeQueue((q) => q.filter((r) => r.id !== sessionId));
     setSessions((prev) => {
@@ -1774,16 +1832,16 @@ export const App: React.FC = () => {
       }
       const next = curTabs.filter((t) => t.id !== tabId);
       setTabs(next);
-      if (activeTabId === tabId) {
+      if (activeTabIdRef.current === tabId) {
         const fallback = next[Math.min(idx, next.length - 1)]?.id ?? null;
         setActiveTabId(fallback);
         setSearchOpen(false);
-        if (!fallback && (drawer === 'sftp' || drawer === 'tunnels')) {
+        if (!fallback && (drawerRef.current === 'sftp' || drawerRef.current === 'tunnels')) {
           setDrawer('none');
         }
       }
     },
-    [activeTabId, closeSessionBackend, drawer, recordClosedTab],
+    [closeSessionBackend, recordClosedTab],
   );
 
   const handleCloseOtherTabs = useCallback(
@@ -2061,14 +2119,16 @@ export const App: React.FC = () => {
 
   const sendCommandToActive = useCallback(
     (cmd: string, execute: boolean) => {
-      if (!activeTab || !activeLeaf) return;
-      const activeSess = sessionsRef.current[activeLeaf.sessionId];
+      const curTabId = activeTabIdRef.current;
+      const curLeaf = activeLeafRef.current;
+      if (!curTabId || !curLeaf) return;
+      const activeSess = sessionsRef.current[curLeaf.sessionId];
       const eol = activeSess?.kind === 'local' ? '\r' : '\n';
       const payload = execute ? cmd + eol : cmd;
-      handlePaneInput(activeTab.id, activeLeaf.paneId, activeLeaf.sessionId, payload);
-      terminalBus.get(activeLeaf.sessionId)?.focus();
+      handlePaneInput(curTabId, curLeaf.paneId, curLeaf.sessionId, payload);
+      terminalBus.get(curLeaf.sessionId)?.focus();
     },
-    [activeLeaf, activeTab, handlePaneInput],
+    [handlePaneInput],
   );
 
   const restoreActiveTerminalFocus = useCallback(() => {
@@ -2081,11 +2141,8 @@ export const App: React.FC = () => {
 
   const handleRunPaletteSnippet = useCallback(
     (snippet: Snippet, execute = false) => {
-      const vars = extractSnippetVarSpecs(snippet.command);
-      if (vars.length > 0) {
-        const initial: Record<string, string> = {};
-        for (const spec of vars) initial[spec.name] = spec.defaultValue;
-        setSnippetVarPrompt({ snippet, vars, values: initial, execute: Boolean(execute) });
+      if (extractSnippetVarSpecs(snippet.command).length > 0) {
+        setSnippetVarPrompt({ snippet, mode: execute ? 'run' : 'insert' });
         return;
       }
       sendCommandToActive(snippet.command, Boolean(execute));
@@ -2120,11 +2177,14 @@ export const App: React.FC = () => {
 
   const handleFontZoom = useCallback(
     (delta: number) => {
-      const nextSize = delta === 0 ? DEFAULT_SETTINGS.fontSize : Math.max(10, Math.min(28, settings.fontSize + delta));
+      const nextSize =
+        delta === 0
+          ? DEFAULT_SETTINGS.fontSize
+          : Math.max(10, Math.min(28, settingsRef.current.fontSize + delta));
       void updateSettings({ fontSize: nextSize });
       toast(`终端字号 ${nextSize}px`);
     },
-    [settings, toast, updateSettings],
+    [toast, updateSettings],
   );
 
   // Global keyboard shortcuts (Ctrl/Alt+1..9, Ctrl+Tab, split-pane ergonomics & directional focus)
@@ -2191,9 +2251,12 @@ export const App: React.FC = () => {
       } else if (e.shiftKey && key === 't') {
         e.preventDefault();
         openLocalTerminal();
-      } else if (e.shiftKey && key === 'f' && activeSession) {
-        e.preventDefault();
-        openTerminalSearch();
+      } else if (e.shiftKey && key === 'f') {
+        const curLeaf = activeLeafRef.current;
+        if (curLeaf && sessionsRef.current[curLeaf.sessionId]) {
+          e.preventDefault();
+          openTerminalSearch();
+        }
       } else if (e.shiftKey && (key === 'd' || e.code === 'KeyD')) {
         const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
         if (tab) {
@@ -2235,7 +2298,6 @@ export const App: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [
-    activeSession,
     activateTab,
     handleClosePane,
     handleSplitPane,
@@ -2246,32 +2308,13 @@ export const App: React.FC = () => {
     toggleSidebar,
   ]);
 
-  useEffect(() => {
-    if (!snippetVarPrompt) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setSnippetVarPrompt(null);
-        restoreActiveTerminalFocus();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [snippetVarPrompt, restoreActiveTerminalFocus]);
-
-  useEffect(() => {
-    if (!confirmDelete) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setConfirmDelete(null);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [confirmDelete]);
+  const dismissConfirmDelete = useCallback(() => setConfirmDelete(null), []);
+  useDismissibleLayer(Boolean(confirmDelete), dismissConfirmDelete, {
+    closeOnEscape: true,
+    closeOnResize: false,
+    closeOnOutsideClick: false,
+    closeOnWindowBlur: false,
+  });
 
   const existingGroups = useMemo(
     () => [...new Set(profiles.map((p) => p.group?.trim()).filter((g): g is string => Boolean(g)))],
@@ -2317,51 +2360,229 @@ export const App: React.FC = () => {
     toast(`已删除主机「${p.name}」`);
   };
 
-  const handleBatchDeleteHosts = async (ids: string[]) => {
-    if (!ids.length) return;
-    await getApi().DeleteProfiles(ids);
-    await reloadData();
-    toast(`已批量删除 ${ids.length} 台主机`);
-  };
+  const handleBatchDeleteHosts = useCallback(
+    async (ids: string[]) => {
+      if (!ids.length) return;
+      await getApi().DeleteProfiles(ids);
+      await reloadData();
+      toast(`已批量删除 ${ids.length} 台主机`);
+    },
+    [reloadData, toast],
+  );
 
-  const handleBatchGroupHosts = async (ids: string[], group: string) => {
-    if (!ids.length) return;
-    const clean = group.trim();
-    const api = getApi();
-    if (typeof api.SetProfilesGroup === 'function') {
-      await api.SetProfilesGroup(ids, clean);
-    } else {
-      const idSet = new Set(ids);
-      for (const p of profilesRef.current) {
-        if (idSet.has(p.id)) {
-          await api.SaveProfile({ ...p, group: clean });
+  const handleBatchGroupHosts = useCallback(
+    async (ids: string[], group: string) => {
+      if (!ids.length) return;
+      const clean = group.trim();
+      const api = getApi();
+      if (typeof api.SetProfilesGroup === 'function') {
+        await api.SetProfilesGroup(ids, clean);
+      } else {
+        const idSet = new Set(ids);
+        for (const p of profilesRef.current) {
+          if (idSet.has(p.id)) {
+            await api.SaveProfile({ ...p, group: clean });
+          }
         }
       }
-    }
-    await reloadData();
-    toast(clean ? `已将 ${ids.length} 台主机移至分组「${clean}」` : `已将 ${ids.length} 台主机移出分组`);
-  };
+      await reloadData();
+      toast(clean ? `已将 ${ids.length} 台主机移至分组「${clean}」` : `已将 ${ids.length} 台主机移出分组`);
+    },
+    [reloadData, toast],
+  );
 
-  const paneDrag = usePaneDrag(tabs, (source, target, edge) => {
+  const handleMovePane = useCallback((source: PaneSource, target: PaneSource, edge: Edge) => {
     const splitId = randomId();
-    setTabs(prev => normalizeZoomedTabs(movePane(prev, source, target, edge, splitId), new Set([target.tabId])));
+    const from = tabsRef.current.find((tab) => tab.id === source.tabId);
+    const moved = from && collectLeaves(from.root).find((leaf) => leaf.paneId === source.paneId);
+    setTabs((prev) => normalizeZoomedTabs(movePane(prev, source, target, edge, splitId), new Set([target.tabId])));
     setActiveTabId(target.tabId);
-    const from = tabs.find(tab => tab.id === source.tabId);
-    const moved = from && collectLeaves(from.root).find(leaf => leaf.paneId === source.paneId);
     if (moved) requestAnimationFrame(() => terminalBus.get(moved.sessionId)?.term.focus());
-  });
+  }, []);
 
-  const handleSaveProfileTunnels = async (p: Profile, tunnels: TunnelRule[]) => {
-    await getApi().SaveProfile({ ...p, tunnels });
-    await reloadData();
-  };
+  const paneDrag = usePaneDrag(tabs, handleMovePane);
 
-  const toggleDrawer = (mode: DrawerMode) => {
-    if (activeSession?.kind === 'local' && (mode === 'sftp' || mode === 'tunnels')) {
+  const handleSaveProfileTunnels = useCallback(
+    async (p: Profile, tunnels: TunnelRule[]) => {
+      await getApi().SaveProfile({ ...p, tunnels });
+      await reloadData();
+    },
+    [reloadData],
+  );
+
+  const toggleDrawer = useCallback((mode: DrawerMode) => {
+    const leaf = activeLeafRef.current;
+    const sess = leaf ? sessionsRef.current[leaf.sessionId] : undefined;
+    if (sess?.kind === 'local' && (mode === 'sftp' || mode === 'tunnels')) {
       return;
     }
     setDrawer((prev) => (prev === mode ? 'none' : mode));
-  };
+  }, []);
+
+  const handleSelectTab = useCallback(
+    (id: string) => {
+      const target = tabsRef.current.find((t) => t.id === id);
+      if (target) activateTab(target);
+      else {
+        setActiveTabId(id);
+        setSearchOpen(false);
+      }
+    },
+    [activateTab],
+  );
+
+  const handleSplitFromToolbar = useCallback(
+    (dir: 'horizontal' | 'vertical', tabId?: string) => {
+      const targetId = tabId ?? activeTabIdRef.current;
+      const tab = targetId ? tabsRef.current.find((t) => t.id === targetId) : undefined;
+      if (tab) handleSplitPane(tab.id, tab.activePaneId, dir);
+    },
+    [handleSplitPane],
+  );
+
+  const handleToggleBroadcast = useCallback(() => {
+    const curId = activeTabIdRef.current;
+    if (!curId) return;
+    setTabs((prev) => prev.map((t) => (t.id === curId ? { ...t, broadcast: !t.broadcast } : t)));
+  }, []);
+
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleCloseDrawer = useCallback(() => setDrawer('none'), []);
+  const handleCloseSearch = useCallback(() => setSearchOpen(false), []);
+  const handleOpenTunnels = useCallback(() => toggleDrawer('tunnels'), [toggleDrawer]);
+  const handleToggleSftp = useCallback(() => toggleDrawer('sftp'), [toggleDrawer]);
+  const handleOpenAgentSettings = useCallback(() => setSettingsModal({ open: true, tab: 'agent' }), []);
+  const handleOpenSftpDrawer = useCallback(() => setDrawer('sftp'), []);
+  const handleOpenImportSSH = useCallback(() => setImportOpen(true), []);
+  const handleAddHost = useCallback(() => setHostModal({ open: true, profile: null }), [setHostModal]);
+  const handleEditHost = useCallback((p: Profile) => setHostModal({ open: true, profile: p }), [setHostModal]);
+  const handleRequestDeleteHost = useCallback((p: Profile) => setConfirmDelete(p), []);
+  const handleOpenSettings = useCallback(
+    (tab: SettingsTab = 'appearance') => setSettingsModal({ open: true, tab }),
+    [],
+  );
+  const handleReorderGroups = useCallback(
+    (next: string[]) => {
+      void updateSettings({ groupOrder: next });
+    },
+    [updateSettings],
+  );
+  const handleConnectHost = useCallback(
+    (p: Profile) => connectOrPromptProfile(p, false),
+    [connectOrPromptProfile],
+  );
+  const handleConnectNewSession = useCallback(
+    (p: Profile) => connectOrPromptProfile(p, true),
+    [connectOrPromptProfile],
+  );
+  const handleDuplicateHost = useCallback(
+    async (p: Profile) => {
+      await getApi().DuplicateProfile(p.id);
+      await reloadData();
+      toast(`已复制「${p.name}」`);
+    },
+    [reloadData, toast],
+  );
+  const handleTogglePin = useCallback(
+    async (p: Profile) => {
+      await getApi().SaveProfile({ ...p, pinned: !p.pinned });
+      await reloadData();
+    },
+    [reloadData],
+  );
+  const handleToggleHideIp = useCallback(() => {
+    void updateSettings({ hideHostIp: !settingsRef.current.hideHostIp });
+  }, [updateSettings]);
+  const handleToggleTheme = useCallback(() => {
+    const nextDark = !effectiveDarkRef.current;
+    void updateSettings({
+      theme: nextDark ? 'dark' : 'light',
+      terminalTheme: syncTerminalThemeForAppearance(settingsRef.current.terminalTheme, nextDark),
+    });
+  }, [updateSettings]);
+
+  const handleFocusPane = useCallback((tabId: string, paneId: string) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId && t.activePaneId !== paneId ? { ...t, activePaneId: paneId } : t)),
+    );
+  }, []);
+  const handleRatioChange = useCallback((tabId: string, splitId: string, ratio: number) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.id === tabId ? { ...t, root: updateSplitRatio(t.root, splitId, ratio) } : t)),
+    );
+  }, []);
+  const handleProbeSessionVoid = useCallback(
+    (sid: string) => {
+      void handleProbeSession(sid);
+    },
+    [handleProbeSession],
+  );
+  const handleEditLatestProfile = useCallback(
+    (profile: Profile) => {
+      const latest = profilesRef.current.find((p) => p.id === profile.id) ?? profile;
+      setHostModal({ open: true, profile: latest });
+    },
+    [setHostModal],
+  );
+  const handleExportLog = useCallback(
+    async (sess: SessionRecord, content: string) => {
+      try {
+        const dest = await getApi().SaveTranscript(`${sess.profile.name}.log`, content);
+        if (dest) toast('终端日志已导出');
+      } catch (ex) {
+        toast(errorMessage(ex));
+      }
+    },
+    [toast],
+  );
+
+  const activeSessionId = activeSession?.id;
+  const handleActiveSftpDirChange = useCallback(
+    (dir: string) => {
+      if (activeSessionId) handleSftpDirChange(activeSessionId, dir);
+    },
+    [activeSessionId, handleSftpDirChange],
+  );
+  const handleCdInTerminal = useCallback(
+    (dir: string) => {
+      sendCommandToActive(`cd ${shellQuoteArg(dir)}`, true);
+    },
+    [sendCommandToActive],
+  );
+  const handleInsertPathToTerminal = useCallback(
+    (quoted: string) => {
+      sendCommandToActive(quoted, false);
+    },
+    [sendCommandToActive],
+  );
+  const handleEditRemoteFile = useCallback(
+    (remotePath: string) => {
+      if (activeSessionId) setEditorTarget({ sessionId: activeSessionId, remotePath });
+    },
+    [activeSessionId],
+  );
+  const handleActiveTunnelsChanged = useCallback(
+    (count: number) => {
+      if (activeSessionId) updateTunnelsCount(activeSessionId, count);
+    },
+    [activeSessionId, updateTunnelsCount],
+  );
+  const handleSaveSnippet = useCallback(
+    async (s: Snippet) => {
+      await getApi().SaveSnippet(s);
+      setSnippets(await getApi().Snippets());
+      toast('命令片段已保存');
+    },
+    [toast],
+  );
+  const handleDeleteSnippet = useCallback(
+    async (id: string) => {
+      await getApi().DeleteSnippet(id);
+      setSnippets(await getApi().Snippets());
+      toast('已删除命令片段');
+    },
+    [toast],
+  );
 
   const activeVerify = verifyQueue[0] ?? null;
   const activeChallenge = !activeVerify ? challengeQueue[0] ?? null : null;
@@ -2380,14 +2601,7 @@ export const App: React.FC = () => {
         sessions={sessions}
         drawer={drawer}
         hideHostIp={Boolean(settings.hideHostIp)}
-        onSelectTab={(id) => {
-          const target = tabsRef.current.find((t) => t.id === id);
-          if (target) activateTab(target);
-          else {
-            setActiveTabId(id);
-            setSearchOpen(false);
-          }
-        }}
+        onSelectTab={handleSelectTab}
         onCloseTab={handleCloseTab}
         onCloseOtherTabs={handleCloseOtherTabs}
         onCloseAllTabs={handleCloseAllTabs}
@@ -2396,63 +2610,41 @@ export const App: React.FC = () => {
         onProbeTab={handleProbeTab}
         tabMetaById={tabMetaById}
         onDetachPane={handleDetachPane}
-        onNewConnection={() => setHostModal({ open: true, profile: null })}
-        onSplit={(dir, tabId) => {
-          const tab = tabId ? tabs.find(t => t.id === tabId) : activeTab;
-          if (tab) handleSplitPane(tab.id, tab.activePaneId, dir);
-        }}
-        onToggleBroadcast={() =>
-          activeTab &&
-          setTabs((prev) => prev.map((t) => (t.id === activeTab.id ? { ...t, broadcast: !t.broadcast } : t)))
-        }
+        onSplit={handleSplitFromToolbar}
+        onToggleBroadcast={handleToggleBroadcast}
         onOpenSearch={openTerminalSearch}
         onToggleDrawer={toggleDrawer}
-        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenPalette={handleOpenPalette}
       />
 
       <div className="app-body">
         <Sidebar
           open={sidebarOpen}
           onWidthTransitionEnd={finishSidebarTransition}
-          tabs={tabs}
-          activeTabId={activeTabId}
+          livePanesByProfile={livePanesByProfile}
           onDragPane={paneDrag.start}
           profiles={profiles}
-          groupOrder={settings.groupOrder ?? []}
-          onReorderGroups={(next) => void updateSettings({ groupOrder: next })}
-          sessions={sessions}
+          groupOrder={settings.groupOrder ?? EMPTY_GROUP_ORDER}
+          onReorderGroups={handleReorderGroups}
           activeProfileId={activeSession?.profile.id}
           hasUpdate={Boolean(updateInfo?.hasUpdate)}
-          onConnect={(p) => connectOrPromptProfile(p, false)}
-          onConnectNewSession={(p) => connectOrPromptProfile(p, true)}
+          onConnect={handleConnectHost}
+          onConnectNewSession={handleConnectNewSession}
           onQuickConnect={handleQuickConnect}
-          onAddHost={() => setHostModal({ open: true, profile: null })}
-          onEditHost={(p) => setHostModal({ open: true, profile: p })}
-          onDuplicateHost={async (p) => {
-            await getApi().DuplicateProfile(p.id);
-            await reloadData();
-            toast(`已复制「${p.name}」`);
-          }}
-          onDeleteHost={(p) => setConfirmDelete(p)}
+          onAddHost={handleAddHost}
+          onEditHost={handleEditHost}
+          onDuplicateHost={handleDuplicateHost}
+          onDeleteHost={handleRequestDeleteHost}
           onBatchDeleteHosts={handleBatchDeleteHosts}
           onBatchGroupHosts={handleBatchGroupHosts}
-          onTogglePin={async (p) => {
-            await getApi().SaveProfile({ ...p, pinned: !p.pinned });
-            await reloadData();
-          }}
-          onOpenImportSSH={() => setImportOpen(true)}
+          onTogglePin={handleTogglePin}
+          onOpenImportSSH={handleOpenImportSSH}
           onOpenExportHosts={setExportIds}
-          onOpenSettings={(tab = 'appearance') => setSettingsModal({ open: true, tab })}
+          onOpenSettings={handleOpenSettings}
           isDark={effectiveDark}
           hideHostIp={Boolean(settings.hideHostIp)}
-          onToggleHideIp={() => void updateSettings({ hideHostIp: !settings.hideHostIp })}
-          onToggleTheme={() => {
-            const nextDark = !effectiveDark;
-            void updateSettings({
-              theme: nextDark ? 'dark' : 'light',
-              terminalTheme: syncTerminalThemeForAppearance(settings.terminalTheme, nextDark),
-            });
-          }}
+          onToggleHideIp={handleToggleHideIp}
+          onToggleTheme={handleToggleTheme}
           onToast={toast}
         />
 
@@ -2480,68 +2672,57 @@ export const App: React.FC = () => {
             <div className="terminal-stage">
               {tabs.length === 0 ? (
                 <WelcomeView
-                  profiles={profiles}
+                  hasProfiles={profiles.length > 0}
                   onQuickConnect={handleQuickConnect}
-                  onNewConnection={() => setHostModal({ open: true, profile: null })}
-                  onImportSSH={() => setImportOpen(true)}
+                  onNewConnection={handleAddHost}
+                  onImportSSH={handleOpenImportSSH}
                 />
               ) : (
-                <SplitWorkspace
-                  tabs={tabs}
-                  activeTabId={activeTabId}
-                  paneDrag={paneDrag}
-                  profiles={profiles}
-                  sessions={sessions}
-                  settings={workspaceSettings}
-                  zoomedPaneId={activeTab?.zoomedPaneId ?? null}
-                  onFocusPane={(tabId, paneId) =>
-                    setTabs(prev => prev.map(t => t.id === tabId && t.activePaneId !== paneId ? {...t, activePaneId: paneId} : t))
-                  }
-                  onRatioChange={(tabId, splitId, ratio) =>
-                    setTabs(prev => prev.map(t => t.id === tabId ? {...t, root: updateSplitRatio(t.root, splitId, ratio)} : t))
-                  }
-                  onEqualizeSplit={handleEqualizeSplit}
-                  onToggleZoomPane={handleToggleZoomPane}
-                  onPaneInput={handlePaneInput}
-                  onPaneResize={handlePaneResize}
-                  onPaneCwdChange={handlePaneCwdChange}
-                  onSyncSftpCwd={openSftpAtDir}
-                  onProbeSession={(sid) => void handleProbeSession(sid)}
-                  onTerminalProgress={handleTerminalProgress}
-                  onTerminalBell={handleTerminalBell}
-                  onTerminalTitle={handleTerminalTitle}
-                  onReconnectPane={handleReconnectPane}
-                  onCancelAutoReconnect={cancelAutoReconnect}
-                  onEditProfile={(profile) => {
-                    const latest = profilesRef.current.find((p) => p.id === profile.id) ?? profile;
-                    setHostModal({ open: true, profile: latest });
-                  }}
-                  onClosePane={handleClosePane}
-                  onDetachPane={handleDetachPane}
-                  onSplitPane={handleSplitPane}
-                  onOpenSearch={openTerminalSearch}
-                  onOpenSFTP={() => setDrawer('sftp')}
-                  onExportLog={async (sess, content) => {
-                    try {
-                      const dest = await getApi().SaveTranscript(`${sess.profile.name}.log`, content);
-                      if (dest) toast('终端日志已导出');
-                    } catch (ex) {
-                      toast(errorMessage(ex));
-                    }
-                  }}
-                  onFontZoom={handleFontZoom}
-                  onToast={toast}
-                />
+                <Suspense fallback={null}>
+                  <SplitWorkspace
+                    tabs={tabs}
+                    activeTabId={activeTabId}
+                    paneDrag={paneDrag}
+                    profiles={profiles}
+                    sessions={sessions}
+                    settings={workspaceSettings}
+                    zoomedPaneId={activeTab?.zoomedPaneId ?? null}
+                    onFocusPane={handleFocusPane}
+                    onRatioChange={handleRatioChange}
+                    onEqualizeSplit={handleEqualizeSplit}
+                    onToggleZoomPane={handleToggleZoomPane}
+                    onPaneInput={handlePaneInput}
+                    onPaneResize={handlePaneResize}
+                    onPaneCwdChange={handlePaneCwdChange}
+                    onSyncSftpCwd={openSftpAtDir}
+                    onProbeSession={handleProbeSessionVoid}
+                    onTerminalProgress={handleTerminalProgress}
+                    onTerminalBell={handleTerminalBell}
+                    onTerminalTitle={handleTerminalTitle}
+                    onReconnectPane={handleReconnectPane}
+                    onCancelAutoReconnect={cancelAutoReconnect}
+                    onEditProfile={handleEditLatestProfile}
+                    onClosePane={handleClosePane}
+                    onDetachPane={handleDetachPane}
+                    onSplitPane={handleSplitPane}
+                    onOpenSearch={openTerminalSearch}
+                    onOpenSFTP={handleOpenSftpDrawer}
+                    onExportLog={handleExportLog}
+                    onFontZoom={handleFontZoom}
+                  />
+                </Suspense>
               )}
             </div>
 
             {searchOpen && activeSession && (
-              <TerminalSearchBar
-                sessionId={activeSession.id}
-                focusNonce={searchFocusNonce}
-                themeIsDark={effectiveDark}
-                onClose={() => setSearchOpen(false)}
-              />
+              <Suspense fallback={null}>
+                <TerminalSearchBar
+                  sessionId={activeSession.id}
+                  focusNonce={searchFocusNonce}
+                  themeIsDark={effectiveDark}
+                  onClose={handleCloseSearch}
+                />
+              </Suspense>
             )}
 
             <aside
@@ -2555,58 +2736,46 @@ export const App: React.FC = () => {
             >
               {renderedDrawer !== 'none' && (
                 <div key={renderedDrawer} className="right-drawer-inner">
-                  {renderedDrawer === 'sftp' && activeSession && activeSession.kind !== 'local' && (
-                    <SftpDrawer
-                      key={`${activeSession.id}:${sftpNavNonce}`}
-                      session={activeSession}
-                      transfers={transfers}
-                      termCwd={activeSession.termCwd}
-                      refreshToken={sftpRefreshToken}
-                      onClose={() => setDrawer('none')}
-                      onUpdateDir={(dir) => handleSftpDirChange(activeSession.id, dir)}
-                      onCdInTerminal={(dir) => {
-                        const quoted = `'${dir.replace(/'/g, `'\\''`)}'`;
-                        sendCommandToActive(`cd ${quoted}`, true);
-                      }}
-                      onInsertPathToTerminal={(quoted) => sendCommandToActive(quoted, false)}
-                      onEditFile={(remotePath) => setEditorTarget({ sessionId: activeSession.id, remotePath })}
-                      onToast={toast}
-                    />
-                  )}
+                  <Suspense fallback={null}>
+                    {renderedDrawer === 'sftp' && activeSession && activeSession.kind !== 'local' && (
+                      <SftpDrawer
+                        key={`${activeSession.id}:${sftpNavNonce}`}
+                        session={activeSession}
+                        termCwd={activeSession.termCwd}
+                        refreshToken={sftpRefreshToken}
+                        onClose={handleCloseDrawer}
+                        onUpdateDir={handleActiveSftpDirChange}
+                        onCdInTerminal={handleCdInTerminal}
+                        onInsertPathToTerminal={handleInsertPathToTerminal}
+                        onEditFile={handleEditRemoteFile}
+                        onToast={toast}
+                      />
+                    )}
 
-                  {renderedDrawer === 'tunnels' && activeSession && activeSession.kind !== 'local' && (
-                    <TunnelsDrawer
-                      key={activeSession.id}
-                      session={activeSession}
-                      profile={activeProfile}
-                      onClose={() => setDrawer('none')}
-                      onSaveProfileTunnels={handleSaveProfileTunnels}
-                      onTunnelsChanged={(count) =>
-                        setTunnelsCountBySession((prev) => ({ ...prev, [activeSession.id]: count }))
-                      }
-                      onToast={toast}
-                    />
-                  )}
+                    {renderedDrawer === 'tunnels' && activeSession && activeSession.kind !== 'local' && (
+                      <TunnelsDrawer
+                        key={activeSession.id}
+                        session={activeSession}
+                        profile={activeProfile}
+                        onClose={handleCloseDrawer}
+                        onSaveProfileTunnels={handleSaveProfileTunnels}
+                        onTunnelsChanged={handleActiveTunnelsChanged}
+                        onToast={toast}
+                      />
+                    )}
 
-                  {renderedDrawer === 'snippets' && (
-                    <SnippetsDrawer
-                      snippets={snippets}
-                      hasActiveSession={activeSession?.state === 'connected'}
-                      onClose={() => setDrawer('none')}
-                      onInsertCommand={sendCommandToActive}
-                      onSaveSnippet={async (s) => {
-                        await getApi().SaveSnippet(s);
-                        setSnippets(await getApi().Snippets());
-                        toast('命令片段已保存');
-                      }}
-                      onDeleteSnippet={async (id) => {
-                        await getApi().DeleteSnippet(id);
-                        setSnippets(await getApi().Snippets());
-                        toast('已删除命令片段');
-                      }}
-                      onToast={toast}
-                    />
-                  )}
+                    {renderedDrawer === 'snippets' && (
+                      <SnippetsDrawer
+                        snippets={snippets}
+                        hasActiveSession={activeSession?.state === 'connected'}
+                        onClose={handleCloseDrawer}
+                        onInsertCommand={sendCommandToActive}
+                        onSaveSnippet={handleSaveSnippet}
+                        onDeleteSnippet={handleDeleteSnippet}
+                        onToast={toast}
+                      />
+                    )}
+                  </Suspense>
                 </div>
               )}
             </aside>
@@ -2615,221 +2784,156 @@ export const App: React.FC = () => {
           <StatusBar
             session={activeSession}
             jumpHostName={jumpHostName}
-            stats={activeSession ? statsBySession[activeSession.id] : undefined}
-            netRate={activeSession ? netRateBySession[activeSession.id] : undefined}
             showTelemetry={settings.showTelemetry}
             hideHostIp={Boolean(settings.hideHostIp)}
             activeTunnelsCount={activeSession ? tunnelsCountBySession[activeSession.id] ?? 0 : 0}
             agentStatus={agentStatus}
-            onOpenTunnels={() => toggleDrawer('tunnels')}
-            onOpenAgentSettings={() => setSettingsModal({ open: true, tab: 'agent' })}
+            onOpenTunnels={handleOpenTunnels}
+            onOpenAgentSettings={handleOpenAgentSettings}
             onOpenSftpAtDir={openSftpAtDir}
-            onProbeSession={(sid) => void handleProbeSession(sid)}
+            onProbeSession={handleProbeSessionVoid}
           />
         </main>
       </div>
 
       {hostModal.open && (
-        <HostModal
-          key={hostModal.profile?.id || 'new-host'}
-          profile={hostModal.profile}
-          allProfiles={profiles}
-          existingGroups={existingGroups}
-          defaultKeepAlive={settings.defaultKeepAlive}
-          onClose={() => setHostModal({ open: false, profile: null })}
-          onSave={handleSaveHost}
-          onDelete={(p) => setConfirmDelete(p)}
-        />
+        <Suspense fallback={null}>
+          <HostModal
+            key={hostModal.profile?.id || 'new-host'}
+            profile={hostModal.profile}
+            allProfiles={profiles}
+            existingGroups={existingGroups}
+            defaultKeepAlive={settings.defaultKeepAlive}
+            onClose={() => setHostModal({ open: false, profile: null })}
+            onSave={handleSaveHost}
+            onDelete={handleRequestDeleteHost}
+          />
+        </Suspense>
       )}
 
       {(paletteOpen || splitPicker) && (
-        <CommandPalette
-          key={splitPicker ? `split-${splitPicker.target.paneId}` : 'commands'}
-          splitSource={splitPicker?.source}
-          splitSourceLocalShell={splitPicker?.sourceLocalShell}
-          tabs={tabs}
-          activeTabId={activeTabId}
-          onSelectTab={(id) => {
-            const target = tabsRef.current.find((t) => t.id === id);
-            if (target) activateTab(target);
-          }}
-          closedTabs={closedTabs}
-          onReopenClosedTab={handleReopenClosedTab}
-          profiles={profiles}
-          localShells={localShells}
-          defaultLocalShellId={settings.defaultLocalShell}
-          snippets={snippets}
-          hasActiveSession={activeSession?.state === 'connected'}
-          isActiveLocalSession={activeSession?.kind === 'local'}
-          isDark={effectiveDark}
-          hideHostIp={Boolean(settings.hideHostIp)}
-          onClose={() => { setPaletteOpen(false); setSplitPicker(null); }}
-          onCloseRestoreFocus={restoreActiveTerminalFocus}
-          onConnectProfile={splitPicker ? chooseSplitProfile : connectOrPromptProfile}
-          onQuickConnect={(target) => handleQuickConnect(target, splitPicker?.target)}
-          onOpenLocalTerminal={(shellId) => openLocalTerminal(shellId, splitPicker?.target)}
-          onRunSnippet={handleRunPaletteSnippet}
-          onNewHost={() => setHostModal({ open: true, profile: null, split: splitPicker?.target })}
-          onImportSSH={() => setImportOpen(true)}
-          onSplit={(dir) => activeTab && activeLeaf && handleSplitPane(activeTab.id, activeLeaf.paneId, dir)}
-          onToggleSFTP={() => toggleDrawer('sftp')}
-          onToggleTunnels={() => toggleDrawer('tunnels')}
-          onToggleTheme={() => {
-            const nextDark = !effectiveDark;
-            void updateSettings({
-              theme: nextDark ? 'dark' : 'light',
-              terminalTheme: syncTerminalThemeForAppearance(settings.terminalTheme, nextDark),
-            });
-          }}
-          onOpenSettings={(tab = 'appearance') => setSettingsModal({ open: true, tab })}
-        />
+        <Suspense fallback={null}>
+          <CommandPalette
+            key={splitPicker ? `split-${splitPicker.target.paneId}` : 'commands'}
+            splitSource={splitPicker?.source}
+            splitSourceLocalShell={splitPicker?.sourceLocalShell}
+            tabs={tabs}
+            activeTabId={activeTabId}
+            onSelectTab={handleSelectTab}
+            closedTabs={closedTabs}
+            onReopenClosedTab={handleReopenClosedTab}
+            profiles={profiles}
+            localShells={localShells}
+            defaultLocalShellId={settings.defaultLocalShell}
+            snippets={snippets}
+            hasActiveSession={activeSession?.state === 'connected'}
+            isActiveLocalSession={activeSession?.kind === 'local'}
+            isDark={effectiveDark}
+            hideHostIp={Boolean(settings.hideHostIp)}
+            onClose={() => {
+              setPaletteOpen(false);
+              setSplitPicker(null);
+            }}
+            onCloseRestoreFocus={restoreActiveTerminalFocus}
+            onConnectProfile={splitPicker ? chooseSplitProfile : connectOrPromptProfile}
+            onQuickConnect={(target) => handleQuickConnect(target, splitPicker?.target)}
+            onOpenLocalTerminal={(shellId) => openLocalTerminal(shellId, splitPicker?.target)}
+            onRunSnippet={handleRunPaletteSnippet}
+            onNewHost={() => setHostModal({ open: true, profile: null, split: splitPicker?.target })}
+            onImportSSH={handleOpenImportSSH}
+            onSplit={(dir) => activeTab && activeLeaf && handleSplitPane(activeTab.id, activeLeaf.paneId, dir)}
+            onToggleSFTP={handleToggleSftp}
+            onToggleTunnels={handleOpenTunnels}
+            onToggleTheme={handleToggleTheme}
+            onOpenSettings={handleOpenSettings}
+          />
+        </Suspense>
       )}
 
       {importOpen && (
-        <SSHConfigImportModal
-          onClose={() => setImportOpen(false)}
-          onImported={(count) => {
-            void reloadData();
-            toast(`成功导入 ${count} 台主机`);
-          }}
-        />
+        <Suspense fallback={null}>
+          <SSHConfigImportModal
+            onClose={() => setImportOpen(false)}
+            onImported={(count) => {
+              void reloadData();
+              toast(`成功导入 ${count} 台主机`);
+            }}
+          />
+        </Suspense>
       )}
 
       {exportIds !== null && (
-        <HostExportModal
-          profiles={profiles}
-          initialIds={exportIds}
-          hideHostIp={Boolean(settings.hideHostIp)}
-          onClose={() => setExportIds(null)}
-        />
+        <Suspense fallback={null}>
+          <HostExportModal
+            profiles={profiles}
+            initialIds={exportIds}
+            hideHostIp={Boolean(settings.hideHostIp)}
+            onClose={() => setExportIds(null)}
+          />
+        </Suspense>
       )}
 
       {settingsModal.open && (
-        <SettingsModal
-          initialTab={settingsModal.tab}
-          settings={settings}
-          localShells={localShells}
-          activeSessionId={activeSession?.state === 'connected' && activeSession.kind !== 'local' ? activeSession.id : undefined}
-          updateInfo={updateInfo}
-          updateProgress={updateProgress}
-          checkingUpdate={checkingUpdate}
-          updatingApp={updatingApp}
-          updateError={updateError}
-          onCheckUpdate={() => handleCheckUpdate(false)}
-          onApplyUpdate={handleApplyUpdate}
-          onUpdateSettings={updateSettings}
-          onAgentStatusChanged={setAgentStatus}
-          onOpenImportSSH={() => setImportOpen(true)}
-          onClose={() => setSettingsModal({ open: false, tab: 'appearance' })}
-          onProfilesImported={reloadData}
-          onToast={toast}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            initialTab={settingsModal.tab}
+            settings={settings}
+            localShells={localShells}
+            activeSessionId={activeSession?.state === 'connected' && activeSession.kind !== 'local' ? activeSession.id : undefined}
+            updateInfo={updateInfo}
+            updateProgress={updateProgress}
+            checkingUpdate={checkingUpdate}
+            updatingApp={updatingApp}
+            updateError={updateError}
+            onCheckUpdate={() => handleCheckUpdate(false)}
+            onApplyUpdate={handleApplyUpdate}
+            onUpdateSettings={updateSettings}
+            onAgentStatusChanged={setAgentStatus}
+            onOpenImportSSH={handleOpenImportSSH}
+            onClose={() => setSettingsModal({ open: false, tab: 'appearance' })}
+            onProfilesImported={reloadData}
+            onToast={toast}
+          />
+        </Suspense>
       )}
 
       {editorTarget && (
-        <RemoteEditorModal
-          key={JSON.stringify([editorTarget.sessionId, editorTarget.remotePath])}
-          sessionId={editorTarget.sessionId}
-          remotePath={editorTarget.remotePath}
-          isDark={effectiveDark}
-          onClose={() => setEditorTarget(null)}
-          onSaved={() => setSftpRefreshToken((n) => n + 1)}
-          onToast={toast}
-        />
+        <Suspense fallback={null}>
+          <RemoteEditorModal
+            key={JSON.stringify([editorTarget.sessionId, editorTarget.remotePath])}
+            sessionId={editorTarget.sessionId}
+            remotePath={editorTarget.remotePath}
+            isDark={effectiveDark}
+            onClose={() => setEditorTarget(null)}
+            onSaved={() => setSftpRefreshToken((n) => n + 1)}
+            onToast={toast}
+          />
+        </Suspense>
       )}
 
       {snippetVarPrompt && (
-        <div
-          id="paletteSnippetVarDialog"
-          className="modal-backdrop"
-          onClick={() => {
-            setSnippetVarPrompt(null);
-            restoreActiveTerminalFocus();
-          }}
-        >
-          <form
-            className="modal-sheet"
-            role="dialog"
-            aria-modal="true"
-            style={{ maxWidth: 440 }}
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => {
-              e.preventDefault();
-              const resolved = applySnippetVars(snippetVarPrompt.snippet.command, snippetVarPrompt.values);
-              const execNow = snippetVarPrompt.execute;
+        <Suspense fallback={null}>
+          <SnippetVarModal
+            snippet={snippetVarPrompt.snippet}
+            mode={snippetVarPrompt.mode}
+            onClose={() => {
               setSnippetVarPrompt(null);
-              sendCommandToActive(resolved, execNow);
+              restoreActiveTerminalFocus();
             }}
-          >
-            <div className="modal-header">
-              <h2>填写变量 · {snippetVarPrompt.snippet.name}</h2>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="关闭"
-                onClick={() => {
-                  setSnippetVarPrompt(null);
-                  restoreActiveTerminalFocus();
-                }}
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              {snippetVarPrompt.vars.map((spec, idx) => (
-                <div key={spec.name} className="field-group">
-                  <label className="field-label mono">
-                    {`{{${spec.name}}}`}
-                    {spec.defaultValue ? (
-                      <span style={{ fontWeight: 400, color: 'var(--ink-tertiary)', marginLeft: 6 }}>
-                        默认：{spec.defaultValue}
-                      </span>
-                    ) : null}
-                  </label>
-                  <input
-                    className="input mono"
-                    autoFocus={idx === 0}
-                    required={!spec.defaultValue}
-                    placeholder={spec.defaultValue || undefined}
-                    value={snippetVarPrompt.values[spec.name] ?? ''}
-                    onChange={(e) =>
-                      setSnippetVarPrompt({
-                        ...snippetVarPrompt,
-                        values: { ...snippetVarPrompt.values, [spec.name]: e.target.value },
-                      })
-                    }
-                  />
-                </div>
-              ))}
-              <div className="code-block">
-                {applySnippetVars(snippetVarPrompt.snippet.command, snippetVarPrompt.values)}
-              </div>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setSnippetVarPrompt(null);
-                  restoreActiveTerminalFocus();
-                }}
-              >
-                取消
-              </button>
-              <button type="submit" className="btn btn-primary">
-                {snippetVarPrompt.execute ? '执行命令' : '插入终端'}
-              </button>
-            </div>
-          </form>
-        </div>
+            onConfirm={(resolved, mode) => {
+              setSnippetVarPrompt(null);
+              sendCommandToActive(resolved, mode === 'run');
+            }}
+          />
+        </Suspense>
       )}
 
       {confirmDelete && (
-        <div id="confirmDeleteDialog" className="modal-backdrop" onClick={() => setConfirmDelete(null)}>
+        <div id="confirmDeleteDialog" className="modal-backdrop" onClick={dismissConfirmDelete}>
           <div className="modal-sheet" role="dialog" aria-modal="true" style={{ maxWidth: 400 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h2>删除主机</h2>
-              <button type="button" className="icon-btn" aria-label="关闭" onClick={() => setConfirmDelete(null)}>
+              <button type="button" className="icon-btn" aria-label="关闭" onClick={dismissConfirmDelete}>
                 <X size={15} />
               </button>
             </div>
@@ -2839,7 +2943,7 @@ export const App: React.FC = () => {
               </p>
             </div>
             <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setConfirmDelete(null)}>
+              <button type="button" className="btn" onClick={dismissConfirmDelete}>
                 取消
               </button>
               <button type="button" className="btn btn-danger-solid" onClick={() => void handleDeleteHost(confirmDelete)}>
@@ -2851,47 +2955,45 @@ export const App: React.FC = () => {
       )}
 
       {activeVerify && (
-        <VerifyHostDialog
-          request={activeVerify}
-          onDecision={(accept) => {
-            const cur = activeVerify;
-            setVerifyQueue((q) => q.slice(1));
-            void getApi().ConfirmHost(cur.id, accept).catch(() => {});
-          }}
-        />
+        <Suspense fallback={null}>
+          <VerifyHostDialog
+            request={activeVerify}
+            onDecision={(accept) => {
+              const cur = activeVerify;
+              setVerifyQueue((q) => q.slice(1));
+              void getApi().ConfirmHost(cur.id, accept).catch(() => {});
+            }}
+          />
+        </Suspense>
       )}
 
       {activeChallenge && (
-        <ChallengeDialog
-          request={activeChallenge}
-          onSubmit={(answers, accept) => {
-            const cur = activeChallenge;
-            setChallengeQueue((q) => q.slice(1));
-            void getApi().AnswerChallenge(cur.id, answers, accept).catch(() => {});
-          }}
-        />
+        <Suspense fallback={null}>
+          <ChallengeDialog
+            request={activeChallenge}
+            onSubmit={(answers, accept) => {
+              const cur = activeChallenge;
+              setChallengeQueue((q) => q.slice(1));
+              void getApi().AnswerChallenge(cur.id, answers, accept).catch(() => {});
+            }}
+          />
+        </Suspense>
       )}
 
       {activeApproval && (
-        <AgentApprovalDialog
-          request={activeApproval}
-          onResolve={(decision) => {
-            const cur = activeApproval;
-            setApprovalQueue((q) => q.slice(1));
-            void getApi().ResolveAgentApproval(cur.id, decision).catch(() => {});
-          }}
-        />
+        <Suspense fallback={null}>
+          <AgentApprovalDialog
+            request={activeApproval}
+            onResolve={(decision) => {
+              const cur = activeApproval;
+              setApprovalQueue((q) => q.slice(1));
+              void getApi().ResolveAgentApproval(cur.id, decision).catch(() => {});
+            }}
+          />
+        </Suspense>
       )}
 
-      {toasts.length > 0 && (
-        <div className="toast-stack" aria-live="polite">
-          {toasts.map((t) => (
-            <div key={t.id} className="toast-pill">
-              {t.text}
-            </div>
-          ))}
-        </div>
-      )}
+      <ToastHost />
     </div>
     </TooltipProvider>
   );

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AppSettings, Profile, SessionRecord, TabProgressState, WorkspaceTab } from '../types/shell';
 import { paneGeometry } from '../lib/paneLayout';
 import { terminalBus } from '../lib/terminalBus';
@@ -35,17 +35,16 @@ interface SplitWorkspaceProps {
   onOpenSFTP: () => void;
   onExportLog: (session: SessionRecord, content: string) => void;
   onFontZoom: (delta: number) => void;
-  onToast: (msg: string) => void;
 }
 
 const FULL_BOUNDS = { x: 0, y: 0, width: 1, height: 1 } as const;
 const percent = (value: number) => `${value * 100}%`;
 
-export const SplitWorkspace: React.FC<SplitWorkspaceProps> = (props) => {
+export const SplitWorkspace: React.FC<SplitWorkspaceProps> = React.memo((props) => {
   const board = useRef<HTMLDivElement>(null);
   const activeDragKeyRef = useRef<string | null>(null);
   const [draggingSplitId, setDraggingSplitId] = useState<string | null>(null);
-  const { paneDrag } = props;
+  const { paneDrag, tabs, activeTabId, zoomedPaneId, profiles, sessions } = props;
 
   const finishDividerDrag = useCallback(() => {
     const key = activeDragKeyRef.current;
@@ -62,29 +61,34 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = (props) => {
     };
   }, [finishDividerDrag]);
 
-  const activeId = paneDrag.hoverTab ?? props.activeTabId;
-  const layouts = props.tabs.map((tab) => {
-    const geo = paneGeometry(tab.root);
-    const candidateZoomId =
-      tab.id === activeId && props.zoomedPaneId !== undefined
-        ? props.zoomedPaneId
-        : props.zoomedPaneId && geo.panes.some((p) => p.leaf.paneId === props.zoomedPaneId)
-          ? props.zoomedPaneId
-          : (tab.zoomedPaneId ?? null);
-    const hasZoom = Boolean(
-      tab.root.type === 'split' &&
-        candidateZoomId &&
-        geo.panes.some((p) => p.leaf.paneId === candidateZoomId),
-    );
-    return {
-      tab,
-      ...geo,
-      effectiveZoomId: hasZoom ? candidateZoomId : null,
-      hasZoom,
-    };
-  });
+  const activeId = paneDrag.hoverTab ?? activeTabId;
 
-  const active = layouts.find((l) => l.tab.id === activeId);
+  const layouts = useMemo(
+    () =>
+      tabs.map((tab) => {
+        const geo = paneGeometry(tab.root);
+        const candidateZoomId =
+          tab.id === activeId && zoomedPaneId !== undefined
+            ? zoomedPaneId
+            : zoomedPaneId && geo.panes.some((p) => p.leaf.paneId === zoomedPaneId)
+              ? zoomedPaneId
+              : (tab.zoomedPaneId ?? null);
+        const hasZoom = Boolean(
+          tab.root.type === 'split' &&
+            candidateZoomId &&
+            geo.panes.some((p) => p.leaf.paneId === candidateZoomId),
+        );
+        return {
+          tab,
+          ...geo,
+          effectiveZoomId: hasZoom ? candidateZoomId : null,
+          hasZoom,
+        };
+      }),
+    [tabs, activeId, zoomedPaneId],
+  );
+
+  const active = useMemo(() => layouts.find((l) => l.tab.id === activeId), [layouts, activeId]);
   const activeHasZoom = Boolean(active?.hasZoom);
 
   useEffect(() => {
@@ -93,20 +97,27 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = (props) => {
     }
   }, [activeHasZoom, finishDividerDrag]);
 
-  const profileNameById = new Map((props.profiles ?? []).map((p) => [p.id, p.name || p.host]));
+  const profileNameById = useMemo(
+    () => new Map((profiles ?? []).map((p) => [p.id, p.name || p.host])),
+    [profiles],
+  );
 
   // Keep every pane in deterministic order keyed by paneId so reconnects, splits, and drags never remount or move xterm DOM nodes.
-  const orderedSlots = layouts
-    .flatMap(({ tab, panes, hasZoom, effectiveZoomId }) =>
-      panes
-        .map((p) => {
-          const session = props.sessions[p.leaf.sessionId];
-          if (!session) return null;
-          return { tab, session, leaf: p.leaf, bounds: p.bounds, hasZoom, effectiveZoomId };
-        })
-        .filter((item): item is NonNullable<typeof item> => item !== null),
-    )
-    .sort((a, b) => a.leaf.paneId.localeCompare(b.leaf.paneId));
+  const orderedSlots = useMemo(
+    () =>
+      layouts
+        .flatMap(({ tab, panes, hasZoom, effectiveZoomId }) =>
+          panes
+            .map((p) => {
+              const session = sessions[p.leaf.sessionId];
+              if (!session) return null;
+              return { tab, session, leaf: p.leaf, bounds: p.bounds, hasZoom, effectiveZoomId };
+            })
+            .filter((item): item is NonNullable<typeof item> => item !== null),
+        )
+        .sort((a, b) => a.leaf.paneId.localeCompare(b.leaf.paneId)),
+    [layouts, sessions],
+  );
 
   return (
     <div className="workspace-layout" ref={board}>
@@ -139,8 +150,9 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = (props) => {
             onDrop={(e) => paneDrag.drop(e, target)}
           >
             <TerminalPane
+              tabId={tab.id}
               paneId={leaf.paneId}
-              onDragPane={(e) => paneDrag.start(e, target)}
+              onDragPane={paneDrag.start}
               session={session}
               jumpHostName={jumpHostName}
               settings={props.settings}
@@ -149,32 +161,25 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = (props) => {
               multiPane={tab.root.type === 'split'}
               isZoomed={isZoomed}
               onToggleZoomPane={props.onToggleZoomPane}
-              onFocus={() => props.onFocusPane(tab.id, leaf.paneId)}
-              onInput={(d) => props.onPaneInput(tab.id, leaf.paneId, session.id, d)}
-              onResize={(c, r) => props.onPaneResize(session.id, c, r)}
-              onCwdChange={(dir) => props.onPaneCwdChange(session.id, dir)}
+              onFocusPane={props.onFocusPane}
+              onPaneInput={props.onPaneInput}
+              onPaneResize={props.onPaneResize}
+              onPaneCwdChange={props.onPaneCwdChange}
               onSyncSftpCwd={props.onSyncSftpCwd}
               onProbeSession={props.onProbeSession}
               onTerminalProgress={props.onTerminalProgress}
               onTerminalBell={props.onTerminalBell}
               onTerminalTitle={props.onTerminalTitle}
-              onReconnect={() => props.onReconnectPane(tab.id, leaf.paneId, session.id)}
-              onCancelAutoReconnect={
-                props.onCancelAutoReconnect
-                  ? () => props.onCancelAutoReconnect?.(session.id)
-                  : undefined
-              }
-              onEditProfile={
-                props.onEditProfile ? () => props.onEditProfile?.(session.profile) : undefined
-              }
-              onClosePane={() => props.onClosePane(tab.id, leaf.paneId)}
-              onDetachPane={() => props.onDetachPane(tab.id, leaf.paneId)}
-              onSplit={(dir) => props.onSplitPane(tab.id, leaf.paneId, dir)}
+              onReconnectPane={props.onReconnectPane}
+              onCancelAutoReconnect={props.onCancelAutoReconnect}
+              onEditProfile={props.onEditProfile}
+              onClosePane={props.onClosePane}
+              onDetachPane={props.onDetachPane}
+              onSplitPane={props.onSplitPane}
               onOpenSearch={props.onOpenSearch}
               onOpenSFTP={props.onOpenSFTP}
-              onExportLog={(content) => props.onExportLog(session, content)}
+              onExportLog={props.onExportLog}
               onFontZoom={props.onFontZoom}
-              onToast={props.onToast}
             />
           </div>
         );
@@ -246,4 +251,4 @@ export const SplitWorkspace: React.FC<SplitWorkspaceProps> = (props) => {
         })}
     </div>
   );
-};
+});

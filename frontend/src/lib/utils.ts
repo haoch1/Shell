@@ -32,11 +32,22 @@ export function formatDuration(seconds: number): string {
   return `${pad(m)}:${pad(sec)}`;
 }
 
+let cachedYear = new Date().getFullYear();
+let cachedYearCheckedAt = Date.now();
+
+function getCurrentYear(): number {
+  const now = Date.now();
+  if (now - cachedYearCheckedAt > 60_000) {
+    cachedYear = new Date(now).getFullYear();
+    cachedYearCheckedAt = now;
+  }
+  return cachedYear;
+}
+
 export function formatModTime(unixSec: number): string {
   if (!unixSec) return '—';
   const d = new Date(unixSec * 1000);
-  const now = new Date();
-  const sameYear = d.getFullYear() === now.getFullYear();
+  const sameYear = d.getFullYear() === getCurrentYear();
   const pad = (n: number) => String(n).padStart(2, '0');
   if (sameYear) {
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -105,6 +116,26 @@ export function formatHostDisplay(host: string, port?: number, hideIp?: boolean)
     display = `${clean.slice(0, 10)}…${clean.slice(-10)}`;
   }
   return hasCustomPort ? `${display}:${port}` : display;
+}
+
+/**
+ * Resolves a human-friendly display label for a host profile while respecting hideHostIp privacy.
+ */
+export function resolveHostDisplayName(
+  profile: (Pick<Profile, 'name' | 'host' | 'port'> & { user?: string }) | null | undefined,
+  hideHostIp?: boolean,
+  fallback?: string,
+): string {
+  if (!profile) return fallback ?? '';
+  const name = (profile.name || '').trim();
+  const host = (profile.host || '').trim();
+  if (name && (!hideHostIp || name !== host)) {
+    return name;
+  }
+  if (hideHostIp) {
+    return (profile.user || '').trim() || (fallback !== undefined ? fallback : 'SSH 主机');
+  }
+  return formatHostDisplay(profile.host, profile.port, false) || name || host || (fallback ?? '');
 }
 
 /**
@@ -181,9 +212,9 @@ const SNIPPET_VAR_RE = /\{\{([a-zA-Z_][a-zA-Z0-9_-]*)(?::((?:(?!\}\})[^\r\n])*))
 export function extractSnippetVarSpecs(command: string): SnippetVarSpec[] {
   const specs: SnippetVarSpec[] = [];
   const byName = new Map<string, SnippetVarSpec>();
-  const re = new RegExp(SNIPPET_VAR_RE.source, 'g');
+  SNIPPET_VAR_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(command)) !== null) {
+  while ((m = SNIPPET_VAR_RE.exec(command)) !== null) {
     const name = m[1];
     const defaultValue = m[2] ?? '';
     const existing = byName.get(name);

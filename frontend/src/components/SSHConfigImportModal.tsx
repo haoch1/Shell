@@ -3,6 +3,7 @@ import { FileUp, ScanSearch, X } from 'lucide-react';
 import type { ImportedHost } from '../types/shell';
 import { errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
 import { Checkbox } from './ui/Checkbox';
+import '../styles/modals.css';
 
 interface SSHConfigImportModalProps {
   onClose: () => void;

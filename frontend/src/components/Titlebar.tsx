@@ -21,11 +21,11 @@ import {
   X,
 } from 'lucide-react';
 import type { DrawerMode, Profile, SessionRecord, TabProgressState, WorkspaceTab } from '../types/shell';
-import { collectLeaves, formatHostDisplay } from '../lib/utils';
+import { collectLeaves, formatHostDisplay, resolveHostDisplayName } from '../lib/utils';
 import { getRuntime } from '../lib/bridge';
 import { useClampedMenuPos } from '../lib/menuPosition';
 import { profileColorHex } from '../lib/themes';
-import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
+import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
 import { HostIcon } from './HostIcon';
 import { Tooltip } from './ui/Tooltip';
 import type { usePaneDrag } from '../lib/usePaneDrag';
@@ -35,17 +35,6 @@ export interface TabVisualMeta {
   hasBell?: boolean;
   hasPartialClosed?: boolean;
   dynamicTitle?: string;
-}
-
-function profileDisplayName(profile?: Profile, hideHostIp = false): string {
-  if (!profile) return '';
-  if (profile.name && (!hideHostIp || profile.name !== profile.host)) {
-    return profile.name;
-  }
-  if (hideHostIp) {
-    return profile.user || 'SSH 主机';
-  }
-  return formatHostDisplay(profile.host) || profile.name || profile.host;
 }
 
 interface TitlebarProps {
@@ -67,7 +56,6 @@ interface TitlebarProps {
   onProbeTab?: (tabId: string) => void;
   tabMetaById?: Record<string, TabVisualMeta>;
   onDetachPane: (tabId: string, paneId: string) => void;
-  onNewConnection?: () => void;
   onSplit: (dir: 'horizontal' | 'vertical', tabId?: string) => void;
   onToggleBroadcast: () => void;
   onOpenSearch: () => void;
@@ -75,7 +63,7 @@ interface TitlebarProps {
   onOpenPalette: () => void;
 }
 
-export const Titlebar: React.FC<TitlebarProps> = ({
+export const Titlebar: React.FC<TitlebarProps> = React.memo(({
   paneDrag,
   sidebarOpen,
   onToggleSidebar,
@@ -94,7 +82,6 @@ export const Titlebar: React.FC<TitlebarProps> = ({
   onProbeTab,
   tabMetaById,
   onDetachPane,
-  onNewConnection: _onNewConnection,
   onSplit,
   onToggleBroadcast,
   onOpenSearch,
@@ -126,49 +113,27 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     }
   }, [tabs, tabMenu]);
 
+  const dismissAllTabsMenu = useCallback(() => setAllTabsMenu(null), []);
+  const dismissTabMenu = useCallback(() => setTabMenu(null), []);
+
+  useDismissibleLayer(Boolean(allTabsMenu), dismissAllTabsMenu, {
+    closeOnOutsideClick: false,
+    capture: false,
+  });
+
+  useDismissibleLayer(Boolean(tabMenu), dismissTabMenu, {
+    closeOnOutsideClick: false,
+    capture: true,
+  });
+
   useEffect(() => {
     if (!allTabsMenu) {
       setTabFilter('');
       return;
     }
-    const dismiss = () => setAllTabsMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setAllTabsMenu(null);
-      }
-    };
-    const offWindowDismiss = subscribeWindowDismiss(dismiss);
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('resize', dismiss);
     const frame = requestAnimationFrame(() => tabFilterRef.current?.focus());
-    return () => {
-      cancelAnimationFrame(frame);
-      offWindowDismiss();
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('resize', dismiss);
-    };
+    return () => cancelAnimationFrame(frame);
   }, [allTabsMenu]);
-
-  useEffect(() => {
-    if (!tabMenu) return;
-    const dismiss = () => setTabMenu(null);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setTabMenu(null);
-      }
-    };
-    const offWindowDismiss = subscribeWindowDismiss(dismiss);
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('resize', dismiss);
-    return () => {
-      offWindowDismiss();
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('resize', dismiss);
-    };
-  }, [tabMenu]);
 
   const profileById = useMemo(() => {
     const map = new Map<string, Profile>();
@@ -176,10 +141,85 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     return map;
   }, [profiles]);
 
+  const sessionProfile = useCallback(
+    (sessionId: string): Profile | undefined => {
+      const sess = sessions[sessionId];
+      if (!sess) return undefined;
+      // Prefer latest profile from profiles state so auto-detected OS icons reflect immediately.
+      return (sess.profile.id ? profileById.get(sess.profile.id) : undefined) ?? sess.profile;
+    },
+    [sessions, profileById],
+  );
+
+  const tabSummaries = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        leaves: { paneId: string; sessionId: string }[];
+        activeLeaf: { paneId: string; sessionId: string } | undefined;
+        activeSess: SessionRecord | undefined;
+        prof: Profile | undefined;
+        isLocal: boolean;
+        isSplit: boolean;
+        title: string;
+        state: 'connected' | 'connecting' | 'closed';
+      }
+    >();
+    for (const tab of tabs) {
+      const leaves = collectLeaves(tab.root);
+      const activeLeafForTab = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
+      const activeSessForTab = activeLeafForTab ? sessions[activeLeafForTab.sessionId] : undefined;
+      const prof = activeLeafForTab ? sessionProfile(activeLeafForTab.sessionId) : undefined;
+      const isLocal = activeSessForTab?.kind === 'local';
+      const isSplit = leaves.length > 1;
+      let hasConnected = false;
+      let hasConnecting = false;
+      for (const l of leaves) {
+        const s = sessions[l.sessionId]?.state ?? 'closed';
+        if (s === 'connected') {
+          hasConnected = true;
+          break;
+        }
+        if (s === 'connecting') hasConnecting = true;
+      }
+      const state: 'connected' | 'connecting' | 'closed' = hasConnected
+        ? 'connected'
+        : hasConnecting
+          ? 'connecting'
+          : 'closed';
+      const title = isSplit
+        ? leaves
+            .map((l) => {
+              const s = sessions[l.sessionId];
+              if (s?.kind === 'local') return s.localShell?.name || s.profile.name || '本地终端';
+              return resolveHostDisplayName(sessionProfile(l.sessionId), hideHostIp, '终端') || '终端';
+            })
+            .join(' / ')
+        : isLocal
+          ? activeSessForTab?.localShell?.name || activeSessForTab?.profile.name || tab.title
+          : prof
+            ? resolveHostDisplayName(prof, hideHostIp)
+            : hideHostIp
+              ? 'SSH 主机'
+              : tab.title;
+      map.set(tab.id, {
+        leaves,
+        activeLeaf: activeLeafForTab,
+        activeSess: activeSessForTab,
+        prof,
+        isLocal,
+        isSplit,
+        title,
+        state,
+      });
+    }
+    return map;
+  }, [tabs, sessions, sessionProfile, hideHostIp]);
+
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
-  const activeLeaves = activeTab ? collectLeaves(activeTab.root) : [];
-  const activeLeaf = activeLeaves.find((l) => l.paneId === activeTab?.activePaneId) ?? activeLeaves[0];
-  const activeSession = activeLeaf ? sessions[activeLeaf.sessionId] : undefined;
+  const activeSummary = activeTab ? tabSummaries.get(activeTab.id) : undefined;
+  const activeLeaves = activeSummary?.leaves ?? [];
+  const activeSession = activeSummary?.activeSess;
   const isConnected = activeSession?.state === 'connected';
   const isLocalSession = activeSession?.kind === 'local';
   const isMultiPane = activeLeaves.length > 1;
@@ -282,42 +322,6 @@ export const Titlebar: React.FC<TitlebarProps> = ({
     }, 180);
   };
 
-  const tabState = (tab: WorkspaceTab): 'connected' | 'connecting' | 'closed' => {
-    const leaves = collectLeaves(tab.root);
-    const states = leaves.map((l) => sessions[l.sessionId]?.state ?? 'closed');
-    if (states.includes('connected')) return 'connected';
-    if (states.includes('connecting')) return 'connecting';
-    return 'closed';
-  };
-
-  const sessionProfile = (sessionId: string): Profile | undefined => {
-    const sess = sessions[sessionId];
-    if (!sess) return undefined;
-    // Prefer latest profile from profiles state so auto-detected OS icons reflect immediately.
-    return (sess.profile.id ? profileById.get(sess.profile.id) : undefined) ?? sess.profile;
-  };
-
-  const tabInfo = (tab: WorkspaceTab) => {
-    const leaves = collectLeaves(tab.root);
-    const activeLeafForTab = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
-    const activeSessForTab = activeLeafForTab ? sessions[activeLeafForTab.sessionId] : undefined;
-    const prof = activeLeafForTab ? sessionProfile(activeLeafForTab.sessionId) : undefined;
-    const isLocal = activeSessForTab?.kind === 'local';
-    const isSplit = leaves.length > 1;
-    const title = isSplit
-      ? leaves
-          .map((l) => {
-            const s = sessions[l.sessionId];
-            if (s?.kind === 'local') return s.localShell?.name || s.profile.name || '本地终端';
-            return profileDisplayName(sessionProfile(l.sessionId), hideHostIp) || '终端';
-          })
-          .join(' / ')
-      : isLocal
-        ? activeSessForTab?.localShell?.name || activeSessForTab?.profile.name || tab.title
-        : profileDisplayName(prof, hideHostIp) || tab.title;
-    return { leaves, prof, isLocal, isSplit, title };
-  };
-
   const hasOverflow = canScrollLeft || canScrollRight;
 
   return (
@@ -345,6 +349,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           <span className="brand-icon">&gt;<span>_</span></span>
           <span>Shell</span>
         </div>
+        {tabs.length > 0 && <span className="titlebar-divider" aria-hidden="true" />}
       </div>
 
       <div className="tab-bar-shell">
@@ -362,7 +367,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
 
         <div
           ref={stripRef}
-          className="tab-strip"
+          className={`tab-strip ${canScrollLeft ? 'can-scroll-left' : ''} ${canScrollRight ? 'can-scroll-right' : ''}`.trim()}
           role="tablist"
           aria-label="会话标签"
           onScroll={updateScrollState}
@@ -377,12 +382,10 @@ export const Titlebar: React.FC<TitlebarProps> = ({
           }}
         >
           {tabs.map((tab) => {
-            const st = tabState(tab);
-            const { leaves, prof, isLocal, isSplit, title } = tabInfo(tab);
+            const summary = tabSummaries.get(tab.id)!;
+            const { leaves, activeSess: activeSessForTab, prof, isLocal, isSplit, title, state: st } = summary;
             const active = tab.id === (paneDrag.hoverTab ?? activeTabId);
             const meta = tabMetaById?.[tab.id];
-            const activeLeafForTab = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
-            const activeSessForTab = activeLeafForTab ? sessions[activeLeafForTab.sessionId] : undefined;
             const progress =
               meta?.progress !== undefined
                 ? meta.progress
@@ -405,11 +408,11 @@ export const Titlebar: React.FC<TitlebarProps> = ({
               ? ({ '--host-accent-color': profileColorHex(tab.color) } as React.CSSProperties)
               : undefined;
             const progressPct = progress ? Math.max(0, Math.min(100, Math.round(progress.progress ?? 0))) : 0;
-            const progressWidth =
+            const progressScale =
               progress && progress.state !== 3
                 ? progress.state === 2 && progressPct === 0
-                  ? '100%'
-                  : `${progressPct}%`
+                  ? 1
+                  : progressPct / 100
                 : undefined;
             const progressFillClass = progress
               ? [
@@ -481,7 +484,10 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                 </button>
                 {progress && progress.state !== 0 && (
                   <span className="tab-progress-bar" aria-hidden="true">
-                    <span className={progressFillClass} style={progressWidth ? { width: progressWidth } : undefined} />
+                    <span
+                      className={progressFillClass}
+                      style={progressScale !== undefined ? { transform: `scaleX(${progressScale})` } : undefined}
+                    />
                   </span>
                 )}
               </div>
@@ -585,9 +591,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                 </button>
               </Tooltip>
             )}
+            <span className="titlebar-divider" aria-hidden="true" />
             {!isLocalSession && (
               <>
-                <span className="titlebar-divider" />
                 <Tooltip label="SFTP 文件管理" side="bottom">
                   <button
                     id="sftpBtn"
@@ -715,8 +721,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
         const q = tabFilter.trim().toLowerCase();
         const filteredTabs = tabs.filter((tab) => {
           if (!q) return true;
-          const { prof, title } = tabInfo(tab);
-          const hay = `${title} ${prof?.host ?? ''} ${prof?.group ?? ''}`.toLowerCase();
+          const summary = tabSummaries.get(tab.id);
+          if (!summary) return false;
+          const hay = `${summary.title} ${summary.prof?.host ?? ''} ${summary.prof?.group ?? ''}`.toLowerCase();
           return hay.includes(q);
         });
         return (
@@ -793,8 +800,8 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                 <div className="tabs-switcher-empty">未找到匹配会话</div>
               ) : (
                 filteredTabs.map((tab) => {
-                  const st = tabState(tab);
-                  const { leaves, prof, isLocal, isSplit, title } = tabInfo(tab);
+                  const summary = tabSummaries.get(tab.id)!;
+                  const { leaves, prof, isLocal, isSplit, title, state: st } = summary;
                   const active = tab.id === activeTabId;
                   return (
                     <div
@@ -848,10 +855,9 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       })()}
 
       {tabMenu && (() => {
-        const menuTab = tabs.find((t) => t.id === tabMenu.tabId);
-        const menuLeaves = menuTab ? collectLeaves(menuTab.root) : [];
-        const menuActiveLeaf = menuLeaves.find((l) => l.paneId === menuTab?.activePaneId) ?? menuLeaves[0];
-        const menuActiveSession = menuActiveLeaf ? sessions[menuActiveLeaf.sessionId] : undefined;
+        const menuSummary = tabSummaries.get(tabMenu.tabId);
+        const menuLeaves = menuSummary?.leaves ?? [];
+        const menuActiveSession = menuSummary?.activeSess;
         const isMenuSSH = Boolean(menuActiveSession && menuActiveSession.kind !== 'local');
         const isMenuSSHConnected = isMenuSSH && menuActiveSession?.state === 'connected';
         return (
@@ -947,7 +953,7 @@ export const Titlebar: React.FC<TitlebarProps> = ({
                   const name =
                     leafSess?.kind === 'local'
                       ? leafSess.localShell?.name || leafSess.profile.name || '本地终端'
-                      : profileDisplayName(sessionProfile(leaf.sessionId), hideHostIp) || '终端';
+                      : resolveHostDisplayName(sessionProfile(leaf.sessionId), hideHostIp, '终端') || '终端';
                   return (
                     <button
                       key={leaf.paneId}
@@ -1015,4 +1021,4 @@ export const Titlebar: React.FC<TitlebarProps> = ({
       })()}
     </header>
   );
-};
+});

@@ -1,16 +1,15 @@
 import React, { useState } from 'react';
-import type { Profile } from '../types/shell';
 import { parseQuickConnect } from '../lib/utils';
 
 interface WelcomeViewProps {
-  profiles: Profile[];
+  hasProfiles: boolean;
   onQuickConnect: (target: { user: string; host: string; port: number }) => void;
   onNewConnection: () => void;
   onImportSSH: () => void;
 }
 
-export const WelcomeView: React.FC<WelcomeViewProps> = ({
-  profiles,
+export const WelcomeView: React.FC<WelcomeViewProps> = React.memo(({
+  hasProfiles,
   onQuickConnect,
   onNewConnection,
   onImportSSH,
@@ -40,24 +39,29 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
           <h1>Shell</h1>
         </div>
 
-        <form className="quick-connect-form" onSubmit={submitQuick}>
-          <input
-            id="quickConnectInput"
-            placeholder="ssh user@host -p 22"
-            value={quickInput}
-            onChange={(e) => {
-              setQuickInput(e.target.value);
-              if (quickErr) setQuickErr('');
-            }}
-            spellCheck={false}
-          />
-          <button type="submit" className="btn btn-primary btn-sm">
-            连接
-          </button>
-        </form>
-        {quickErr && <p className="error-text" style={{ marginTop: -14 }}>{quickErr}</p>}
+        <div className="quick-connect-wrap">
+          <form className={`quick-connect-form ${quickErr ? 'is-invalid' : ''}`.trim()} onSubmit={submitQuick}>
+            <input
+              id="quickConnectInput"
+              placeholder="ssh user@host -p 22"
+              value={quickInput}
+              aria-invalid={Boolean(quickErr)}
+              onChange={(e) => {
+                setQuickInput(e.target.value);
+                if (quickErr) setQuickErr('');
+              }}
+              spellCheck={false}
+            />
+            <button type="submit" className="btn btn-primary btn-sm">
+              连接
+            </button>
+          </form>
+          <div className="quick-connect-err" role={quickErr ? 'alert' : undefined}>
+            {quickErr}
+          </div>
+        </div>
 
-        {profiles.length === 0 && (
+        {!hasProfiles && (
           <div className="quick-actions-row">
             <button id="firstConnect" type="button" className="btn btn-primary btn-sm" onClick={onNewConnection}>
               新建主机
@@ -70,4 +74,4 @@ export const WelcomeView: React.FC<WelcomeViewProps> = ({
       </div>
     </div>
   );
-};
+});

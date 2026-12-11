@@ -335,7 +335,8 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 export function classifyFileKind(name: string, isDir = false, _isSymlink = false): FileKind {
   if (isDir) return 'dir';
 
-  const base = basenameRemotePath(name).trim().toLowerCase();
+  const rawBase = name.includes('/') ? basenameRemotePath(name) : name;
+  const base = rawBase.trim().toLowerCase();
   if (!base) return 'file';
 
   if (KEY_BASENAMES.has(base) || /^id_(rsa|ed25519|ecdsa|dsa)(\.pub)?$/.test(base)) {
@@ -581,34 +582,33 @@ export function sortRemoteEntries<
   },
 >(entries: readonly T[], sortBy: SftpSortKey, sortDir: SftpSortDir): T[] {
   const dirMul = sortDir === 'asc' ? 1 : -1;
+
+  if (sortBy === 'type') {
+    const decorated = entries.map((entry) => ({
+      entry,
+      kind: classifyFileKind(entry.name, entry.isDir, entry.isSymlink),
+      ext: entry.isDir ? '' : fileExtension(entry.name),
+    }));
+    decorated.sort((a, b) => {
+      if (a.entry.isDir !== b.entry.isDir) return a.entry.isDir ? -1 : 1;
+      let cmp = a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0;
+      if (cmp === 0) {
+        cmp = collator.compare(a.ext, b.ext);
+      }
+      if (cmp !== 0) return cmp * dirMul;
+      return collator.compare(a.entry.name, b.entry.name) * dirMul;
+    });
+    return decorated.map((item) => item.entry);
+  }
+
   return [...entries].sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
 
-    let cmp = 0;
-    switch (sortBy) {
-      case 'size':
-        cmp = a.size - b.size;
-        break;
-      case 'modTime':
-        cmp = a.modTime - b.modTime;
-        break;
-      case 'type': {
-        const kindA = classifyFileKind(a.name, a.isDir, a.isSymlink);
-        const kindB = classifyFileKind(b.name, b.isDir, b.isSymlink);
-        cmp = collator.compare(kindA, kindB);
-        if (cmp === 0) {
-          const extA = fileExtension(a.name);
-          const extB = fileExtension(b.name);
-          cmp = collator.compare(extA, extB);
-        }
-        break;
-      }
-      case 'name':
-      default:
-        cmp = collator.compare(a.name, b.name);
-        break;
+    if (sortBy === 'name') {
+      return collator.compare(a.name, b.name) * dirMul;
     }
 
+    const cmp = sortBy === 'size' ? a.size - b.size : a.modTime - b.modTime;
     if (cmp !== 0) return cmp * dirMul;
     return collator.compare(a.name, b.name) * dirMul;
   });

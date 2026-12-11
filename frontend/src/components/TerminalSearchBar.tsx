@@ -46,7 +46,7 @@ function readDomDark(): boolean {
   return document.documentElement.dataset.theme === 'dark';
 }
 
-export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
+export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = React.memo(({
   sessionId,
   focusNonce = 0,
   themeIsDark,
@@ -222,8 +222,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       )}
       <button
         type="button"
-        className={`icon-btn ${caseSensitive ? 'active' : ''}`}
-        style={{ height: 24, minWidth: 24, fontSize: 11 }}
+        className={`icon-btn term-search-opt ${caseSensitive ? 'active' : ''}`}
         title="区分大小写"
         aria-label="区分大小写"
         aria-pressed={caseSensitive}
@@ -233,8 +232,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       </button>
       <button
         type="button"
-        className={`icon-btn ${wholeWord ? 'active' : ''}`}
-        style={{ height: 24, minWidth: 24, fontSize: 11 }}
+        className={`icon-btn term-search-opt ${wholeWord ? 'active' : ''}`}
         title="全词匹配"
         aria-label="全词匹配"
         aria-pressed={wholeWord}
@@ -244,8 +242,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       </button>
       <button
         type="button"
-        className={`icon-btn ${regex ? 'active' : ''}`}
-        style={{ height: 24, minWidth: 24, fontSize: 11 }}
+        className={`icon-btn term-search-opt ${regex ? 'active' : ''}`}
         title="正则表达式"
         aria-label="正则表达式"
         aria-pressed={regex}
@@ -253,6 +250,7 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       >
         .*
       </button>
+      <span className="term-search-sep" aria-hidden="true" />
       <button
         type="button"
         className="icon-btn"
@@ -287,4 +285,4 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = ({
       </button>
     </div>
   );
-};
+});

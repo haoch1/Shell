@@ -192,3 +192,36 @@ test('handles apt-get output, split ST/alt-screen exit, bare trailing ESC, and z
   assert.equal(osc1, '');
   assert.ok(osc2.startsWith('\x1b]7;file://host/var/log\x1b\\\x1b[32mroot@host\x1b[0m:\x1b[36m/var/log\x1b[0m\x1b[1m#\x1b[0m '));
 });
+
+test('handles colon-separated SGR, alt-screen SGR isolation, and unmodified passthrough', () => {
+  const h = new TerminalHighlighter();
+
+  // Colon-separated truecolor SGR preserves existing foreground coloring until reset
+  const colonColored = '\x1b[38:2::255:128:0mERROR 10.0.0.1\x1b[0m OK\r\n';
+  const outColon = h.process(colonColored);
+  assert.ok(outColon.startsWith('\x1b[38:2::255:128:0mERROR 10.0.0.1\x1b[0m '));
+  assert.ok(outColon.endsWith('\x1b[32mOK\x1b[0m\r\n'));
+
+  // SGR set inside alternate screen must not bleed into primary screen after exiting alt-screen
+  h.reset();
+  assert.equal(h.process('\x1b[?1049h\x1b[31minside vim\x1b[?1049l'), '\x1b[?1049h\x1b[31minside vim\x1b[?1049l');
+  const afterAlt = h.process('\r\nERROR 10.0.0.9\r\n');
+  assert.ok(afterAlt.includes('\x1b[31mERROR\x1b[0m'));
+  assert.ok(afterAlt.includes('\x1b[35m10.0.0.9\x1b[0m'));
+
+  // Plain text without highlight tokens returns exact original string
+  h.reset();
+  const plain = 'hello plain line without any tokens\r\n';
+  assert.equal(h.process(plain), plain);
+
+  // Burst highlight=false skips token coloring while keeping alt-screen, SGR, and split ESC synchronized
+  h.reset();
+  const burstAlt = '\x1b[?1049hERROR 10.0.0.1\r\n';
+  assert.equal(h.process(burstAlt, false), burstAlt);
+  assert.equal(h.process('ERROR 10.0.0.2\r\n', true), 'ERROR 10.0.0.2\r\n');
+  assert.equal(h.process('\x1b[?1049l\x1b[32m', false), '\x1b[?1049l\x1b[32m');
+  assert.equal(h.process('ERROR 10.0.0.3\x1b[0m\r\n', true), 'ERROR 10.0.0.3\x1b[0m\r\n');
+  const postReset = h.process('ERROR 10.0.0.4\r\n', true);
+  assert.ok(postReset.includes('\x1b[31mERROR\x1b[0m'));
+  assert.ok(postReset.includes('\x1b[35m10.0.0.4\x1b[0m'));
+});

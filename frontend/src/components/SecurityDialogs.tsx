@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import type { ChallengeRequest, HostVerifyRequest } from '../types/shell';
+import '../styles/modals.css';
 
 interface VerifyDialogProps {
   request: HostVerifyRequest;

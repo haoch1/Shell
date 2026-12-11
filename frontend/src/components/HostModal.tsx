@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, X } from 'lucide-react';
+import { Eye, EyeOff, Loader2, X } from 'lucide-react';
 import type { AuthMode, HostAgentAccess, HostIconId, Profile, ProfileColor, ProxyType, SystemProxyInfo } from '../types/shell';
 import { PROFILE_COLORS } from '../lib/themes';
 import { errorMessage, getApi, TestConnection } from '../lib/bridge';
@@ -8,6 +8,7 @@ import { HOST_ICONS, HostIcon } from './HostIcon';
 import { Checkbox } from './ui/Checkbox';
 import { ComboBox } from './ui/ComboBox';
 import { Select } from './ui/Select';
+import '../styles/modals.css';
 
 interface HostModalProps {
   profile: Profile | null;
@@ -260,7 +261,7 @@ export const HostModal: React.FC<HostModalProps> = ({
       >
         <div className="modal-header">
           <h2 id="profileTitle">{profile?.id ? `编辑 · ${profile.name}` : '新建 SSH 主机'}</h2>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
             <div className="segmented">
               <button type="button" className={tab === 'basic' ? 'active' : ''} onClick={() => setTab('basic')}>
                 基本连接
@@ -519,6 +520,8 @@ export const HostModal: React.FC<HostModalProps> = ({
                         className={`color-swatch ${color === c.id ? 'selected' : ''}`}
                         style={{ background: c.hex }}
                         title={c.label}
+                        aria-label={c.label}
+                        aria-pressed={color === c.id}
                         onClick={() => setColor(c.id)}
                       />
                     ))}
@@ -717,6 +720,7 @@ export const HostModal: React.FC<HostModalProps> = ({
             disabled={saving || testing}
             onClick={() => void handleTestConnection()}
           >
+            {testing && <Loader2 size={12.5} className="spin" aria-hidden="true" />}
             {testing ? '测试中…' : '测试连接'}
           </button>
           <button id="saveOnly" type="button" className="btn" disabled={saving || testing} onClick={() => void submit(false)}>

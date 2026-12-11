@@ -1,6 +1,6 @@
 // Terminal font stack helpers ensuring weight-matched CJK sans-serif fallbacks on Windows.
 
-export const CJK_SANS_FALLBACK =
+const CJK_SANS_FALLBACK =
   '"Sarasa Mono SC", "Maple Mono SC NF", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC"';
 
 export const DEFAULT_TERMINAL_FONT =

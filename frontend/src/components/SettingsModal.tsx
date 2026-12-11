@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Bot,
@@ -32,6 +32,7 @@ import { copyToClipboard, errorMessage, getApi, openExternalURL } from '../lib/b
 import { AgentSecurityTab } from './AgentSecurityTab';
 import { Checkbox } from './ui/Checkbox';
 import { Select } from './ui/Select';
+import '../styles/settings.css';
 
 export type SettingsTab = 'appearance' | 'ssh' | 'keys' | 'agent' | 'backup' | 'about';
 
@@ -167,14 +168,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }, []);
 
+  const loadedTabsRef = useRef({ appearance: false, ssh: false, keys: false, about: false });
+
   useEffect(() => {
     const api = getApi();
-    void api.AppInfo().then(setAppInfo).catch(() => {});
-    void api.GetAutoStart?.().then((v) => setAutoStart(Boolean(v))).catch(() => {});
-    void api.DetectSystemProxy?.().then(setSysProxy).catch(() => {});
-    void api.KnownHosts().then(setKnownHosts).catch(() => {});
-    void api.LocalKeys().then(setKeys).catch(() => {});
-  }, []);
+    if (tab === 'appearance' && !loadedTabsRef.current.appearance) {
+      loadedTabsRef.current.appearance = true;
+      void api.GetAutoStart?.().then((v) => setAutoStart(Boolean(v))).catch(() => {});
+    } else if (tab === 'ssh' && !loadedTabsRef.current.ssh) {
+      loadedTabsRef.current.ssh = true;
+      void api.DetectSystemProxy?.().then(setSysProxy).catch(() => {});
+      void api.KnownHosts().then(setKnownHosts).catch(() => {});
+    } else if (tab === 'keys' && !loadedTabsRef.current.keys) {
+      loadedTabsRef.current.keys = true;
+      void api.LocalKeys().then(setKeys).catch(() => {});
+    } else if (tab === 'about' && !loadedTabsRef.current.about) {
+      loadedTabsRef.current.about = true;
+      void api.AppInfo().then(setAppInfo).catch(() => {});
+    }
+  }, [tab]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -541,7 +553,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <span style={{ fontSize: 9, opacity: 0.78 }}>深色</span>
                               </span>
                             </div>
-                            <span style={{ fontSize: 11.5, fontWeight: 500 }}>跟随界面外观</span>
+                            <span className="theme-tile-name">跟随界面外观</span>
                           </button>
                           {TERMINAL_THEMES.map((preset) => (
                             <button
@@ -564,7 +576,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 </span>
                                 <span style={{ color: preset.preview[2] }}>ls -la</span>
                               </div>
-                              <span style={{ fontSize: 11.5, fontWeight: 500 }}>{preset.name}</span>
+                              <span className="theme-tile-name">{preset.name}</span>
                             </button>
                           ))}
                         </div>
@@ -607,9 +619,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="pref-row">
                       <span className="pref-row-label">字号</span>
                       <div className="stepper">
-                        <button type="button" onClick={() => patch({ fontSize: Math.max(10, settings.fontSize - 1) })}>−</button>
+                        <button
+                          type="button"
+                          aria-label="减小字号"
+                          disabled={settings.fontSize <= 10}
+                          onClick={() => patch({ fontSize: Math.max(10, settings.fontSize - 1) })}
+                        >
+                          −
+                        </button>
                         <span>{settings.fontSize} px</span>
-                        <button type="button" onClick={() => patch({ fontSize: Math.min(28, settings.fontSize + 1) })}>+</button>
+                        <button
+                          type="button"
+                          aria-label="增大字号"
+                          disabled={settings.fontSize >= 28}
+                          onClick={() => patch({ fontSize: Math.min(28, settings.fontSize + 1) })}
+                        >
+                          +
+                        </button>
                       </div>
                     </div>
                     <div className="pref-row">
@@ -617,6 +643,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="stepper">
                         <button
                           type="button"
+                          aria-label="减小行高"
+                          disabled={settings.lineHeight <= 1.0}
                           onClick={() => patch({ lineHeight: Math.max(1.0, Number((settings.lineHeight - 0.05).toFixed(2))) })}
                         >
                           −
@@ -624,6 +652,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span>{settings.lineHeight.toFixed(2)}</span>
                         <button
                           type="button"
+                          aria-label="增大行高"
+                          disabled={settings.lineHeight >= 2.0}
                           onClick={() => patch({ lineHeight: Math.min(2.0, Number((settings.lineHeight + 0.05).toFixed(2))) })}
                         >
                           +
@@ -1290,7 +1320,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             <div className="update-progress-track">
                               <div
                                 className="update-progress-fill"
-                                style={{ width: `${Math.max(4, Math.min(100, displayUpdateProgress?.percent || 8))}%` }}
+                                style={{
+                                  transform: `scaleX(${Math.max(4, Math.min(100, displayUpdateProgress?.percent || 8)) / 100})`,
+                                }}
                               />
                             </div>
                             <div className="update-progress-meta mono">

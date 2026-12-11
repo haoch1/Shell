@@ -24,6 +24,31 @@ const DEFAULT_FORM = {
   autoStart: false,
 };
 
+function tunnelListEqual(a: TunnelStatus[], b: TunnelStatus[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.mode !== y.mode ||
+      x.bindHost !== y.bindHost ||
+      x.bindPort !== y.bindPort ||
+      x.targetHost !== y.targetHost ||
+      x.targetPort !== y.targetPort ||
+      x.active !== y.active ||
+      x.connections !== y.connections ||
+      x.bytesIn !== y.bytesIn ||
+      x.bytesOut !== y.bytesOut ||
+      x.error !== y.error
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
   session,
   profile,
@@ -50,15 +75,22 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
 
   const onTunnelsChangedRef = useRef(onTunnelsChanged);
   onTunnelsChangedRef.current = onTunnelsChanged;
+  const lastActiveCountRef = useRef<number>(-1);
 
   const refresh = useCallback(async (isCanceled?: () => boolean) => {
     try {
-      const list = await getApi().ListTunnels(session.id);
+      const list = (await getApi().ListTunnels(session.id)) || [];
       if (isCanceled?.()) return;
-      setLive(list || []);
-      onTunnelsChangedRef.current((list || []).filter((t) => t.active).length);
+      setLive((prev) => (tunnelListEqual(prev, list) ? prev : list));
+      const activeCount = list.filter((t) => t.active).length;
+      if (activeCount !== lastActiveCountRef.current) {
+        lastActiveCountRef.current = activeCount;
+        onTunnelsChangedRef.current(activeCount);
+      }
     } catch {
-      if (!isCanceled?.()) setLive([]);
+      if (!isCanceled?.()) {
+        setLive((prev) => (prev.length === 0 ? prev : []));
+      }
     }
   }, [session.id]);
 
@@ -367,8 +399,16 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
           )}
 
           {items.length === 0 && !adding && (
-            <div style={{ padding: '28px 12px', textAlign: 'center', color: 'var(--ink-tertiary)', fontSize: 12.5 }}>
-              暂无端口转发规则
+            <div className="drawer-empty">
+              <span className="drawer-empty-icon" aria-hidden="true">
+                <ArrowLeftRight size={17} strokeWidth={1.6} />
+              </span>
+              <span className="drawer-empty-title">暂无端口转发规则</span>
+              <span className="drawer-empty-sub">支持本地 -L、远端 -R 与 SOCKS5 -D 动态代理</span>
+              <button type="button" className="btn btn-sm" onClick={openCreateForm} style={{ marginTop: 4 }}>
+                <Plus size={13} />
+                新建转发规则
+              </button>
             </div>
           )}
 
@@ -474,11 +514,10 @@ export const TunnelsDrawer: React.FC<TunnelsDrawerProps> = ({
                     )}
                     <button
                       type="button"
-                      className="host-action-btn"
+                      className="host-action-btn danger"
                       title="删除规则"
                       aria-label="删除规则"
                       disabled={isRowBusy || busy}
-                      style={{ color: 'var(--red)' }}
                       onClick={() => void removeRule(rule)}
                     >
                       <Trash2 size={12} />

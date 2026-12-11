@@ -1,9 +1,10 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { errorMessage, getApi } from '../lib/bridge';
-import { formatHostDisplay } from '../lib/utils';
+import { formatHostDisplay, resolveHostDisplayName } from '../lib/utils';
 import type { HostExportFormat, HostExportResult, Profile } from '../types/shell';
 import { Checkbox } from './ui/Checkbox';
+import '../styles/modals.css';
 
 export function HostExportModal({ profiles, initialIds, hideHostIp = false, onClose }: {
   profiles: Profile[]; initialIds: string[]; hideHostIp?: boolean; onClose: () => void;
@@ -141,12 +142,7 @@ export function HostExportModal({ profiles, initialIds, hideHostIp = false, onCl
                   </div>
                   <div className="host-export-list" role="group" aria-label="选择要导出的主机">
                     {profiles.map(p => {
-                      const displayName =
-                        p.name && (!hideHostIp || p.name !== p.host)
-                          ? p.name
-                          : hideHostIp
-                            ? p.user || 'SSH 主机'
-                            : formatHostDisplay(p.host, p.port);
+                      const displayName = resolveHostDisplayName(p, hideHostIp);
                       const addr = hideHostIp ? '' : `${p.user}@${formatHostDisplay(p.host, p.port)}`;
                       return (
                         <label key={p.id} className={selected.has(p.id) ? 'is-selected' : ''} title={hideHostIp ? displayName : addr}>

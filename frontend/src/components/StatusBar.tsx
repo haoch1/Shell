@@ -1,14 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Activity, Bot, Cpu, HardDrive, MemoryStick, Network } from 'lucide-react';
-import type { AgentStatusView, ServerStats, SessionRecord } from '../types/shell';
-import { formatBytes, formatDuration, formatHostDisplay } from '../lib/utils';
-import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
+import type { AgentStatusView, SessionRecord } from '../types/shell';
+import { formatBytes, formatDuration, formatHostDisplay, resolveHostDisplayName } from '../lib/utils';
+import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
+import { useSessionTelemetry } from '../lib/runtimeStores';
 
 interface StatusBarProps {
   session?: SessionRecord;
   jumpHostName?: string;
-  stats?: ServerStats;
-  netRate?: { rxPerSec: number; txPerSec: number };
   showTelemetry: boolean;
   hideHostIp?: boolean;
   activeTunnelsCount: number;
@@ -19,11 +18,9 @@ interface StatusBarProps {
   onProbeSession?: (sessionId: string) => void;
 }
 
-export const StatusBar: React.FC<StatusBarProps> = ({
+export const StatusBar: React.FC<StatusBarProps> = React.memo(({
   session,
   jumpHostName,
-  stats,
-  netRate,
   showTelemetry,
   hideHostIp = false,
   activeTunnelsCount,
@@ -34,6 +31,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onProbeSession,
 }) => {
   const [showPopover, setShowPopover] = useState(false);
+  const { stats, netRate, latencyMs: storeLatencyMs } = useSessionTelemetry(session?.id);
 
   useEffect(() => {
     if (!session || session.state !== 'connected' || !showTelemetry) {
@@ -41,21 +39,12 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     }
   }, [session?.id, session?.state, showTelemetry]);
 
-  useEffect(() => {
-    if (!showPopover) return;
-    const dismiss = () => setShowPopover(false);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setShowPopover(false);
-      }
-    };
-    const offWindowDismiss = subscribeWindowDismiss(dismiss);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      offWindowDismiss();
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [showPopover]);
+  const dismissPopover = useCallback(() => setShowPopover(false), []);
+  useDismissibleLayer(showPopover, dismissPopover, {
+    closeOnResize: false,
+    closeOnOutsideClick: false,
+    capture: false,
+  });
 
   if (!session) {
     return null;
@@ -74,21 +63,27 @@ export const StatusBar: React.FC<StatusBarProps> = ({
             <span className="status-host-text">{shellName}</span>
           </span>
           {cwd && (
-            <span className="status-chip status-cwd mono" title={cwd}>
-              {cwd}
-            </span>
+            <>
+              <span className="status-sep" aria-hidden="true" />
+              <span className="status-chip status-cwd mono" title={cwd}>
+                {cwd}
+              </span>
+            </>
           )}
           {agentStatus?.running && (
-            <button
-              type="button"
-              className="telemetry-trigger"
-              style={{ color: 'var(--accent-text)', gap: 4 }}
-              onClick={onOpenAgentSettings}
-              title="本地 MCP Agent 服务运行中，点击管理权限与执行方式"
-            >
-              <Bot size={12} />
-              <span>MCP :{agentStatus.port}</span>
-            </button>
+            <>
+              <span className="status-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="telemetry-trigger"
+                style={{ color: 'var(--accent-text)', gap: 4 }}
+                onClick={onOpenAgentSettings}
+                title="本地 MCP Agent 服务运行中，点击管理权限与执行方式"
+              >
+                <Bot size={12} />
+                <span>MCP :{agentStatus.port}</span>
+              </button>
+            </>
           )}
         </div>
 
@@ -96,6 +91,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           <span className="pill-badge neutral status-local-badge">
             {isWSL ? 'WSL' : '本机终端'}
           </span>
+          <span className="status-sep" aria-hidden="true" />
           <span className="status-chip mono tabular status-dims">
             {session.cols} × {session.rows}
           </span>
@@ -108,7 +104,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   const swapTotalMB = stats?.swapTotalMB ?? 0;
   const swapUsedMB = stats?.swapUsedMB ?? 0;
   const swapPct = swapTotalMB > 0 ? Math.min(100, Math.max(0, Math.round((swapUsedMB / swapTotalMB) * 100))) : 0;
-  const latency = session.latencyMs ?? stats?.latencyMs;
+  const latency = storeLatencyMs ?? session.latencyMs ?? stats?.latencyMs;
   const clampPct = (pct: number) => Math.min(100, Math.max(0, pct));
 
   const barTone = (pct: number) => (pct >= 85 ? 'high' : pct >= 65 ? 'warn' : '');
@@ -116,10 +112,9 @@ export const StatusBar: React.FC<StatusBarProps> = ({
     pct >= 85 ? 'var(--red)' : pct >= 70 ? 'var(--orange)' : undefined;
   const latencyColor = (ms: number): string | undefined =>
     ms >= 600 ? 'var(--red)' : ms >= 250 ? 'var(--orange)' : undefined;
-  const displayName =
-    session.profile.name && (!hideHostIp || session.profile.name !== session.profile.host)
-      ? session.profile.name
-      : session.profile.user || 'SSH 主机';
+  const latencyTone = (ms: number): string =>
+    ms >= 600 ? 'is-bad' : ms >= 250 ? 'is-warn' : 'is-good';
+  const displayName = resolveHostDisplayName(session.profile, hideHostIp);
 
   const rawHostname = (stats?.hostname ?? '').trim();
   const hasRealHostname = Boolean(rawHostname) && !/^localhost(\.localdomain)?$/i.test(rawHostname);
@@ -164,55 +159,68 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </span>
         )}
         {showSshCwd && (
-          onOpenSftpAtDir && session.state === 'connected' ? (
-            <button
-              type="button"
-              className="telemetry-trigger status-cwd-btn mono"
-              onClick={() => onOpenSftpAtDir(sshCwd)}
-              title={`${sshCwd} · 点击在 SFTP 中打开此目录`}
-              aria-label={`在 SFTP 中打开目录 ${sshCwd}`}
-            >
-              <span>{sshCwd}</span>
-            </button>
-          ) : (
-            <span className="status-chip status-cwd mono" title={sshCwd}>
-              {sshCwd}
-            </span>
-          )
+          <>
+            <span className="status-sep" aria-hidden="true" />
+            {onOpenSftpAtDir && session.state === 'connected' ? (
+              <button
+                type="button"
+                className="telemetry-trigger status-cwd-btn mono"
+                onClick={() => onOpenSftpAtDir(sshCwd)}
+                title={`${sshCwd} · 点击在 SFTP 中打开此目录`}
+                aria-label={`在 SFTP 中打开目录 ${sshCwd}`}
+              >
+                <span>{sshCwd}</span>
+              </button>
+            ) : (
+              <span className="status-chip status-cwd mono" title={sshCwd}>
+                {sshCwd}
+              </span>
+            )}
+          </>
         )}
         {latency !== undefined && session.state === 'connected' && (
-          <button
-            type="button"
-            className="telemetry-trigger status-latency-btn mono tabular"
-            style={{ color: latencyColor(latency) }}
-            onClick={() => onProbeSession?.(session.id)}
-            title="点击立即探测连接延迟"
-            aria-label={`当前延迟 ${latency} 毫秒，点击立即探测连接延迟`}
-          >
-            {latency} ms
-          </button>
+          <>
+            <span className="status-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="telemetry-trigger status-latency-btn mono tabular"
+              style={{ color: latencyColor(latency) }}
+              onClick={() => onProbeSession?.(session.id)}
+              title="点击立即探测连接延迟"
+              aria-label={`当前延迟 ${latency} 毫秒，点击立即探测连接延迟`}
+            >
+              <span className={`status-latency-dot ${latencyTone(latency)}`} aria-hidden="true" />
+              <span>{latency} ms</span>
+            </button>
+          </>
         )}
         {activeTunnelsCount > 0 && (
-          <button
-            type="button"
-            className="telemetry-trigger"
-            style={{ color: 'var(--green)' }}
-            onClick={onOpenTunnels}
-          >
-            {activeTunnelsCount} 转发
-          </button>
+          <>
+            <span className="status-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="telemetry-trigger"
+              style={{ color: 'var(--green)' }}
+              onClick={onOpenTunnels}
+            >
+              {activeTunnelsCount} 转发
+            </button>
+          </>
         )}
         {agentStatus?.running && (
-          <button
-            type="button"
-            className="telemetry-trigger"
-            style={{ color: 'var(--accent-text)', gap: 4 }}
-            onClick={onOpenAgentSettings}
-            title="本地 MCP Agent 服务运行中，点击管理权限与执行方式"
-          >
-            <Bot size={12} />
-            <span>MCP :{agentStatus.port}</span>
-          </button>
+          <>
+            <span className="status-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="telemetry-trigger"
+              style={{ color: 'var(--accent-text)', gap: 4 }}
+              onClick={onOpenAgentSettings}
+              title="本地 MCP Agent 服务运行中，点击管理权限与执行方式"
+            >
+              <Bot size={12} />
+              <span>MCP :{agentStatus.port}</span>
+            </button>
+          </>
         )}
       </div>
 
@@ -254,9 +262,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
           </button>
         )}
         {session.cols > 0 && session.rows > 0 && (
-          <span className="status-chip mono tabular status-dims">
-            {session.cols} × {session.rows}
-          </span>
+          <>
+            {showTelemetry && session.state === 'connected' && stats && (
+              <span className="status-sep" aria-hidden="true" />
+            )}
+            <span className="status-chip mono tabular status-dims">
+              {session.cols} × {session.rows}
+            </span>
+          </>
         )}
       </div>
 
@@ -307,7 +320,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 <div className="metric-bar-track">
                   <div
                     className={`metric-bar-fill ${barTone(stats.cpuPercent)}`}
-                    style={{ width: `${clampPct(stats.cpuPercent)}%` }}
+                    style={{ transform: `scaleX(${clampPct(stats.cpuPercent) / 100})` }}
                   />
                 </div>
               </div>
@@ -325,7 +338,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 <div className="metric-bar-track">
                   <div
                     className={`metric-bar-fill ${barTone(memPct)}`}
-                    style={{ width: `${clampPct(memPct)}%` }}
+                    style={{ transform: `scaleX(${clampPct(memPct) / 100})` }}
                   />
                 </div>
               </div>
@@ -344,7 +357,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                   <div className="metric-bar-track">
                     <div
                       className={`metric-bar-fill ${barTone(swapPct)}`}
-                      style={{ width: `${clampPct(swapPct)}%` }}
+                      style={{ transform: `scaleX(${clampPct(swapPct) / 100})` }}
                     />
                   </div>
                 </div>
@@ -363,7 +376,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
                 <div className="metric-bar-track">
                   <div
                     className={`metric-bar-fill ${barTone(stats.diskPercent)}`}
-                    style={{ width: `${clampPct(stats.diskPercent)}%` }}
+                    style={{ transform: `scaleX(${clampPct(stats.diskPercent) / 100})` }}
                   />
                 </div>
               </div>
@@ -394,4 +407,4 @@ export const StatusBar: React.FC<StatusBarProps> = ({
       )}
     </footer>
   );
-};
+});

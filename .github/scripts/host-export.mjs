@@ -7,6 +7,7 @@ export async function verifyHostExport({ call, evaluate, until, click, shot }) {
     await click('#addHostMenuBtn');
     await until(() => evaluate("!!document.querySelector('#addHostMenu #exportHostsBtn')"), 'add-host split dropdown menu');
     await click('#exportHostsBtn');
+    await until(() => evaluate("!!document.querySelector('#hostExportDialog')"), 'host export dialog mounted');
   };
   const layout = () => evaluate(`(() => {
     const primary = document.querySelector('#addHost');
@@ -214,6 +215,7 @@ export async function verifyEmptyHostExport({ call, evaluate, until, click, expe
   await click('#addHostMenuBtn');
   await until(() => evaluate("!!document.querySelector('#addHostMenu #exportHostsBtn')"), 'empty host split dropdown menu');
   await click('#exportHostsBtn');
+  await until(() => evaluate("!!document.querySelector('#hostExportDialog')"), 'empty host export dialog mounted');
   assert.equal(await evaluate("!!document.querySelector('#hostExportFormat')"), false, 'Empty export must not show legacy format dropdown');
   assert.equal(await evaluate("!!document.querySelector('#exportFormatToggle')"), false, 'Empty export must not show #exportFormatToggle');
   assert.equal(await evaluate("!!document.querySelector('#exportIncludeSecrets')"), false, 'Empty export must not show #exportIncludeSecrets');

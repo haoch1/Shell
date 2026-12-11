@@ -10,7 +10,8 @@ import React, {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/react-virtual';
-import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
+import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
+import { useClampedMenuPos } from '../lib/menuPosition';
 import {
   Copy,
   CopyPlus,
@@ -76,6 +77,7 @@ export interface SftpEntryListProps {
   filtered: boolean;
   resetScrollKey?: string;
   selectedPaths: ReadonlySet<string>;
+  selectedEntries?: RemoteEntry[];
   onSelectedPathsChange: (next: Set<string>) => void;
   onRowAction: (action: SftpRowAction, entry: RemoteEntry) => void;
   onBatchAction: (action: SftpBatchAction, entries: RemoteEntry[]) => void;
@@ -139,6 +141,7 @@ export const SftpEntryList = memo(function SftpEntryList({
   filtered,
   resetScrollKey,
   selectedPaths,
+  selectedEntries: selectedEntriesProp,
   onSelectedPathsChange,
   onRowAction,
   onBatchAction,
@@ -152,12 +155,21 @@ export const SftpEntryList = memo(function SftpEntryList({
   const [activeIndex, setActiveIndex] = useState(-1);
   const anchorIndexRef = useRef(-1);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
-  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const menuPos = useClampedMenuPos(contextMenu, menuRef);
 
   const selectedEntries = useMemo(
-    () => entries.filter((entry) => selectedPaths.has(entry.path)),
-    [entries, selectedPaths],
+    () => selectedEntriesProp ?? entries.filter((entry) => selectedPaths.has(entry.path)),
+    [selectedEntriesProp, entries, selectedPaths],
   );
+
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const selectedPathsRef = useRef(selectedPaths);
+  selectedPathsRef.current = selectedPaths;
+  const selectedEntriesRef = useRef(selectedEntries);
+  selectedEntriesRef.current = selectedEntries;
+  const onSelectedPathsChangeRef = useRef(onSelectedPathsChange);
+  onSelectedPathsChangeRef.current = onSelectedPathsChange;
 
   // Keep activeIndex / anchorIndex valid when list shrinks
   useEffect(() => {
@@ -192,144 +204,101 @@ export const SftpEntryList = memo(function SftpEntryList({
     rangeExtractor,
   });
 
-  // Reset scroll offset to top only when navigation/filter/sort/hidden state changes, preserving scroll on same-dir mutations
+  // Reset scroll offset and ephemeral focus/menu state when navigation/filter/sort/hidden state changes
   const prevResetScrollKeyRef = useRef(resetScrollKey);
   useLayoutEffect(() => {
     if (resetScrollKey !== undefined && prevResetScrollKeyRef.current !== resetScrollKey) {
       prevResetScrollKeyRef.current = resetScrollKey;
+      setActiveIndex(-1);
+      anchorIndexRef.current = -1;
+      setContextMenu(null);
       list.scrollToOffset(0);
     }
   }, [resetScrollKey, list]);
 
-  // Clamp context menu within viewport bounds
-  useLayoutEffect(() => {
-    if (!contextMenu) {
-      setMenuPos(null);
-      return;
-    }
-    const el = menuRef.current;
-    if (!el) {
-      setMenuPos({ left: contextMenu.x, top: contextMenu.y });
-      return;
-    }
-    const rect = el.getBoundingClientRect();
-    const pad = 8;
-    const left = Math.max(pad, Math.min(contextMenu.x, window.innerWidth - rect.width - pad));
-    const top = Math.max(pad, Math.min(contextMenu.y, window.innerHeight - rect.height - pad));
-    setMenuPos({ left, top });
-  }, [contextMenu]);
-
   // Dismiss context menu on outside click, Escape, scroll, blur, resize
-  useEffect(() => {
-    if (!contextMenu) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setContextMenu(null);
+  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+  useDismissibleLayer(Boolean(contextMenu), closeContextMenu, {
+    containerRef: menuRef,
+    closeOnScroll: true,
+    capture: true,
+  });
+
+  const handleRowClick = useCallback((index: number, e: React.MouseEvent) => {
+    const curEntries = entriesRef.current;
+    const entry = curEntries[index];
+    if (!entry) return;
+    setContextMenu(null);
+
+    const curSelected = selectedPathsRef.current;
+    const isMod = e.ctrlKey || e.metaKey;
+    if (e.shiftKey) {
+      const anchor = anchorIndexRef.current >= 0 ? anchorIndexRef.current : index;
+      const start = Math.min(anchor, index);
+      const end = Math.max(anchor, index);
+      const next = isMod ? new Set(curSelected) : new Set<string>();
+      for (let i = start; i <= end; i++) {
+        if (curEntries[i]) next.add(curEntries[i].path);
       }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setContextMenu(null);
-      }
-    };
-    const close = () => setContextMenu(null);
-    const vp = viewportRef.current;
-
-    const offWindowDismiss = subscribeWindowDismiss(close);
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', close);
-    vp?.addEventListener('scroll', close, { passive: true });
-    return () => {
-      offWindowDismiss();
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', close);
-      vp?.removeEventListener('scroll', close);
-    };
-  }, [contextMenu]);
-
-  const handleRowClick = useCallback(
-    (index: number, e: React.MouseEvent) => {
-      const entry = entries[index];
-      if (!entry) return;
-      setContextMenu(null);
-
-      const isMod = e.ctrlKey || e.metaKey;
-      if (e.shiftKey) {
-        const anchor = anchorIndexRef.current >= 0 ? anchorIndexRef.current : index;
-        const start = Math.min(anchor, index);
-        const end = Math.max(anchor, index);
-        const next = isMod ? new Set(selectedPaths) : new Set<string>();
-        for (let i = start; i <= end; i++) {
-          if (entries[i]) next.add(entries[i].path);
-        }
-        onSelectedPathsChange(next);
-        setActiveIndex(index);
-      } else if (isMod) {
-        const next = new Set(selectedPaths);
-        if (next.has(entry.path)) {
-          next.delete(entry.path);
-        } else {
-          next.add(entry.path);
-        }
-        onSelectedPathsChange(next);
-        anchorIndexRef.current = index;
-        setActiveIndex(index);
+      onSelectedPathsChangeRef.current(next);
+      setActiveIndex(index);
+    } else if (isMod) {
+      const next = new Set(curSelected);
+      if (next.has(entry.path)) {
+        next.delete(entry.path);
       } else {
-        onSelectedPathsChange(new Set([entry.path]));
-        anchorIndexRef.current = index;
-        setActiveIndex(index);
+        next.add(entry.path);
       }
+      onSelectedPathsChangeRef.current(next);
+      anchorIndexRef.current = index;
+      setActiveIndex(index);
+    } else {
+      onSelectedPathsChangeRef.current(new Set([entry.path]));
+      anchorIndexRef.current = index;
+      setActiveIndex(index);
+    }
 
-      viewportRef.current?.focus({ preventScroll: true });
-    },
-    [entries, selectedPaths, onSelectedPathsChange],
-  );
+    viewportRef.current?.focus({ preventScroll: true });
+  }, []);
 
-  const handleRowContextMenu = useCallback(
-    (index: number, e: React.MouseEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const entry = entries[index];
-      if (!entry) return;
+  const handleRowContextMenu = useCallback((index: number, e: React.MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const curEntries = entriesRef.current;
+    const entry = curEntries[index];
+    if (!entry) return;
 
-      if (selectedPaths.has(entry.path) && selectedPaths.size > 1) {
-        const multi = entries.filter((item) => selectedPaths.has(item.path));
-        setContextMenu({ kind: 'multi', x: e.clientX, y: e.clientY, entries: multi });
-        return;
-      }
+    const curSelected = selectedPathsRef.current;
+    if (curSelected.has(entry.path) && curSelected.size > 1) {
+      setContextMenu({ kind: 'multi', x: e.clientX, y: e.clientY, entries: selectedEntriesRef.current });
+      return;
+    }
 
-      if (!selectedPaths.has(entry.path) || selectedPaths.size !== 1) {
-        onSelectedPathsChange(new Set([entry.path]));
-        anchorIndexRef.current = index;
-        setActiveIndex(index);
-      }
-      setContextMenu({ kind: 'single', x: e.clientX, y: e.clientY, entry });
-    },
-    [entries, selectedPaths, onSelectedPathsChange],
-  );
+    if (!curSelected.has(entry.path) || curSelected.size !== 1) {
+      onSelectedPathsChangeRef.current(new Set([entry.path]));
+      anchorIndexRef.current = index;
+      setActiveIndex(index);
+    }
+    setContextMenu({ kind: 'single', x: e.clientX, y: e.clientY, entry });
+  }, []);
 
-  const handleRowMoreButton = useCallback(
-    (index: number, entry: RemoteEntry, rect: DOMRect) => {
-      if (!selectedPaths.has(entry.path)) {
-        onSelectedPathsChange(new Set([entry.path]));
-        anchorIndexRef.current = index;
-        setActiveIndex(index);
-      }
-      setContextMenu({
-        kind: 'single',
-        x: Math.max(8, rect.right - 196),
-        y: rect.bottom + 4,
-        entry,
-      });
-    },
-    [selectedPaths, onSelectedPathsChange],
-  );
+  const handleRowMoreButton = useCallback((index: number, entry: RemoteEntry, rect: DOMRect) => {
+    if (!selectedPathsRef.current.has(entry.path)) {
+      onSelectedPathsChangeRef.current(new Set([entry.path]));
+      anchorIndexRef.current = index;
+      setActiveIndex(index);
+    }
+    setContextMenu({
+      kind: 'single',
+      x: Math.max(8, rect.right - 196),
+      y: rect.bottom + 4,
+      entry,
+    });
+  }, []);
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.target === viewportRef.current || (e.target as HTMLElement).classList.contains('sftp-rows') || (e.target as HTMLElement).classList.contains('sftp-empty')) {
+    const target = e.target as HTMLElement;
+    if (target === viewportRef.current || target.classList.contains('sftp-rows') || target.closest('.sftp-empty')) {
       if (selectedPaths.size > 0) {
         onSelectedPathsChange(new Set());
       }
@@ -546,8 +515,16 @@ export const SftpEntryList = memo(function SftpEntryList({
         aria-activedescendant={activeIndex >= 0 && activeIndex < entries.length ? `${id}-${activeIndex}` : undefined}
       >
         {entries.length === 0 ? (
-          <div className="sftp-empty" role="status">
-            {busy ? '正在读取目录…' : filtered ? '没有匹配的文件' : '目录为空，可拖放文件或文件夹到此处上传'}
+          <div className="drawer-empty sftp-empty" role="status">
+            <span className="drawer-empty-icon" aria-hidden="true">
+              <FolderOpen size={17} strokeWidth={1.6} />
+            </span>
+            <span className="drawer-empty-title">
+              {busy ? '正在读取目录…' : filtered ? '没有匹配的文件' : '目录为空'}
+            </span>
+            {!busy && !filtered && (
+              <span className="drawer-empty-sub">可拖放文件或文件夹到此处上传</span>
+            )}
           </div>
         ) : (
           <div role="rowgroup" className="sftp-rows" style={{ height: list.getTotalSize() }}>
@@ -588,127 +565,60 @@ export const SftpEntryList = memo(function SftpEntryList({
             }}
             onContextMenu={(e) => e.preventDefault()}
           >
-            {contextMenu.kind === 'single' && !contextMenu.entry.isDir && (
+            {contextMenu.kind === 'single' && (
               <>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('edit', contextMenu.entry)}
-                >
-                  <FileCode2 size={13.5} />
-                  <span className="sftp-ctx-label">在线编辑</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('download', contextMenu.entry)}
-                >
-                  <Download size={13.5} />
-                  <span className="sftp-ctx-label">下载</span>
-                </button>
-                <div className="context-menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('copyPath', contextMenu.entry)}
-                >
-                  <Copy size={13.5} />
-                  <span className="sftp-ctx-label">复制路径</span>
-                </button>
-                {onInsertPathToTerminal && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="context-menu-item"
-                    onClick={() => runInsertPaths([contextMenu.entry])}
-                  >
-                    <CornerDownRight size={13.5} />
-                    <span className="sftp-ctx-label">插入路径到终端</span>
-                  </button>
+                {contextMenu.entry.isDir ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="context-menu-item"
+                      onClick={() => runRowMenu('open', contextMenu.entry)}
+                    >
+                      <FolderOpen size={13.5} />
+                      <span className="sftp-ctx-label">打开目录</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="context-menu-item"
+                      onClick={() => runRowMenu('download', contextMenu.entry)}
+                    >
+                      <Download size={13.5} />
+                      <span className="sftp-ctx-label">下载文件夹</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="context-menu-item"
+                      onClick={() => runRowMenu('cd', contextMenu.entry)}
+                    >
+                      <Terminal size={13.5} />
+                      <span className="sftp-ctx-label">在终端打开 (cd)</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="context-menu-item"
+                      onClick={() => runRowMenu('edit', contextMenu.entry)}
+                    >
+                      <FileCode2 size={13.5} />
+                      <span className="sftp-ctx-label">在线编辑</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="context-menu-item"
+                      onClick={() => runRowMenu('download', contextMenu.entry)}
+                    >
+                      <Download size={13.5} />
+                      <span className="sftp-ctx-label">下载</span>
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('duplicate', contextMenu.entry)}
-                >
-                  <CopyPlus size={13.5} />
-                  <span className="sftp-ctx-label">创建副本</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('rename', contextMenu.entry)}
-                >
-                  <Pencil size={13.5} />
-                  <span className="sftp-ctx-label">移动 / 重命名</span>
-                  <span className="sftp-ctx-shortcut">F2</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('chmod', contextMenu.entry)}
-                >
-                  <Shield size={13.5} />
-                  <span className="sftp-ctx-label">修改权限</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('properties', contextMenu.entry)}
-                >
-                  <Info size={13.5} />
-                  <span className="sftp-ctx-label">属性详情</span>
-                </button>
-                <div className="context-menu-sep" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item danger"
-                  onClick={() => runRowMenu('delete', contextMenu.entry)}
-                >
-                  <Trash2 size={13.5} />
-                  <span className="sftp-ctx-label">删除</span>
-                  <span className="sftp-ctx-shortcut">Del</span>
-                </button>
-              </>
-            )}
-
-            {contextMenu.kind === 'single' && contextMenu.entry.isDir && (
-              <>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('open', contextMenu.entry)}
-                >
-                  <FolderOpen size={13.5} />
-                  <span className="sftp-ctx-label">打开目录</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('download', contextMenu.entry)}
-                >
-                  <Download size={13.5} />
-                  <span className="sftp-ctx-label">下载文件夹</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => runRowMenu('cd', contextMenu.entry)}
-                >
-                  <Terminal size={13.5} />
-                  <span className="sftp-ctx-label">在终端打开 (cd)</span>
-                </button>
                 <div className="context-menu-sep" />
                 <button
                   type="button"

@@ -31,8 +31,43 @@ interface RemoteEditorModalProps {
 const MIN_FONT_SIZE = 12;
 const MAX_FONT_SIZE = 20;
 const DEFAULT_FONT_SIZE = 13;
-const UTF8_ENCODER = new TextEncoder();
 const BYTE_CALC_DEBOUNCE_MS = 250;
+
+function utf8StringBytes(s: string): number {
+  let bytes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      const next = s.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+        continue;
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function computeDocUtf8Bytes(doc: EditorState['doc'], eol: LineEnding): number {
+  const eolBytes = eol === 'CRLF' ? 2 : 1;
+  let total = 0;
+  let lineIdx = 0;
+  const iter = doc.iterLines();
+  while (!iter.next().done) {
+    if (lineIdx > 0) total += eolBytes;
+    total += utf8StringBytes(iter.value);
+    lineIdx++;
+  }
+  return total;
+}
 
 interface CodeMirrorRuntime {
   Compartment: typeof import('@codemirror/state').Compartment;
@@ -166,56 +201,62 @@ function loadCodeMirrorRuntime(): Promise<CodeMirrorRuntime> {
         go: '跳转',
       });
 
-      const darkEditorChrome = EditorView.theme(
-        {
-          '&': {
-            color: 'var(--ink-primary)',
-            backgroundColor: 'var(--bg-app)',
-          },
-          '.cm-content': {
-            caretColor: 'var(--accent-text)',
-          },
-          '.cm-cursor, .cm-dropCursor': {
-            borderLeftColor: 'var(--accent-text)',
-            borderLeftWidth: '1.8px',
-          },
-          '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
-            {
-              backgroundColor: 'color-mix(in srgb, var(--accent-text) 22%, transparent)',
+      const createEditorChrome = (isDark: boolean) => {
+        const accentVar = isDark ? 'var(--accent-text)' : 'var(--accent)';
+        return EditorView.theme(
+          {
+            '&': {
+              color: 'var(--ink-primary)',
+              backgroundColor: 'var(--bg-app)',
             },
-          '.cm-activeLine': {
-            backgroundColor: 'color-mix(in srgb, var(--ink-primary) 4.2%, transparent)',
+            '.cm-content': {
+              caretColor: accentVar,
+            },
+            '.cm-cursor, .cm-dropCursor': {
+              borderLeftColor: accentVar,
+              borderLeftWidth: '1.8px',
+            },
+            '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
+              {
+                backgroundColor: `color-mix(in srgb, ${accentVar} ${isDark ? '22%' : '18%'}, transparent)`,
+              },
+            '.cm-activeLine': {
+              backgroundColor: `color-mix(in srgb, var(--ink-primary) ${isDark ? '4.2%' : '4%'}, transparent)`,
+            },
+            '.cm-gutters': {
+              backgroundColor: isDark ? 'var(--bg-titlebar)' : 'var(--bg-surface-subtle)',
+              color: 'var(--ink-tertiary)',
+              borderRight: '1px solid var(--border-hairline)',
+            },
+            '.cm-activeLineGutter': {
+              backgroundColor: 'var(--bg-hover)',
+              color: 'var(--ink-primary)',
+            },
+            '.cm-selectionMatch': {
+              backgroundColor: `color-mix(in srgb, ${accentVar} ${isDark ? '18%' : '13%'}, transparent)`,
+              borderRadius: '2px',
+            },
+            '.cm-searchMatch': {
+              backgroundColor: 'color-mix(in srgb, var(--orange) 24%, transparent)',
+              outline: `1px solid color-mix(in srgb, var(--orange) ${isDark ? '52%' : '50%'}, transparent)`,
+              borderRadius: '2px',
+            },
+            '.cm-searchMatch.cm-searchMatch-selected': {
+              backgroundColor: `color-mix(in srgb, var(--orange) ${isDark ? '44%' : '42%'}, transparent)`,
+              outline: '1px solid var(--orange)',
+            },
+            '&.cm-focused .cm-matchingBracket, &.cm-focused .cm-nonmatchingBracket': {
+              backgroundColor: `color-mix(in srgb, ${accentVar} ${isDark ? '18%' : '16%'}, transparent)`,
+              outline: `1px solid color-mix(in srgb, ${accentVar} ${isDark ? '46%' : '45%'}, transparent)`,
+              borderRadius: '2px',
+            },
           },
-          '.cm-gutters': {
-            backgroundColor: 'var(--bg-titlebar)',
-            color: 'var(--ink-tertiary)',
-            borderRight: '1px solid var(--border-hairline)',
-          },
-          '.cm-activeLineGutter': {
-            backgroundColor: 'var(--bg-hover)',
-            color: 'var(--ink-primary)',
-          },
-          '.cm-selectionMatch': {
-            backgroundColor: 'color-mix(in srgb, var(--accent-text) 18%, transparent)',
-            borderRadius: '2px',
-          },
-          '.cm-searchMatch': {
-            backgroundColor: 'color-mix(in srgb, var(--orange) 24%, transparent)',
-            outline: '1px solid color-mix(in srgb, var(--orange) 52%, transparent)',
-            borderRadius: '2px',
-          },
-          '.cm-searchMatch.cm-searchMatch-selected': {
-            backgroundColor: 'color-mix(in srgb, var(--orange) 44%, transparent)',
-            outline: '1px solid var(--orange)',
-          },
-          '&.cm-focused .cm-matchingBracket, &.cm-focused .cm-nonmatchingBracket': {
-            backgroundColor: 'color-mix(in srgb, var(--accent-text) 18%, transparent)',
-            outline: '1px solid color-mix(in srgb, var(--accent-text) 46%, transparent)',
-            borderRadius: '2px',
-          },
-        },
-        { dark: true },
-      );
+          { dark: isDark },
+        );
+      };
+
+      const darkEditorChrome = createEditorChrome(true);
+      const lightEditorChrome = createEditorChrome(false);
 
       const paletteHighlightStyle = HighlightStyle.define([
         { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: 'var(--syn-comment)', fontStyle: 'italic' },
@@ -240,57 +281,6 @@ function loadCodeMirrorRuntime(): Promise<CodeMirrorRuntime> {
         { tag: [tags.changed], color: 'var(--syn-changed)', backgroundColor: 'color-mix(in srgb, var(--syn-changed) 14%, transparent)' },
         { tag: [tags.invalid], color: 'var(--syn-invalid)', textDecoration: 'underline wavy' },
       ]);
-
-      const lightEditorChrome = EditorView.theme(
-        {
-          '&': {
-            color: 'var(--ink-primary)',
-            backgroundColor: 'var(--bg-app)',
-          },
-          '.cm-content': {
-            caretColor: 'var(--accent)',
-          },
-          '.cm-cursor, .cm-dropCursor': {
-            borderLeftColor: 'var(--accent)',
-            borderLeftWidth: '1.8px',
-          },
-          '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
-            {
-              backgroundColor: 'color-mix(in srgb, var(--accent) 18%, transparent)',
-            },
-          '.cm-activeLine': {
-            backgroundColor: 'color-mix(in srgb, var(--ink-primary) 4%, transparent)',
-          },
-          '.cm-gutters': {
-            backgroundColor: 'var(--bg-surface-subtle)',
-            color: 'var(--ink-tertiary)',
-            borderRight: '1px solid var(--border-hairline)',
-          },
-          '.cm-activeLineGutter': {
-            backgroundColor: 'var(--bg-hover)',
-            color: 'var(--ink-primary)',
-          },
-          '.cm-selectionMatch': {
-            backgroundColor: 'color-mix(in srgb, var(--accent) 13%, transparent)',
-            borderRadius: '2px',
-          },
-          '.cm-searchMatch': {
-            backgroundColor: 'color-mix(in srgb, var(--orange) 24%, transparent)',
-            outline: '1px solid color-mix(in srgb, var(--orange) 50%, transparent)',
-            borderRadius: '2px',
-          },
-          '.cm-searchMatch.cm-searchMatch-selected': {
-            backgroundColor: 'color-mix(in srgb, var(--orange) 42%, transparent)',
-            outline: '1px solid var(--orange)',
-          },
-          '&.cm-focused .cm-matchingBracket, &.cm-focused .cm-nonmatchingBracket': {
-            backgroundColor: 'color-mix(in srgb, var(--accent) 16%, transparent)',
-            outline: '1px solid color-mix(in srgb, var(--accent) 45%, transparent)',
-            borderRadius: '2px',
-          },
-        },
-        { dark: false },
-      );
 
       const paletteSyntaxExt = syntaxHighlighting(paletteHighlightStyle);
 
@@ -429,12 +419,13 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     byteCalcTimerRef.current = window.setTimeout(() => {
       byteCalcTimerRef.current = null;
       const view = viewRef.current;
-      const rt = runtimeRef.current;
-      if (!view || !rt) return;
-      const text = view.state.doc.toString();
-      setDocDirty(originalRef.current !== null && text !== originalRef.current);
-      const serialized = rt.applyLineEnding(text, lineEndingRef.current);
-      setExactBytes(UTF8_ENCODER.encode(serialized).length);
+      if (!view) return;
+      const doc = view.state.doc;
+      const orig = originalRef.current;
+      const isDirty =
+        orig !== null && (doc.length !== orig.length || doc.toString() !== orig);
+      setDocDirty(isDirty);
+      setExactBytes(computeDocUtf8Bytes(doc, lineEndingRef.current));
     }, BYTE_CALC_DEBOUNCE_MS);
   }, [clearByteCalcTimer]);
 
@@ -494,7 +485,13 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         clearByteCalcTimer();
         setDocDirty(liveDocDirty);
         setDocLength(liveText.length);
-        setExactBytes(UTF8_ENCODER.encode(stillDirty ? rt.applyLineEnding(liveText, liveEol) : serialized).length);
+        setExactBytes(
+          stillDirty
+            ? viewRef.current
+              ? computeDocUtf8Bytes(viewRef.current.state.doc, liveEol)
+              : utf8StringBytes(rt.applyLineEnding(liveText, liveEol))
+            : utf8StringBytes(serialized),
+        );
         if (!closeAfter || !stillDirty) setPendingAction(null);
         onSaved();
         onToast('已保存到远端服务器');
@@ -663,7 +660,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         setLoaded(true);
         setDocDirty(false);
         setDocLength(normalized.length);
-        setExactBytes(UTF8_ENCODER.encode(rt.applyLineEnding(normalized, detectedEol)).length);
+        setExactBytes(utf8StringBytes(raw));
         setLineCount(normalized.split('\n').length);
         setCursor({ line: 1, col: 1, selected: 0 });
         setPendingAction(null);
@@ -787,12 +784,12 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     lineEndingRef.current = next;
     setLineEnding(next);
     const view = viewRef.current;
-    const rt = runtimeRef.current;
-    if (view && rt) {
+    if (view) {
       clearByteCalcTimer();
-      const text = view.state.doc.toString();
-      setDocDirty(originalRef.current !== null && text !== originalRef.current);
-      setExactBytes(UTF8_ENCODER.encode(rt.applyLineEnding(text, next)).length);
+      const doc = view.state.doc;
+      const orig = originalRef.current;
+      setDocDirty(orig !== null && (doc.length !== orig.length || doc.toString() !== orig));
+      setExactBytes(computeDocUtf8Bytes(doc, next));
     }
   }, [clearByteCalcTimer, loaded, loading, reloading]);
 

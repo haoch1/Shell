@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { clampMenuPosition } from '../src/lib/menuPosition.ts';
-import { terminalBus } from '../src/lib/terminalBus.ts';
+import { decodeBase64, encodeBase64, terminalBus, UTF8_DECODER, UTF8_ENCODER } from '../src/lib/terminalBus.ts';
 
 function createStubController(selection = '') {
   const calls = [];
@@ -157,4 +157,25 @@ test('terminalBus.rebind returns false for missing or empty ids and handles idem
   } finally {
     terminalBus.unregister('same-session');
   }
+});
+
+test('terminalBus.endLayoutTransition supports skipFit and shared UTF-8/base64 codecs round-trip', () => {
+  const stub = createStubController();
+  terminalBus.register('skip-fit-session', stub.ctrl);
+  try {
+    terminalBus.beginLayoutTransition('drawer');
+    assert.equal(terminalBus.isLayoutTransitioning(), true);
+    terminalBus.endLayoutTransition('drawer', { skipFit: true });
+    assert.equal(terminalBus.isLayoutTransitioning(), false);
+    assert.equal(stub.calls.length, 0);
+  } finally {
+    terminalBus.endLayoutTransition('drawer');
+    terminalBus.unregister('skip-fit-session');
+  }
+
+  const text = 'Shell SSH 终端 ✓ 10.0.0.1';
+  const encoded = encodeBase64(text);
+  const decoded = UTF8_DECODER.decode(decodeBase64(encoded));
+  assert.equal(decoded, text);
+  assert.deepEqual(decodeBase64(encodeBase64(UTF8_ENCODER.encode(text))), UTF8_ENCODER.encode(text));
 });

@@ -64,7 +64,7 @@ export function detectOSIconFromText(text: string): Exclude<HostIconId, ''> | ''
   return '';
 }
 
-export function inferHostIcon(profile?: Pick<Profile, 'icon' | 'name' | 'host' | 'group' | 'tags'>): Exclude<HostIconId, ''> {
+function inferHostIcon(profile?: Pick<Profile, 'icon' | 'name' | 'host' | 'group' | 'tags'>): Exclude<HostIconId, ''> {
   if (profile?.icon && VALID_OS_ICONS.has(profile.icon)) {
     return profile.icon as Exclude<HostIconId, ''>;
   }
@@ -72,7 +72,7 @@ export function inferHostIcon(profile?: Pick<Profile, 'icon' | 'name' | 'host' |
   return detectOSIconFromText(hay) || 'linux';
 }
 
-export function renderHostGlyph(icon: Exclude<HostIconId, ''>, size: number) {
+function renderHostGlyph(icon: Exclude<HostIconId, ''>, size: number) {
   const path = OS_ICON_PATHS[icon];
   if (path) {
     return (
@@ -155,11 +155,10 @@ interface HostIconProps {
   profile?: Pick<Profile, 'icon' | 'color' | 'name' | 'host' | 'group' | 'tags'>;
   iconOverride?: HostIconId;
   colorOverride?: ProfileColor;
-  size?: 'xs' | 'sm' | 'md' | 'lg';
-  isLive?: boolean;
+  size?: 'xs' | 'sm' | 'md';
 }
 
-export const HostIcon: React.FC<HostIconProps> = ({
+export const HostIcon: React.FC<HostIconProps> = React.memo(({
   profile,
   iconOverride,
   colorOverride,
@@ -168,7 +167,7 @@ export const HostIcon: React.FC<HostIconProps> = ({
   const resolvedIcon = iconOverride !== undefined ? (iconOverride || inferHostIcon(profile)) : inferHostIcon(profile);
   const customColor = colorOverride ?? profile?.color;
   const tileColor = customColor ? profileColorHex(customColor) : BRAND_TILE_BG[resolvedIcon];
-  const glyphSize = size === 'xs' ? 10.5 : size === 'sm' ? 13 : size === 'lg' ? 18 : 16;
+  const glyphSize = size === 'xs' ? 10.5 : size === 'sm' ? 13 : 16;
 
   const styleVars = {
     '--host-tile-bg': tileColor,
@@ -179,4 +178,4 @@ export const HostIcon: React.FC<HostIconProps> = ({
       {renderHostGlyph(resolvedIcon, glyphSize)}
     </span>
   );
-};
+});

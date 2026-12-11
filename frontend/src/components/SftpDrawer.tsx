@@ -31,9 +31,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { RemoteEntry, RemoteEntryDetail, SessionRecord, TransferProgress } from '../types/shell';
+import type { RemoteEntry, RemoteEntryDetail, SessionRecord } from '../types/shell';
 import { copyToClipboard, errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
-import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
+import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
+import { transferStore, useTransfers } from '../lib/runtimeStores';
 import { formatBytes } from '../lib/utils';
 import {
   basenameRemotePath,
@@ -75,7 +76,6 @@ import '../styles/sftp.css';
 
 export interface SftpDrawerProps {
   session: SessionRecord;
-  transfers: TransferProgress[];
   termCwd?: string;
   refreshToken?: number;
   onClose: () => void;
@@ -117,9 +117,183 @@ const CHMOD_WHO: readonly { key: keyof ChmodBits; label: string }[] = [
   { key: 'other', label: '其他用户 (Other)' },
 ];
 
-export const SftpDrawer: React.FC<SftpDrawerProps> = ({
+function selectFilenameStem(input: HTMLInputElement, isDir: boolean): void {
+  const val = input.value;
+  if (!isDir && !val.includes('/')) {
+    const dot = val.lastIndexOf('.');
+    if (dot > 0) {
+      input.setSelectionRange(0, dot);
+      return;
+    }
+  }
+  input.select();
+}
+
+const SftpTransferDock = React.memo(function SftpTransferDock({
+  sessionId,
+  onRevealLocalPath,
+}: {
+  sessionId: string;
+  onRevealLocalPath: (localPath: string) => void;
+}) {
+  const transfers = useTransfers();
+  const [transferCollapsed, setTransferCollapsed] = useState(false);
+
+  const visibleTransfers = useMemo(
+    () => transfers.filter((t) => t.sessionId === sessionId),
+    [transfers, sessionId],
+  );
+  const runningTransferCount = useMemo(
+    () => visibleTransfers.filter((t) => t.status === 'running').length,
+    [visibleTransfers],
+  );
+  const finishedTransferCount = visibleTransfers.length - runningTransferCount;
+
+  if (visibleTransfers.length === 0) return null;
+
+  const clearFinishedTransfers = () => {
+    for (const tr of visibleTransfers) {
+      if (tr.status !== 'running') {
+        transferStore.remove(tr.transferId);
+      }
+    }
+  };
+
+  return (
+    <div className={`sftp-transfer-dock ${transferCollapsed ? '' : 'is-expanded'}`}>
+      <div className="sftp-transfer-header">
+        <button
+          type="button"
+          className="sftp-transfer-toggle"
+          aria-expanded={!transferCollapsed}
+          onClick={() => setTransferCollapsed((c) => !c)}
+        >
+          {transferCollapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          <span className="tabular">
+            传输队列 (进行中 {runningTransferCount} / 共 {visibleTransfers.length})
+          </span>
+        </button>
+        <button
+          type="button"
+          className="sftp-transfer-clear"
+          disabled={finishedTransferCount === 0}
+          onClick={clearFinishedTransfers}
+        >
+          清空已完成
+        </button>
+      </div>
+
+      {!transferCollapsed && (
+        <div className="sftp-transfer-list">
+          {[...visibleTransfers].reverse().map((tr) => {
+            const isIndeterminate = tr.status === 'running' && tr.total === 0;
+            const pct =
+              tr.total > 0
+                ? Math.min(100, Math.round((tr.transferred / tr.total) * 100))
+                : tr.status === 'done'
+                  ? 100
+                  : 0;
+            const statusLabel =
+              tr.status === 'done'
+                ? '完成'
+                : tr.status === 'error'
+                  ? '失败'
+                  : tr.status === 'canceled'
+                    ? '已取消'
+                    : tr.total === 0 && tr.transferred === 0
+                      ? '准备中…'
+                      : tr.total === 0
+                        ? formatBytes(tr.transferred)
+                        : `${pct}%`;
+
+            return (
+              <div key={tr.transferId} className="sftp-transfer-card">
+                <div className="sftp-transfer-top">
+                  <div className="sftp-transfer-name" title={tr.remotePath || tr.name}>
+                    {tr.direction === 'upload' ? (
+                      <ArrowUp size={12.5} className="sftp-transfer-dir-up" />
+                    ) : (
+                      <ArrowDown size={12.5} className="sftp-transfer-dir-down" />
+                    )}
+                    <span className="sftp-transfer-name-text">{tr.name}</span>
+                  </div>
+
+                  <div className="sftp-transfer-actions">
+                    <span className={`mono sftp-transfer-status ${tr.status}`}>{statusLabel}</span>
+                    {tr.status === 'running' && (
+                      <button
+                        type="button"
+                        className="sftp-row-btn"
+                        style={{ width: 20, height: 20 }}
+                        title="取消传输"
+                        aria-label="取消传输"
+                        onClick={() => void getApi().CancelTransfer(tr.transferId).catch(() => {})}
+                      >
+                        <X size={11.5} />
+                      </button>
+                    )}
+                    {tr.status === 'done' && tr.direction === 'download' && tr.localPath && (
+                      <button
+                        type="button"
+                        className="sftp-row-btn"
+                        style={{ width: 20, height: 20 }}
+                        title="在文件夹中显示"
+                        aria-label="在文件夹中显示"
+                        onClick={() => onRevealLocalPath(tr.localPath!)}
+                      >
+                        <FolderSearch size={12} />
+                      </button>
+                    )}
+                    {tr.status !== 'running' && (
+                      <button
+                        type="button"
+                        className="sftp-row-btn"
+                        style={{ width: 20, height: 20 }}
+                        title="移除此记录"
+                        aria-label="移除传输记录"
+                        onClick={() => transferStore.remove(tr.transferId)}
+                      >
+                        <X size={11.5} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="sftp-transfer-sub">
+                  <span className="sftp-transfer-current mono" title={tr.currentItem || ''}>
+                    {tr.currentItem || ''}
+                  </span>
+                  <span className="sftp-transfer-stats mono">
+                    <span>
+                      {formatBytes(tr.transferred)} / {tr.total > 0 ? formatBytes(tr.total) : '—'}
+                    </span>
+                    {tr.status === 'running' && tr.speedBps && tr.speedBps > 0 ? (
+                      <span>· {formatBytes(tr.speedBps)}/s</span>
+                    ) : null}
+                  </span>
+                </div>
+
+                <div className="metric-bar-track">
+                  <div
+                    className={`sftp-transfer-bar-fill ${tr.status}${isIndeterminate ? ' is-indeterminate' : ''}`}
+                    style={isIndeterminate ? undefined : { transform: `scaleX(${pct / 100})` }}
+                  />
+                </div>
+
+                {tr.status === 'error' && tr.error && (
+                  <div className="sftp-transfer-error">{tr.error}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+});
+
+export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
   session,
-  transfers,
   termCwd,
   refreshToken,
   onClose,
@@ -185,10 +359,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   // Selection state (shared across entry list, batch bar, modals, footer)
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
 
-  // Transfer dock UI state
-  const [dismissedTransferIds, setDismissedTransferIds] = useState<Set<string>>(() => new Set());
-  const [transferCollapsed, setTransferCollapsed] = useState(false);
-
   // Modals & mutation busy state
   const [actionModal, setActionModal] = useState<ActionModalState>(null);
   const [modalBusy, setModalBusy] = useState(false);
@@ -225,44 +395,19 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
   }, [bookmarkStorageKey]);
 
   // Close bookmarks popover on outside click / Escape / window blur or resize
-  useEffect(() => {
-    if (!bookmarksOpen) return;
-    const dismiss = () => setBookmarksOpen(false);
-    const onPointerDown = (e: PointerEvent) => {
-      if (bookmarkAnchorRef.current && !bookmarkAnchorRef.current.contains(e.target as Node)) {
-        setBookmarksOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setBookmarksOpen(false);
-      }
-    };
-    const offWindowDismiss = subscribeWindowDismiss(dismiss);
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', dismiss);
-    return () => {
-      offWindowDismiss();
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', dismiss);
-    };
-  }, [bookmarksOpen]);
+  const closeBookmarks = useCallback(() => setBookmarksOpen(false), []);
+  useDismissibleLayer(bookmarksOpen, closeBookmarks, {
+    containerRef: bookmarkAnchorRef,
+    capture: true,
+  });
 
   // Close active modal on Escape
-  useEffect(() => {
-    if (!actionModal) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !modalBusy) {
-        e.stopPropagation();
-        closeActionModal();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [actionModal, modalBusy, closeActionModal]);
+  useDismissibleLayer(Boolean(actionModal && !modalBusy), closeActionModal, {
+    closeOnResize: false,
+    closeOnOutsideClick: false,
+    closeOnWindowBlur: false,
+    capture: true,
+  });
 
   // Keep deepest breadcrumb scrolled into view
   useEffect(() => {
@@ -542,10 +687,23 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
 
   const resetScrollKey = `${dir}\0${deferredFilter}\0${sortBy}\0${sortDir}\0${showHidden ? '1' : '0'}`;
 
-  const selectedVisibleEntries = useMemo(
-    () => visibleEntries.filter((e) => selectedPaths.has(e.path)),
-    [visibleEntries, selectedPaths],
-  );
+  const visibleEntryByPath = useMemo(() => {
+    const map = new Map<string, RemoteEntry>();
+    for (const entry of visibleEntries) {
+      map.set(entry.path, entry);
+    }
+    return map;
+  }, [visibleEntries]);
+
+  const selectedVisibleEntries = useMemo(() => {
+    if (selectedPaths.size === 0) return [];
+    const out: RemoteEntry[] = [];
+    selectedPaths.forEach((p) => {
+      const entry = visibleEntryByPath.get(p);
+      if (entry) out.push(entry);
+    });
+    return out;
+  }, [visibleEntryByPath, selectedPaths]);
 
   const selectedBytes = useMemo(
     () =>
@@ -896,37 +1054,13 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
     }
   };
 
-  const sessionTransfers = useMemo(
-    () => transfers.filter((t) => t.sessionId === session.id),
-    [transfers, session.id],
-  );
-  const visibleTransfers = useMemo(
-    () => sessionTransfers.filter((t) => !dismissedTransferIds.has(t.transferId)),
-    [sessionTransfers, dismissedTransferIds],
-  );
-  const runningTransferCount = useMemo(
-    () => visibleTransfers.filter((t) => t.status === 'running').length,
-    [visibleTransfers],
-  );
-  const finishedTransferCount = visibleTransfers.length - runningTransferCount;
-
-  const clearFinishedTransfers = () => {
-    setDismissedTransferIds((prev) => {
-      const next = new Set(prev);
-      for (const tr of sessionTransfers) {
-        if (tr.status !== 'running') next.add(tr.transferId);
-      }
-      return next;
-    });
-  };
-
-  const handleRevealLocalPath = async (localPath: string) => {
+  const handleRevealLocalPath = useCallback(async (localPath: string) => {
     try {
       await getApi().RevealLocalPath(localPath);
     } catch (e) {
       setErr(errorMessage(e));
     }
-  };
+  }, []);
 
   const toggleChmodBit = (who: keyof ChmodBits, bit: 'r' | 'w' | 'x') => {
     setModalErr('');
@@ -1042,6 +1176,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
           >
             <FilePlus size={14} />
           </button>
+          <span className="sftp-header-sep" aria-hidden="true" />
           <button
             type="button"
             className="sftp-tool-btn"
@@ -1304,12 +1439,12 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
       </div>
 
       <SftpEntryList
-        key={dir}
         entries={visibleEntries}
         busy={loading && entries.length === 0}
         filtered={Boolean(deferredFilter.trim())}
         resetScrollKey={resetScrollKey}
         selectedPaths={selectedPaths}
+        selectedEntries={selectedVisibleEntries}
         onSelectedPathsChange={setSelectedPaths}
         onRowAction={handleRowAction}
         onBatchAction={handleBatchAction}
@@ -1318,140 +1453,10 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
         onInsertPathToTerminal={onInsertPathToTerminal}
       />
 
-      {visibleTransfers.length > 0 && (
-        <div className={`sftp-transfer-dock ${transferCollapsed ? '' : 'is-expanded'}`}>
-          <div className="sftp-transfer-header">
-            <button
-              type="button"
-              className="sftp-transfer-toggle"
-              aria-expanded={!transferCollapsed}
-              onClick={() => setTransferCollapsed((c) => !c)}
-            >
-              {transferCollapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-              <span>
-                传输队列 (进行中 {runningTransferCount} / 共 {visibleTransfers.length})
-              </span>
-            </button>
-            <button
-              type="button"
-              className="sftp-transfer-clear"
-              disabled={finishedTransferCount === 0}
-              onClick={clearFinishedTransfers}
-            >
-              清空已完成
-            </button>
-          </div>
-
-          {!transferCollapsed && (
-            <div className="sftp-transfer-list">
-              {[...visibleTransfers].reverse().map((tr) => {
-                const pct =
-                  tr.total > 0
-                    ? Math.min(100, Math.round((tr.transferred / tr.total) * 100))
-                    : tr.status === 'done'
-                      ? 100
-                      : 0;
-                const statusLabel =
-                  tr.status === 'done'
-                    ? '完成'
-                    : tr.status === 'error'
-                      ? '失败'
-                      : tr.status === 'canceled'
-                        ? '已取消'
-                        : tr.total === 0 && tr.transferred === 0
-                          ? '准备中…'
-                          : `${pct}%`;
-
-                return (
-                  <div key={tr.transferId} className="sftp-transfer-card">
-                    <div className="sftp-transfer-top">
-                      <div className="sftp-transfer-name" title={tr.remotePath || tr.name}>
-                        {tr.direction === 'upload' ? (
-                          <ArrowUp size={12.5} className="sftp-transfer-dir-up" />
-                        ) : (
-                          <ArrowDown size={12.5} className="sftp-transfer-dir-down" />
-                        )}
-                        <span className="sftp-transfer-name-text">{tr.name}</span>
-                      </div>
-
-                      <div className="sftp-transfer-actions">
-                        <span className={`mono sftp-transfer-status ${tr.status}`}>{statusLabel}</span>
-                        {tr.status === 'running' && (
-                          <button
-                            type="button"
-                            className="sftp-row-btn"
-                            style={{ width: 20, height: 20 }}
-                            title="取消传输"
-                            aria-label="取消传输"
-                            onClick={() => void getApi().CancelTransfer(tr.transferId).catch(() => {})}
-                          >
-                            <X size={11.5} />
-                          </button>
-                        )}
-                        {tr.status === 'done' && tr.direction === 'download' && tr.localPath && (
-                          <button
-                            type="button"
-                            className="sftp-row-btn"
-                            style={{ width: 20, height: 20 }}
-                            title="在文件夹中显示"
-                            aria-label="在文件夹中显示"
-                            onClick={() => void handleRevealLocalPath(tr.localPath!)}
-                          >
-                            <FolderSearch size={12} />
-                          </button>
-                        )}
-                        {tr.status !== 'running' && (
-                          <button
-                            type="button"
-                            className="sftp-row-btn"
-                            style={{ width: 20, height: 20 }}
-                            title="移除此记录"
-                            aria-label="移除传输记录"
-                            onClick={() =>
-                              setDismissedTransferIds((prev) => {
-                                const next = new Set(prev);
-                                next.add(tr.transferId);
-                                return next;
-                              })
-                            }
-                          >
-                            <X size={11.5} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="sftp-transfer-sub">
-                      <span className="sftp-transfer-current mono" title={tr.currentItem || ''}>
-                        {tr.currentItem || ''}
-                      </span>
-                      <span className="sftp-transfer-stats mono">
-                        <span>
-                          {formatBytes(tr.transferred)} / {tr.total > 0 ? formatBytes(tr.total) : '—'}
-                        </span>
-                        {tr.status === 'running' && tr.speedBps && tr.speedBps > 0 ? (
-                          <span>· {formatBytes(tr.speedBps)}/s</span>
-                        ) : null}
-                      </span>
-                    </div>
-
-                    <div className="metric-bar-track">
-                      <div
-                        className={`sftp-transfer-bar-fill ${tr.status}`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-
-                    {tr.status === 'error' && tr.error && (
-                      <div className="sftp-transfer-error">{tr.error}</div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+      <SftpTransferDock
+        sessionId={session.id}
+        onRevealLocalPath={handleRevealLocalPath}
+      />
 
       <div className="sftp-footer">
         <div className="sftp-footer-left">
@@ -1781,18 +1786,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                     <input
                       className="input mono"
                       autoFocus
-                      onFocus={(e) => {
-                        const input = e.currentTarget;
-                        const val = input.value;
-                        if (!actionModal.entry.isDir && !val.includes('/')) {
-                          const dot = val.lastIndexOf('.');
-                          if (dot > 0) {
-                            input.setSelectionRange(0, dot);
-                            return;
-                          }
-                        }
-                        input.select();
-                      }}
+                      onFocus={(e) => selectFilenameStem(e.currentTarget, actionModal.entry.isDir)}
                       value={actionModal.value}
                       onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
                     />
@@ -1813,18 +1807,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
                     <input
                       className="input mono"
                       autoFocus
-                      onFocus={(e) => {
-                        const input = e.currentTarget;
-                        const val = input.value;
-                        if (!actionModal.entry.isDir && !val.includes('/')) {
-                          const dot = val.lastIndexOf('.');
-                          if (dot > 0) {
-                            input.setSelectionRange(0, dot);
-                            return;
-                          }
-                        }
-                        input.select();
-                      }}
+                      onFocus={(e) => selectFilenameStem(e.currentTarget, actionModal.entry.isDir)}
                       value={actionModal.value}
                       onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
                     />
@@ -1987,4 +1970,4 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = ({
       )}
     </section>
   );
-};
+});

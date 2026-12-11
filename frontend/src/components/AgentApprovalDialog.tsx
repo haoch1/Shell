@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Bot, Check, Copy, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import type { AgentApprovalRequest, CommandSegment } from '../types/shell';
 import { copyToClipboard } from '../lib/bridge';
+import '../styles/modals.css';
 
 interface AgentApprovalDialogProps {
   request: AgentApprovalRequest;

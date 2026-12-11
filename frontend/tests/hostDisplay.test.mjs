@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatHostDisplay, maskHostAddress } from '../src/lib/utils.ts';
+import { formatHostDisplay, maskHostAddress, resolveHostDisplayName } from '../src/lib/utils.ts';
 
 test('maskHostAddress returns empty string with no dot placeholders', () => {
   assert.equal(maskHostAddress(''), '');
@@ -62,4 +62,23 @@ test('formatHostDisplay completely omits host and port without dots when hideIp 
   assert.equal(formatHostDisplay('prod.example.com', 22, true), '');
   assert.equal(formatHostDisplay('prod.example.com', 2222, true), '');
   assert.equal(formatHostDisplay('very-long-production-host.internal.example.com', 60022, true), '');
+});
+
+test('resolveHostDisplayName honors friendly names, hideHostIp privacy, and fallbacks', () => {
+  assert.equal(resolveHostDisplayName(null), '');
+  assert.equal(resolveHostDisplayName(undefined, true, '默认主机'), '默认主机');
+
+  const named = { name: 'Prod API', host: '10.0.0.8', port: 2222, user: 'deploy' };
+  assert.equal(resolveHostDisplayName(named, false), 'Prod API');
+  assert.equal(resolveHostDisplayName(named, true), 'Prod API');
+
+  // When profile.name is identical to the host IP, hideHostIp must still redact the IP
+  const ipNamed = { name: '10.0.0.8', host: '10.0.0.8', port: 22, user: 'root' };
+  assert.equal(resolveHostDisplayName(ipNamed, false), '10.0.0.8');
+  assert.equal(resolveHostDisplayName(ipNamed, true), 'root');
+
+  const unnamed = { name: '', host: '192.168.1.50', port: 2222, user: '' };
+  assert.equal(resolveHostDisplayName(unnamed, false), '192.168.1.50:2222');
+  assert.equal(resolveHostDisplayName(unnamed, true), 'SSH 主机');
+  assert.equal(resolveHostDisplayName(unnamed, true, '隐藏主机'), '隐藏主机');
 });

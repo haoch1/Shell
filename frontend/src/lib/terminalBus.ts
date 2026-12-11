@@ -3,6 +3,7 @@ import type { Terminal } from '@xterm/xterm';
 
 export interface FitOptions {
   animateSettle?: boolean;
+  skipFit?: boolean;
 }
 
 export interface TerminalController {
@@ -90,7 +91,7 @@ class TerminalBus {
 
   endLayoutTransition(key: string, options?: FitOptions): void {
     const existed = this.activeTransitions.delete(key);
-    if (existed && this.activeTransitions.size === 0) {
+    if (existed && this.activeTransitions.size === 0 && !options?.skipFit) {
       this.fitAll(options);
     }
   }
@@ -112,8 +113,11 @@ class TerminalBus {
 
 export const terminalBus = new TerminalBus();
 
+export const UTF8_ENCODER = new TextEncoder();
+export const UTF8_DECODER = new TextDecoder('utf-8', { fatal: false });
+
 export function encodeBase64(data: string | Uint8Array): string {
-  const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const bytes = typeof data === 'string' ? UTF8_ENCODER.encode(data) : data;
   let raw = '';
   for (let i = 0; i < bytes.length; i += 8192) {
     raw += String.fromCharCode(...bytes.subarray(i, i + 8192));

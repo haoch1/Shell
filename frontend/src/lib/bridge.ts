@@ -45,7 +45,6 @@ interface GoAppBindings {
   DeleteProfile(id: string): Promise<void>;
   DeleteProfiles(ids: string[]): Promise<void>;
   SetProfilesGroup?(ids: string[], group: string): Promise<void>;
-  ForgetSecret(id: string): Promise<void>;
   SaveProxySecret?(profileId: string, secret: string): Promise<void>;
   LoadProxySecret?(profileId: string): Promise<string>;
   DeleteProxySecret?(profileId: string): Promise<void>;
@@ -71,14 +70,12 @@ interface GoAppBindings {
   InstallPublicKey(id: string, pubKey: string): Promise<void>;
   SaveTranscript(defaultName: string, content: string): Promise<string>;
 
-  RealPath(id: string, dir: string): Promise<string>;
   BrowseDirectory(id: string, dir: string): Promise<{ path: string; entries: RemoteEntry[] }>;
   ResolveFileLink(id: string, path: string): Promise<RemoteEntry>;
   ListFiles(id: string, dir: string): Promise<RemoteEntry[]>;
   PickUploadFiles(): Promise<string[]>;
   PickUploadFolder(): Promise<string>;
   UploadLocalPaths(id: string, dir: string, paths: string[], overwrite: boolean): Promise<string[]>;
-  UploadFile(id: string, dir: string): Promise<string>;
   DownloadFile(id: string, remotePath: string, overwrite: boolean): Promise<string>;
   DownloadDirectory(id: string, remoteDir: string): Promise<string>;
   BatchDownloadRemote(id: string, remotePaths: string[]): Promise<string>;
@@ -105,12 +102,10 @@ interface GoAppBindings {
   DeleteSnippet(id: string): Promise<void>;
 
   GetSettings(): Promise<AppSettings>;
-  SaveSettings(s: AppSettings): Promise<AppSettings>;
   UpdatePreferences(changes: Partial<AppSettings>): Promise<AppSettings>;
   DetectSystemProxy(): Promise<SystemProxyInfo>;
 
   KnownHosts(): Promise<KnownHostEntry[]>;
-  RemoveKnownHost(line: number): Promise<void>;
   RemoveKnownHosts(lines: number[]): Promise<void>;
   ClearKnownHosts(): Promise<void>;
 
@@ -122,7 +117,6 @@ interface GoAppBindings {
 
   GetAgentStatus(): Promise<AgentStatusView>;
   SaveAgentConfig(cfg: AgentConfig): Promise<AgentStatusView>;
-  SetAgentPermissionMode(mode: AgentConfig['policy']['mode']): Promise<AgentStatusView>;
   RotateAgentToken(): Promise<string>;
   TestRedaction(sample: string, cfg: RedactionConfig): Promise<RedactResult>;
   TestCommandPolicy(command: string, cfg: PolicyConfig, hostAccess: string): Promise<PolicyEvaluation>;

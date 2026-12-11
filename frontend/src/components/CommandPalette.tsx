@@ -16,11 +16,15 @@ import {
   SplitSquareVertical,
   Sun,
   Terminal,
+  X,
 } from 'lucide-react';
 import type { ClosedTabSnapshot, LocalShellProfile, Profile, Snippet, WorkspaceTab } from '../types/shell';
-import { collectLeaves, formatHostDisplay, formatRelativeTime, parseQuickConnect } from '../lib/utils';
+import { collectLeaves, formatHostDisplay, formatRelativeTime, parseQuickConnect, resolveHostDisplayName } from '../lib/utils';
 import { sameSessionTarget } from '../lib/sessionAttempt';
 import { HostIcon } from './HostIcon';
+import '../styles/modals.css';
+
+const ZH_COLLATOR = new Intl.Collator('zh-CN');
 
 interface PaletteAction {
   id: string;
@@ -129,7 +133,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       if (pinDiff !== 0) return pinDiff;
       const recentDiff = (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0);
       if (recentDiff !== 0) return recentDiff;
-      return a.name.localeCompare(b.name, 'zh-CN');
+      return ZH_COLLATOR.compare(a.name, b.name);
     });
   }, [profiles]);
 
@@ -218,12 +222,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       const hay = `${p.name} ${p.host} ${p.user} ${p.group ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
       if (!q || hay.includes(q)) {
         if (!splitSource && !q && serverCount >= DEFAULT_VISIBLE_SERVERS) break;
-        const displayName =
-          p.name && (!hideHostIp || p.name !== p.host)
-            ? p.name
-            : hideHostIp
-              ? p.user || 'SSH 主机'
-              : formatHostDisplay(p.host, p.port);
+        const displayName = resolveHostDisplayName(p, hideHostIp);
         out.push({
           id: `host-${p.id}`,
           label: displayName,
@@ -455,7 +454,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               }
             }}
           />
-          <span className="pill-badge neutral mono">ESC</span>
+          {query && (
+            <button
+              type="button"
+              className="spotlight-clear-btn"
+              title="清空搜索"
+              aria-label="清空搜索"
+              onClick={() => {
+                setQuery('');
+                inputRef.current?.focus();
+              }}
+            >
+              <X size={13} />
+            </button>
+          )}
+          <kbd className="spotlight-kbd mono">Esc</kbd>
         </div>
 
         <div
@@ -514,6 +527,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               );
             })
           )}
+        </div>
+
+        <div className="spotlight-footer" aria-hidden="true">
+          <span className="spotlight-footer-item">
+            <kbd className="spotlight-kbd">↑↓</kbd>
+            <span>选择</span>
+          </span>
+          <span className="spotlight-footer-item">
+            <kbd className="spotlight-kbd">↵</kbd>
+            <span>{splitSource ? '分屏打开' : '执行'}</span>
+          </span>
+          <span className="spotlight-footer-item">
+            <kbd className="spotlight-kbd">Esc</kbd>
+            <span>关闭</span>
+          </span>
         </div>
       </div>
     </div>

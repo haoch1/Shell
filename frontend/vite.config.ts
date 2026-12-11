@@ -89,20 +89,26 @@ function resolveManualChunk(id: string): string | undefined {
     return 'codemirror';
   }
   if (
-    normalized.includes('/react/') ||
-    normalized.includes('/react-dom/') ||
-    normalized.includes('/scheduler/') ||
-    normalized.includes('/@radix-ui/') ||
-    normalized.includes('/@floating-ui/') ||
+    normalized.includes('/@radix-ui/react-select/') ||
+    normalized.includes('/@radix-ui/react-collection/') ||
+    normalized.includes('/@radix-ui/react-focus-guards/') ||
     normalized.includes('/react-remove-scroll') ||
     normalized.includes('/use-callback-ref/') ||
     normalized.includes('/use-sidecar/') ||
     normalized.includes('/aria-hidden/') ||
     normalized.includes('/detect-node-es/') ||
     normalized.includes('/get-nonce/') ||
-    normalized.includes('/tslib/') ||
-    normalized.includes('/lucide-react/') ||
-    normalized.includes('/@tanstack/')
+    normalized.includes('/tslib/')
+  ) {
+    return 'radix-select';
+  }
+  if (
+    normalized.includes('/react/') ||
+    normalized.includes('/react-dom/') ||
+    normalized.includes('/scheduler/') ||
+    normalized.includes('/@radix-ui/') ||
+    normalized.includes('/@floating-ui/') ||
+    normalized.includes('/lucide-react/')
   ) {
     return 'vendor';
   }

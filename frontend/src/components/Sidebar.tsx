@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowUpDown,
@@ -26,12 +26,12 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { Profile, SessionRecord, WorkspaceTab } from '../types/shell';
-import { connectedProfilePanes, type PaneSource } from '../lib/paneLayout';
+import type { Profile } from '../types/shell';
+import type { connectedProfilePanes, PaneSource } from '../lib/paneLayout';
 import { useClampedMenuPos } from '../lib/menuPosition';
 import { copyToClipboard } from '../lib/bridge';
-import { subscribeWindowDismiss } from '../lib/windowFocusGuard';
-import { formatHostDisplay, formatSSHCommand, parseQuickConnect } from '../lib/utils';
+import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
+import { formatHostDisplay, formatSSHCommand, parseQuickConnect, resolveHostDisplayName } from '../lib/utils';
 import { HostIcon } from './HostIcon';
 import { Checkbox } from './ui/Checkbox';
 import { Tooltip } from './ui/Tooltip';
@@ -40,6 +40,9 @@ type HostSortMode = 'default' | 'name-asc' | 'name-desc' | 'recent' | 'host';
 
 const GROUP_DRAG_MIME = 'application/x-shell-group';
 const COLLAPSED_GROUPS_KEY = 'shell.collapsedGroups';
+const EMPTY_GROUP_ORDER: string[] = [];
+const ZH_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+const HOST_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 const SORT_OPTIONS: { id: HostSortMode; label: string }[] = [
   { id: 'default', label: '默认顺序' },
@@ -83,9 +86,7 @@ interface SidebarProps {
   profiles: Profile[];
   groupOrder?: string[];
   onReorderGroups?: (next: string[]) => void;
-  sessions: Record<string, SessionRecord>;
-  tabs: WorkspaceTab[];
-  activeTabId: string | null;
+  livePanesByProfile: ReturnType<typeof connectedProfilePanes>;
   onDragPane: (event: React.DragEvent, source: PaneSource) => void;
   activeProfileId?: string;
   isDark?: boolean;
@@ -113,11 +114,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   open,
   onWidthTransitionEnd,
   profiles,
-  groupOrder = [],
+  groupOrder = EMPTY_GROUP_ORDER,
   onReorderGroups,
-  sessions,
-  tabs,
-  activeTabId,
+  livePanesByProfile: livePanes,
   onDragPane,
   activeProfileId,
   isDark = false,
@@ -223,21 +222,18 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     return () => window.removeEventListener('keydown', onKey, true);
   }, [confirmBatchDelete, deletingBatch]);
 
-  useEffect(() => {
-    if (!addMenuPos && !sortMenuPos && !groupMenuPos && !ctxMenu) return;
-    const dismissMenus = () => {
-      setAddMenuPos(null);
-      setSortMenuPos(null);
-      setGroupMenuPos(null);
-      setCtxMenu(null);
-    };
-    const offWindowDismiss = subscribeWindowDismiss(dismissMenus);
-    window.addEventListener('resize', dismissMenus);
-    return () => {
-      offWindowDismiss();
-      window.removeEventListener('resize', dismissMenus);
-    };
-  }, [addMenuPos, sortMenuPos, groupMenuPos, ctxMenu]);
+  const dismissMenus = useCallback(() => {
+    setAddMenuPos(null);
+    setSortMenuPos(null);
+    setGroupMenuPos(null);
+    setCtxMenu(null);
+  }, []);
+
+  useDismissibleLayer(
+    Boolean(addMenuPos || sortMenuPos || groupMenuPos || ctxMenu),
+    dismissMenus,
+    { closeOnEscape: false, closeOnOutsideClick: false },
+  );
 
   const changeSortMode = (next: HostSortMode) => {
     setSortMode(next);
@@ -248,8 +244,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       // ignore
     }
   };
-
-  const livePanes = useMemo(() => connectedProfilePanes(profiles, tabs, sessions, activeTabId), [profiles, tabs, sessions, activeTabId]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -276,7 +270,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       if (ia !== undefined && ib !== undefined) return ia - ib;
       if (ia !== undefined) return -1;
       if (ib !== undefined) return 1;
-      return a.localeCompare(b, 'zh-CN');
+      return ZH_COLLATOR.compare(a, b);
     });
 
   const sections = useMemo(() => {
@@ -286,16 +280,13 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       copy.sort((a, b) => {
         switch (sortMode) {
           case 'name-asc':
-            return a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' });
+            return ZH_COLLATOR.compare(a.name, b.name);
           case 'name-desc':
-            return b.name.localeCompare(a.name, 'zh-CN', { numeric: true, sensitivity: 'base' });
+            return ZH_COLLATOR.compare(b.name, a.name);
           case 'recent':
-            return (
-              (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0) ||
-              a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
-            );
+            return (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0) || ZH_COLLATOR.compare(a.name, b.name);
           case 'host':
-            return a.host.localeCompare(b.host, undefined, { numeric: true, sensitivity: 'base' });
+            return HOST_COLLATOR.compare(a.host, b.host);
           default:
             return 0;
         }
@@ -324,7 +315,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       if (ia !== undefined && ib !== undefined) return ia - ib;
       if (ia !== undefined) return -1;
       if (ib !== undefined) return 1;
-      return a[0].localeCompare(b[0], 'zh-CN');
+      return ZH_COLLATOR.compare(a[0], b[0]);
     });
     for (const [label, items] of sortedGroups) {
       list.push({ key: label, label, items: sortList(items) });
@@ -601,7 +592,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               setQuery('');
             }}
           >
-            <Terminal size={14} style={{ color: 'var(--accent-text)', flexShrink: 0 }} />
+            <span className="host-quick-badge" aria-hidden="true">
+              <Terminal size={14} strokeWidth={1.8} />
+            </span>
             <div className="host-meta">
               <div className="host-name">快速连接</div>
               <div className="host-sub mono">
@@ -700,7 +693,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 onClick={() => toggleGroup(sec.key)}
               >
                 <ChevronDown size={12} className={`group-chevron ${collapsed ? 'collapsed' : ''}`} />
-                <span>{sec.label}</span>
+                {sec.key === '__pinned__' && (
+                  <Pin size={10.5} strokeWidth={1.9} className="group-pin-icon" aria-hidden="true" />
+                )}
+                <span className="group-header-label">{sec.label}</span>
                 {canDragGroup && <GripVertical size={11} className="group-drag-grip" aria-hidden="true" />}
               </button>
 
@@ -710,12 +706,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                   const source = livePanes.get(p.id)?.source;
                   const isLive = !!source;
                   const checked = Boolean(selectedIds[p.id]);
-                  const displayName =
-                    p.name && (!hideHostIp || p.name !== p.host)
-                      ? p.name
-                      : hideHostIp
-                        ? p.user || 'SSH 主机'
-                        : formatHostDisplay(p.host, p.port);
+                  const displayName = resolveHostDisplayName(p, hideHostIp);
                   return (
                     <div
                       key={p.id}

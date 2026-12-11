@@ -426,8 +426,6 @@ export type SplitNode =
       second: SplitNode;
     };
 
-export type PaneNode = SplitNode;
-
 export interface WorkspaceTab {
   id: string;
   title: string;

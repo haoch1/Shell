@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { Check, Code2, Copy, CornerDownLeft, Pencil, Pin, Play, Plus, Search, Trash2, X } from 'lucide-react';
 import type { Snippet } from '../types/shell';
 import { copyToClipboard, errorMessage } from '../lib/bridge';
-import { applySnippetVars, extractSnippetVarSpecs, type SnippetVarSpec } from '../lib/utils';
+import { extractSnippetVarSpecs } from '../lib/utils';
+import { SnippetVarModal } from './SnippetVarModal';
 
 interface SnippetsDrawerProps {
   snippets: Snippet[];
@@ -36,9 +37,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
   const [deleteErr, setDeleteErr] = useState('');
   const [varPrompt, setVarPrompt] = useState<{
     snippet: Snippet;
-    vars: SnippetVarSpec[];
-    values: Record<string, string>;
-    execute: boolean;
+    mode: 'insert' | 'run';
   } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -51,7 +50,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!editing && !varPrompt && !confirmDelete) return;
+    if (!editing && !confirmDelete) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -61,8 +60,6 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
             setConfirmDelete(null);
             setDeleteErr('');
           }
-        } else if (varPrompt) {
-          setVarPrompt(null);
         } else if (editing && !saving) {
           setEditing(null);
           setSaveErr('');
@@ -71,7 +68,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [editing, varPrompt, confirmDelete, saving, deleting]);
+  }, [editing, confirmDelete, saving, deleting]);
 
   const categories = useMemo(() => {
     const set = new Set<string>(['全部']);
@@ -89,9 +86,7 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
   const triggerSnippet = (s: Snippet, execute: boolean) => {
     const vars = extractSnippetVarSpecs(s.command);
     if (vars.length > 0) {
-      const initial: Record<string, string> = {};
-      for (const spec of vars) initial[spec.name] = spec.defaultValue;
-      setVarPrompt({ snippet: s, vars, values: initial, execute });
+      setVarPrompt({ snippet: s, mode: execute ? 'run' : 'insert' });
       return;
     }
     onInsertCommand(s.command, execute);
@@ -222,8 +217,41 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
       <div className="drawer-body">
         <div className="card-list">
           {filtered.length === 0 ? (
-            <div className="snippets-empty" style={{ padding: '28px 12px', textAlign: 'center', color: 'var(--ink-tertiary)', fontSize: 12.5 }}>
-              {snippets.length === 0 ? '暂无命令片段' : '未找到匹配的命令片段'}
+            <div className="drawer-empty snippets-empty">
+              <span className="drawer-empty-icon" aria-hidden="true">
+                <Code2 size={17} strokeWidth={1.6} />
+              </span>
+              <span className="drawer-empty-title">
+                {snippets.length === 0 ? '暂无命令片段' : '未找到匹配的命令片段'}
+              </span>
+              {snippets.length === 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ marginTop: 4 }}
+                  onClick={() => {
+                    setSaveErr('');
+                    setEditing({ id: '', name: '', category: '通用', command: '', description: '', pinned: false });
+                  }}
+                >
+                  <Plus size={13} />
+                  新建命令片段
+                </button>
+              ) : (
+                (query || cat !== '全部') && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ marginTop: 4 }}
+                    onClick={() => {
+                      setQuery('');
+                      setCat('全部');
+                    }}
+                  >
+                    清空筛选
+                  </button>
+                )
+              )}
             </div>
           ) : (
             filtered.map((s) => (
@@ -296,10 +324,9 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                     </button>
                     <button
                       type="button"
-                      className="host-action-btn"
+                      className="host-action-btn danger"
                       title="删除"
                       aria-label={`删除片段 ${s.name}`}
-                      style={{ color: 'var(--red)' }}
                       onClick={() => {
                         setDeleteErr('');
                         setConfirmDelete(s);
@@ -408,67 +435,16 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
         document.body,
       )}
 
-      {varPrompt && createPortal(
-        <div className="modal-backdrop" onClick={() => setVarPrompt(null)}>
-          <form
-            className="modal-sheet"
-            role="dialog"
-            aria-modal="true"
-            style={{ maxWidth: 420 }}
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => {
-              e.preventDefault();
-              const resolved = applySnippetVars(varPrompt.snippet.command, varPrompt.values);
-              onInsertCommand(resolved, varPrompt.execute);
-              setVarPrompt(null);
-            }}
-          >
-            <div className="modal-header">
-              <h2>填写变量 · {varPrompt.snippet.name}</h2>
-              <button type="button" className="icon-btn" aria-label="关闭" onClick={() => setVarPrompt(null)}>
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              {varPrompt.vars.map((spec, idx) => (
-                <div key={spec.name} className="field-group">
-                  <label className="field-label mono">
-                    {`{{${spec.name}}}`}
-                    {spec.defaultValue ? (
-                      <span style={{ fontWeight: 400, color: 'var(--ink-tertiary)', marginLeft: 6 }}>
-                        默认：{spec.defaultValue}
-                      </span>
-                    ) : null}
-                  </label>
-                  <input
-                    className="input mono"
-                    autoFocus={idx === 0}
-                    required={!spec.defaultValue}
-                    placeholder={spec.defaultValue || undefined}
-                    value={varPrompt.values[spec.name] ?? ''}
-                    onChange={(e) =>
-                      setVarPrompt({
-                        ...varPrompt,
-                        values: { ...varPrompt.values, [spec.name]: e.target.value },
-                      })
-                    }
-                  />
-                </div>
-              ))}
-              <div className="code-block">{applySnippetVars(varPrompt.snippet.command, varPrompt.values)}</div>
-            </div>
-            <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setVarPrompt(null)}>
-                取消
-              </button>
-              <button type="submit" className="btn btn-primary">
-                {varPrompt.execute ? '执行命令' : '插入终端'}
-              </button>
-            </div>
-          </form>
-        </div>,
-        document.body,
-      )}
+      <SnippetVarModal
+        id="snippetVarDialog"
+        snippet={varPrompt?.snippet ?? null}
+        mode={varPrompt?.mode ?? 'insert'}
+        onClose={() => setVarPrompt(null)}
+        onConfirm={(resolved, mode) => {
+          onInsertCommand(resolved, mode === 'run');
+          setVarPrompt(null);
+        }}
+      />
 
       {confirmDelete && createPortal(
         <div

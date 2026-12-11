@@ -18,7 +18,7 @@ func ExportHostFile(dest string, ids []string, format string) (int, []string, er
 	settings := DefaultSettings()
 	var secrets map[string]string
 	includeSecrets := format == "csv"
-	if err := withStore(func(dir string) error {
+	if err := withStoreRead(func(dir string) error {
 		var err error
 		profiles, err = readProfiles(dir)
 		if err != nil {
@@ -64,10 +64,6 @@ func ExportHostFile(dest string, ids []string, format string) (int, []string, er
 		return 0, nil, err
 	}
 	return count, warnings, nil
-}
-
-func renderHostExport(all []Profile, ids []string, format string) ([]byte, int, []string, error) {
-	return renderHostExportWithSecrets(all, ids, format, nil)
 }
 
 func renderHostExportWithSecrets(all []Profile, ids []string, format string, secrets map[string]string) ([]byte, int, []string, error) {
@@ -128,14 +124,17 @@ func sshAliasBase(p Profile) string {
 func sshAliases(all []Profile) map[string]string {
 	sorted := append([]Profile(nil), all...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	bases := make([]string, len(sorted))
 	reserved := make(map[string]bool, len(all))
-	for _, p := range sorted {
-		reserved[sshAliasBase(p)] = true
-	}
-	counts := make(map[string]int)
-	aliases := make(map[string]string, len(all))
-	for _, p := range sorted {
+	for i, p := range sorted {
 		base := sshAliasBase(p)
+		bases[i] = base
+		reserved[base] = true
+	}
+	counts := make(map[string]int, len(all))
+	aliases := make(map[string]string, len(all))
+	for i, p := range sorted {
+		base := bases[i]
 		counts[base]++
 		alias := base
 		if counts[base] > 1 {

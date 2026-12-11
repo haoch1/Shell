@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"github.com/Microsoft/go-winio"
+	"github.com/haoch1/Shell/internal/winfs"
 	"golang.org/x/sys/windows"
 )
 
 const pipePrefix = "\\\\.\\pipe\\Shell-MCP-"
 
 func listenDesktopPipe() (net.Listener, string, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	sddl, err := winfs.CurrentUserPipeSDDL()
 	if err != nil {
 		return nil, "", err
 	}
@@ -26,9 +27,8 @@ func listenDesktopPipe() (net.Listener, string, error) {
 	}
 	id := hex.EncodeToString(nonce[:])
 	// Only the desktop account can open the pipe. go-winio also sets FILE_PIPE_REJECT_REMOTE_CLIENTS.
-	sid := user.User.Sid.String()
 	ln, err := winio.ListenPipe(pipePrefix+id, &winio.PipeConfig{
-		SecurityDescriptor: "O:" + sid + "D:P(D;;GA;;;NU)(A;;GA;;;" + sid + ")",
+		SecurityDescriptor: sddl,
 		InputBufferSize:    32 << 10,
 		OutputBufferSize:   32 << 10,
 	})
@@ -46,7 +46,7 @@ func (e Endpoint) dial(ctx context.Context, network, address string) (net.Conn, 
 	if len(e.PipeID) != 32 || e.PID <= 0 {
 		return nil, errors.New("Shell MCP 管道信息无效")
 	}
-	if _, err := hex.DecodeString(e.PipeID); err != nil {
+	if !isHex32(e.PipeID) {
 		return nil, errors.New("Shell MCP 管道标识无效")
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -72,6 +72,19 @@ func (e Endpoint) dial(ctx context.Context, network, address string) (net.Conn, 
 	return nil, errors.New("Shell MCP 管道身份验证失败")
 }
 
+func isHex32(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func hasDesktopOwner(handle windows.Handle) bool {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
@@ -81,6 +94,6 @@ func hasDesktopOwner(handle windows.Handle) bool {
 	if err != nil || owner == nil {
 		return false
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	return err == nil && owner.Equals(user.User.Sid)
+	curSID, err := winfs.CurrentUserSID()
+	return err == nil && owner.Equals(curSID)
 }

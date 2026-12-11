@@ -69,11 +69,10 @@ else
   fi
   netstat -ibn 2>/dev/null | awk "NR>1&&\$1!~/^lo/&&\$3~/^<Link#/{if(NF>=11&&\$11~/^[0-9]+$/){rx+=\$8;tx+=\$11}else if(NF>=10){rx+=\$7;tx+=\$10}} END{if(rx>0||tx>0)printf \"N:%.0f %.0f\n\",rx,tx}"
 fi
-df -Pk / 2>/dev/null | awk "NR==2{print \"D:\"\$2,\$3,\$5}"
+df -Pk / 2>/dev/null | { read _; read _ d1 d2 _ d4 _; [ -n "$d1" ] && echo "D:$d1 $d2 $d4"; }
 `
 
-// telemetryFullScript runs once on the first sample (zero sleep!).
-const telemetryFullScript = `sh -c '
+const telemetryFullBody = `
 echo "H:$(hostname 2>/dev/null || uname -n)"
 echo "K:$(uname -sr 2>/dev/null)"
 if [ -r /etc/os-release ]; then
@@ -83,10 +82,83 @@ elif command -v sw_vers >/dev/null 2>&1; then
 else
   echo "O:$(uname -sr 2>/dev/null || uname -s 2>/dev/null)"
 fi
-echo "C:$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"` + telemetryDynamicBody + `'`
+echo "C:$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"` + telemetryDynamicBody
+
+// telemetryFullScript runs once on the first sample (zero sleep!).
+const telemetryFullScript = `sh -c '` + telemetryFullBody + `'`
 
 // telemetryFastScript runs on subsequent ticks: zero sleep, no hostname/uname/os-release forks.
 const telemetryFastScript = `sh -c '` + telemetryDynamicBody + `'`
+
+// execTelemetry runs a telemetry probe preferring the persistent `sh -s` worker (passing raw POSIX
+// body directly without spawning an extra `sh -c` child) and ensures a 4s poll timeout never
+// cancels shared SSH transport channel setup.
+func (s *Session) execTelemetry(parentCtx, runCtx context.Context, body, oneShotScript string, maxBytes int64) (string, error) {
+	if s.closed.Load() {
+		return "", context.Canceled
+	}
+	if !s.noPersistentExec.Load() {
+		s.waitWarmInFlight(runCtx)
+		if err := runCtx.Err(); err != nil {
+			return "", err
+		}
+		if s.closed.Load() {
+			return "", context.Canceled
+		}
+	}
+	if !s.noPersistentExec.Load() && s.execWorkerMu.TryLock() {
+		defer s.execWorkerMu.Unlock()
+		if s.execWorker == nil || s.execWorker.isClosed() {
+			setupCtx := s.sessionCtx
+			if setupCtx == nil {
+				setupCtx = parentCtx
+			}
+			w, err := startExecWorker(setupCtx, s.client)
+			if err != nil {
+				if !s.closed.Load() && setupCtx.Err() == nil {
+					s.noPersistentExec.Store(true)
+				}
+				if runCtx.Err() != nil {
+					return "", runCtx.Err()
+				}
+				res, oneErr := s.execOneShotWithSetupCtx(setupCtx, runCtx, oneShotScript, maxBytes)
+				return res.Stdout, oneErr
+			}
+			if s.closed.Load() {
+				w.close()
+				return "", context.Canceled
+			}
+			s.execWorker = w
+		}
+		res, dispatched, err := s.execWorker.run(runCtx, body, maxBytes)
+		if err == nil {
+			if res.ExitCode != 0 {
+				return res.Stdout, &ExitStatusError{Code: res.ExitCode, Stderr: res.Stderr}
+			}
+			return res.Stdout, nil
+		}
+		s.execWorker.close()
+		s.execWorker = nil
+		if !dispatched && runCtx.Err() == nil && !s.closed.Load() {
+			setupCtx := s.sessionCtx
+			if setupCtx == nil {
+				setupCtx = parentCtx
+			}
+			oneRes, oneErr := s.execOneShotWithSetupCtx(setupCtx, runCtx, oneShotScript, maxBytes)
+			return oneRes.Stdout, oneErr
+		}
+		return res.Stdout, err
+	}
+	setupCtx := s.sessionCtx
+	if setupCtx == nil {
+		setupCtx = parentCtx
+	}
+	res, err := s.execOneShotWithSetupCtx(setupCtx, runCtx, oneShotScript, maxBytes)
+	if err == nil && res.ExitCode != 0 {
+		return res.Stdout, &ExitStatusError{Code: res.ExitCode, Stderr: res.Stderr}
+	}
+	return res.Stdout, err
+}
 
 // FetchStats samples live Linux/POSIX telemetry with zero remote sleep and static metadata caching.
 func (s *Session) FetchStats(ctx context.Context) (ServerStats, error) {
@@ -94,15 +166,17 @@ func (s *Session) FetchStats(ctx context.Context) (ServerStats, error) {
 	hasStatic := s.staticHost != "" || s.staticOS != ""
 	s.statsMu.Unlock()
 
+	body := telemetryFullBody
 	script := telemetryFullScript
 	if hasStatic {
+		body = telemetryDynamicBody
 		script = telemetryFastScript
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	t0 := time.Now()
-	out, err := s.Exec(execCtx, script, 16<<10)
+	out, err := s.execTelemetry(ctx, execCtx, body, script, 16<<10)
 	rtt := time.Since(t0).Milliseconds()
 	if err != nil && strings.TrimSpace(out) == "" {
 		return ServerStats{}, err
@@ -171,11 +245,6 @@ func calcCPUPercent(a, b [7]float64) float64 {
 		pct = 100
 	}
 	return math.Round(pct*10) / 10
-}
-
-func parseTelemetry(raw string) ServerStats {
-	st, _, _ := parseTelemetryWithCPU(raw)
-	return st
 }
 
 func parseTelemetryWithCPU(raw string) (ServerStats, [7]float64, bool) {

@@ -216,14 +216,14 @@ func shouldBypassProxy(host, bypassList string) bool {
 	if host == "localhost" {
 		return true
 	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.IsLoopback() {
+	ip, ipErr := netip.ParseAddr(host)
+	isIP := ipErr == nil
+	if isIP && ip.IsLoopback() {
 		return true
 	}
 	if strings.TrimSpace(bypassList) == "" {
 		return false
 	}
-	ip, ipErr := netip.ParseAddr(host)
-	isIP := ipErr == nil
 	tokens := strings.FieldsFunc(bypassList, func(r rune) bool { return r == ';' || r == ',' || r == ' ' })
 	for _, rawRule := range tokens {
 		rule := strings.ToLower(strings.TrimSpace(rawRule))

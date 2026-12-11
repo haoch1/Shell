@@ -9,22 +9,22 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/haoch1/Shell/internal/winfs"
 	"golang.org/x/sys/windows"
 )
 
-var settingsLock sync.Mutex
+var (
+	settingsLock    sync.RWMutex
+	ensuredStoreDir atomic.Pointer[string]
+)
 
-func withStore(op func(string) error) error {
-	settingsLock.Lock()
-	defer settingsLock.Unlock()
-
-	dir, err := DataDir()
-	if err != nil {
-		return err
+func ensureStoreDirs(dir string) error {
+	if p := ensuredStoreDir.Load(); p != nil && *p == dir {
+		return nil
 	}
 	for _, sub := range []string{
 		dir,
@@ -36,14 +36,54 @@ func withStore(op func(string) error) error {
 			return err
 		}
 	}
-	f, err := os.OpenFile(runtimePath(dir, "store.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	d := dir
+	ensuredStoreDir.Store(&d)
+	return nil
+}
+
+func withStore(op func(string) error) error {
+	return withStoreMode(true, op)
+}
+
+func withStoreRead(op func(string) error) error {
+	return withStoreMode(false, op)
+}
+
+func withStoreMode(exclusive bool, op func(string) error) error {
+	if exclusive {
+		settingsLock.Lock()
+		defer settingsLock.Unlock()
+	} else {
+		settingsLock.RLock()
+		defer settingsLock.RUnlock()
+	}
+
+	dir, err := DataDir()
+	if err != nil {
+		return err
+	}
+	if err := ensureStoreDirs(dir); err != nil {
+		return err
+	}
+	lockPath := runtimePath(dir, "store.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if errors.Is(err, os.ErrNotExist) {
+		ensuredStoreDir.Store(nil)
+		if err = ensureStoreDirs(dir); err == nil {
+			f, err = os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+		}
+	}
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	handle := windows.Handle(f.Fd())
 	var offset windows.Overlapped
-	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset); err != nil {
+	var flags uint32
+	if exclusive {
+		flags = windows.LOCKFILE_EXCLUSIVE_LOCK
+	}
+	if err := windows.LockFileEx(handle, flags, 0, 1, 0, &offset); err != nil {
 		return err
 	}
 	defer windows.UnlockFileEx(handle, 0, 1, 0, &offset)
@@ -71,45 +111,7 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 }
 
 func writeAtomic(path string, data []byte) error {
-	if err := ensureParentDir(path); err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".shell-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp.Name()) // After a successful replacement the temporary name no longer exists.
-	_, writeErr := temp.Write(data)
-	if writeErr == nil {
-		writeErr = temp.Sync()
-	}
-	closeErr := temp.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	from, err := windows.UTF16PtrFromString(temp.Name())
-	if err != nil {
-		return err
-	}
-	to, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
-	var moveErr error
-	for attempt := 0; attempt < 6; attempt++ {
-		moveErr = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
-		if moveErr == nil {
-			return nil
-		}
-		if !errors.Is(moveErr, windows.ERROR_ACCESS_DENIED) && !errors.Is(moveErr, windows.ERROR_SHARING_VIOLATION) {
-			return moveErr
-		}
-		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
-	}
-	return moveErr
+	return winfs.WriteAtomic(path, data)
 }
 
 type storeReplacement struct {

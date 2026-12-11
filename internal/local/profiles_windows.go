@@ -1,7 +1,6 @@
 package local
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -277,7 +276,7 @@ func readProfiles(dir string) ([]Profile, error) {
 		return nil, err
 	}
 	var list []Profile
-	if !json.Valid(data) || json.NewDecoder(bytes.NewReader(data)).Decode(&list) != nil || list == nil {
+	if json.Unmarshal(data, &list) != nil || list == nil {
 		return nil, errors.New("连接配置文件格式无效，原文件已保留")
 	}
 	ids := make(map[string]bool, len(list))
@@ -315,7 +314,7 @@ func marshalProfiles(profiles []Profile) ([]byte, error) {
 
 func Profiles() ([]Profile, error) {
 	var list []Profile
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		var err error
 		list, err = readProfiles(dir)
 		return err
@@ -326,7 +325,7 @@ func Profiles() ([]Profile, error) {
 func GetProfile(id string) (Profile, bool, error) {
 	var found Profile
 	var ok bool
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		list, err := readProfiles(dir)
 		if err != nil {
 			return err
@@ -388,6 +387,98 @@ func SaveProfile(p Profile) (Profile, error) {
 		return Profile{}, err
 	}
 	return p, nil
+}
+
+// SaveProfileWithSecret atomically saves a profile and updates its bound credential under a single store lock.
+func SaveProfileWithSecret(p Profile, secret string, remember, keepExisting bool) (saved Profile, hasSecret bool, hasProxySecret bool, err error) {
+	p, err = normalize(p)
+	if err != nil {
+		return Profile{}, false, false, err
+	}
+	err = withStore(func(dir string) error {
+		list, err := readProfiles(dir)
+		if err != nil {
+			return err
+		}
+		vault, err := readCredentialVault(dir)
+		if err != nil {
+			return err
+		}
+		vaultDirty := false
+		carriedSecret := secret
+
+		if p.ID == "" {
+			id, err := newID()
+			if err != nil {
+				return err
+			}
+			p.ID = id
+			list = append(list, p)
+		} else {
+			idx := -1
+			for i := range list {
+				if list[i].ID == p.ID {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
+				return errors.New("连接资料已被删除，请刷新列表")
+			}
+			old := list[idx]
+			if carriedSecret == "" && keepExisting && remember && (p.Auth == "password" || p.Auth == "key") {
+				if item, ok := vault[p.ID]; ok && item.For == identityKey(old) {
+					carriedSecret = item.Secret
+				}
+			}
+			if p.ProxyType == "socks5" || p.ProxyType == "http" {
+				if item, ok := vault[proxySecretKey(p.ID)]; ok && item.Secret != "" {
+					p.HasProxyPassword = true
+					hasProxySecret = true
+				}
+			} else if old.ProxyType == "socks5" || old.ProxyType == "http" {
+				pKey := proxySecretKey(p.ID)
+				if _, ok := vault[pKey]; ok {
+					delete(vault, pKey)
+					vaultDirty = true
+				}
+			}
+			if p.LastUsedAt == 0 {
+				p.LastUsedAt = old.LastUsedAt
+			}
+			list[idx] = p
+		}
+
+		if remember && (p.Auth == "password" || p.Auth == "key") && carriedSecret != "" {
+			if len(carriedSecret) > 8192 {
+				return errors.New("所选连接无法保存此凭据")
+			}
+			nextCred := credential{For: identityKey(p), Secret: carriedSecret}
+			if cur, ok := vault[p.ID]; !ok || cur != nextCred {
+				vault[p.ID] = nextCred
+				vaultDirty = true
+			}
+			hasSecret = true
+		} else if _, ok := vault[p.ID]; ok {
+			delete(vault, p.ID)
+			vaultDirty = true
+		}
+
+		if err := writeProfiles(dir, list); err != nil {
+			return err
+		}
+		if vaultDirty {
+			if err := writeCredentialVault(dir, vault); err != nil {
+				return err
+			}
+		}
+		saved = p
+		return nil
+	})
+	if err != nil {
+		return Profile{}, false, false, err
+	}
+	return saved, hasSecret, hasProxySecret, nil
 }
 
 // TouchProfile updates the last-connected timestamp of a profile.

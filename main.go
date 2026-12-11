@@ -89,8 +89,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	st, err := local.LoadSettings()
-	if err != nil {
+	st, loadErr := local.LoadSettings()
+	if loadErr != nil {
 		st = local.DefaultSettings()
 	}
 	startState := options.Normal
@@ -104,6 +104,9 @@ func main() {
 	}
 
 	app := newApp()
+	if loadErr == nil {
+		app.seedSettingsCache(st)
+	}
 	app.singleInstance = instanceLock
 	err = wails.Run(&options.App{
 		Title:            "Shell",

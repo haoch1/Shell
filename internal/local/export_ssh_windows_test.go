@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+func renderHostExport(all []Profile, ids []string, format string) ([]byte, int, []string, error) {
+	return renderHostExportWithSecrets(all, ids, format, nil)
+}
+
 func sshExportFixtures() []Profile {
 	return []Profile{
 		{ID: "c", Name: "生产机", Host: "app.example.test", Port: 2222, User: "deploy", Auth: "key",

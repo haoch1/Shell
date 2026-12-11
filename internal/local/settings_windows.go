@@ -185,7 +185,7 @@ func normalizeSettings(s AppSettings) AppSettings {
 
 func LoadSettings() (AppSettings, error) {
 	result := DefaultSettings()
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		return readSettings(dir, &result)
 	})
 	return result, err

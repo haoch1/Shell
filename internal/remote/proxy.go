@@ -126,7 +126,16 @@ type bufferedTunnel struct {
 	reader *bufio.Reader
 }
 
-func (c *bufferedTunnel) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *bufferedTunnel) Read(p []byte) (int, error) {
+	if c.reader == nil {
+		return c.Conn.Read(p)
+	}
+	n, err := c.reader.Read(p)
+	if c.reader.Buffered() == 0 {
+		c.reader = nil
+	}
+	return n, err
+}
 
 func readConnectResponse(conn net.Conn) (net.Conn, error) {
 	reader := bufio.NewReader(conn)

@@ -3,7 +3,6 @@
 package localpty
 
 import (
-	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -11,16 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
-	"unicode/utf8"
 	"unsafe"
 
+	"github.com/haoch1/Shell/internal/termbuf"
 	"golang.org/x/sys/windows"
 )
 
@@ -45,11 +43,6 @@ const (
 	readerDrainLimit     = 2 * time.Second
 )
 
-var (
-	localAnsiEscapeRe = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
-	localAltScreenRe  = regexp.MustCompile(`\x1b\[\?(?:[0-9;]*;)?(?:1049|1047|47)(?:;[0-9;]*)?([hl])`)
-)
-
 // Options configures a native Windows ConPTY session.
 type Options struct {
 	Command  string
@@ -69,8 +62,6 @@ type Session struct {
 	hpcMu     sync.Mutex // guards hPC (ResizePseudoConsole / ClosePseudoConsole)
 	writeMu   sync.Mutex // guards inWrite
 	outMu     sync.Mutex // guards outRead (CloseHandle vs CancelIoEx)
-	ringMu    sync.Mutex // guards ringBuf, ringPos, ringFull, inAltScreen
-	subMu     sync.Mutex // guards subs
 	ptyExecMu sync.Mutex // serializes live PTY command injection
 
 	hPC     windows.Handle
@@ -81,13 +72,7 @@ type Session struct {
 	pid     uint32
 	closed  bool
 
-	ringBuf     []byte
-	ringPos     int
-	ringFull    bool
-	inAltScreen bool
-
-	subs      map[uint64]chan []byte
-	nextSubID uint64
+	ring *termbuf.Ring
 
 	closeOnce  sync.Once
 	exitOnce   sync.Once
@@ -321,7 +306,7 @@ func Start(opts Options) (*Session, error) {
 		}
 	}()
 
-	if err := windows.CreatePipe(&ptyOutRead, &ptyOutWrite, nil, 0); err != nil {
+	if err := windows.CreatePipe(&ptyOutRead, &ptyOutWrite, nil, readBufSize); err != nil {
 		return nil, fmt.Errorf("创建终端输出管道失败：%w", err)
 	}
 	closeOutRead := true
@@ -472,6 +457,7 @@ func Start(opts Options) (*Session, error) {
 		inWrite:    ptyInWrite,
 		outRead:    ptyOutRead,
 		pid:        pi.ProcessId,
+		ring:       termbuf.NewRing(localRingBufferLimit),
 		readerDone: make(chan struct{}),
 		done:       make(chan struct{}),
 		onOutput:   opts.OnOutput,
@@ -497,153 +483,21 @@ func (s *Session) Done() <-chan struct{} {
 	return s.done
 }
 
-func (s *Session) appendRing(b []byte) {
-	if len(b) == 0 {
-		return
-	}
-	s.ringMu.Lock()
-	if s.ringBuf == nil {
-		s.ringBuf = make([]byte, localRingBufferLimit)
-	}
-	if len(b) >= localRingBufferLimit {
-		copy(s.ringBuf, b[len(b)-localRingBufferLimit:])
-		s.ringPos = 0
-		s.ringFull = true
-		s.updateAltScreenLocked(len(b))
-		s.ringMu.Unlock()
-		s.broadcastOutput(b)
-		return
-	}
-	n := copy(s.ringBuf[s.ringPos:], b)
-	if n < len(b) {
-		copy(s.ringBuf, b[n:])
-		s.ringPos = len(b) - n
-		s.ringFull = true
-		s.updateAltScreenLocked(len(b))
-		s.ringMu.Unlock()
-		s.broadcastOutput(b)
-		return
-	}
-	s.ringPos += n
-	if s.ringPos == localRingBufferLimit {
-		s.ringPos = 0
-		s.ringFull = true
-	}
-	s.updateAltScreenLocked(len(b))
-	s.ringMu.Unlock()
-	s.broadcastOutput(b)
-}
-
-func (s *Session) updateAltScreenLocked(added int) {
-	total := s.ringPos
-	if s.ringFull {
-		total = localRingBufferLimit
-	}
-	win := added + 32
-	if win > total {
-		win = total
-	}
-	if win <= 0 {
-		return
-	}
-	tail := make([]byte, win)
-	start := s.ringPos - win
-	if start >= 0 {
-		copy(tail, s.ringBuf[start:s.ringPos])
-	} else {
-		n := copy(tail, s.ringBuf[localRingBufferLimit+start:])
-		copy(tail[n:], s.ringBuf[:s.ringPos])
-	}
-	if bytes.IndexByte(tail, 0x1b) < 0 {
-		return
-	}
-	if matches := localAltScreenRe.FindAllSubmatch(tail, -1); len(matches) > 0 {
-		last := matches[len(matches)-1][1]
-		s.inAltScreen = len(last) == 1 && last[0] == 'h'
-	}
-}
-
 func (s *Session) isInAltScreen() bool {
-	s.ringMu.Lock()
-	defer s.ringMu.Unlock()
-	return s.inAltScreen
-}
-
-func (s *Session) broadcastOutput(b []byte) {
-	if len(b) == 0 {
-		return
-	}
-	s.subMu.Lock()
-	if len(s.subs) == 0 {
-		s.subMu.Unlock()
-		return
-	}
-	for _, ch := range s.subs {
-		cp := append([]byte(nil), b...)
-		select {
-		case ch <- cp:
-		default:
-		}
-	}
-	s.subMu.Unlock()
+	return s.ring != nil && s.ring.InAltScreen()
 }
 
 // SubscribeOutput registers a non-blocking subscriber for live raw ConPTY output bytes.
 func (s *Session) SubscribeOutput() (<-chan []byte, func()) {
-	ch := make(chan []byte, 256)
-	s.subMu.Lock()
-	if s.subs == nil {
-		s.subs = make(map[uint64]chan []byte)
-	}
-	s.nextSubID++
-	id := s.nextSubID
-	s.subs[id] = ch
-	s.subMu.Unlock()
-	return ch, func() {
-		s.subMu.Lock()
-		delete(s.subs, id)
-		s.subMu.Unlock()
-	}
-}
-
-func (s *Session) snapshotRingLocked() []byte {
-	if s.ringFull {
-		raw := make([]byte, localRingBufferLimit)
-		n := copy(raw, s.ringBuf[s.ringPos:])
-		copy(raw[n:], s.ringBuf[:s.ringPos])
-		return raw
-	}
-	if s.ringPos > 0 {
-		raw := make([]byte, s.ringPos)
-		copy(raw, s.ringBuf[:s.ringPos])
-		return raw
-	}
-	return nil
+	return s.ring.Subscribe()
 }
 
 // RecentOutput returns the last `lines` lines of cleaned terminal output from the local PTY ring buffer.
 func (s *Session) RecentOutput(lines int) string {
-	if s == nil {
+	if s == nil || s.ring == nil {
 		return ""
 	}
-	if lines <= 0 || lines > 500 {
-		lines = 120
-	}
-	s.ringMu.Lock()
-	raw := s.snapshotRingLocked()
-	s.ringMu.Unlock()
-
-	for len(raw) > 0 && !utf8.RuneStart(raw[0]) {
-		raw = raw[1:]
-	}
-	clean := localAnsiEscapeRe.ReplaceAllString(string(raw), "")
-	clean = strings.ReplaceAll(clean, "\r\n", "\n")
-	clean = strings.ReplaceAll(clean, "\r", "")
-	parts := strings.Split(clean, "\n")
-	if len(parts) > lines {
-		parts = parts[len(parts)-lines:]
-	}
-	return strings.TrimSpace(strings.Join(parts, "\n"))
+	return s.ring.RecentOutput(lines)
 }
 
 func (s *Session) readLoop() {
@@ -671,11 +525,9 @@ func (s *Session) readLoop() {
 		var n uint32
 		err := windows.ReadFile(outRead, buf, &n, nil)
 		if n > 0 {
-			s.appendRing(buf[:n])
+			s.ring.Append(buf[:n])
 			if s.onOutput != nil {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				s.onOutput(chunk)
+				s.onOutput(termbuf.CopyChunk(buf[:n]))
 			}
 		}
 		if err != nil || n == 0 {
@@ -835,14 +687,16 @@ func (s *Session) Close() error {
 		s.closed = true
 		job := s.job
 		s.job = 0
-		proc := s.process
+		// Terminate process while holding s.mu when no Job Object is active so
+		// waitLoop cannot close and recycle the process handle concurrently.
+		if job == 0 && s.process != 0 {
+			_ = windows.TerminateProcess(s.process, 1)
+		}
 		s.mu.Unlock()
 
 		// 1. Kill the entire process tree first via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
 		if job != 0 {
 			_ = windows.CloseHandle(job)
-		} else if proc != 0 {
-			_ = windows.TerminateProcess(proc, 1)
 		}
 
 		// 2. Close ConPTY so conhost closes both ends of the pipes (unblocking ReadFile & WriteFile).

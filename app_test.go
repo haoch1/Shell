@@ -51,7 +51,9 @@ func TestPreferencesKeepConcurrentTrayAndWindowChanges(t *testing.T) {
 		_, err := app.UpdatePreferences(map[string]any{"fontSize": 17, "windowWidth": 880})
 		finished <- err
 	}()
-	app.ToggleCloseToTray()
+	if _, err := app.UpdatePreferences(map[string]any{"closeToTray": false}); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := <-finished; err != nil {
 			t.Fatal(err)
@@ -346,7 +348,7 @@ func TestAppJumpPoolReuseLiveSessionAndIdleEviction(t *testing.T) {
 
 	app := newApp()
 	app.jumpIdleTimeout = 80 * time.Millisecond
-	defer app.DisconnectAllSessions()
+	defer app.disconnectAllSessions()
 
 	bProf, err := app.SaveProfileWithSecret(local.Profile{
 		Name: "HK-Bastion", Host: "127.0.0.1", Port: bastion.addr.Port, User: "test", Auth: "password",

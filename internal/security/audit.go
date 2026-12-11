@@ -1,7 +1,6 @@
 package security
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
@@ -45,16 +44,28 @@ const (
 	maxAuditEntries = 1500
 )
 
-var auditMu sync.Mutex
+var (
+	auditMu         sync.Mutex
+	ensuredAuditDir string
+)
 
 func auditFilePath() (string, error) {
+	auditMu.Lock()
+	defer auditMu.Unlock()
+	return auditFilePathLocked(true)
+}
+
+func auditFilePathLocked(ensureDir bool) (string, error) {
 	root, err := os.UserCacheDir()
 	if err != nil {
 		return "", err
 	}
 	dir := filepath.Join(root, "Shell", "logs")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
+	if ensureDir && ensuredAuditDir != dir {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return "", err
+		}
+		ensuredAuditDir = dir
 	}
 	return filepath.Join(dir, "audit.jsonl"), nil
 }
@@ -96,15 +107,27 @@ func AppendAudit(e AuditEntry) error {
 	auditMu.Lock()
 	defer auditMu.Unlock()
 
-	p, err := auditFilePath()
+	p, err := auditFilePathLocked(true)
 	if err != nil {
 		return err
 	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if errors.Is(err, os.ErrNotExist) {
+		ensuredAuditDir = ""
+		if p, err = auditFilePathLocked(true); err == nil {
+			f, err = os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+		}
+	}
 	if err != nil {
 		return err
 	}
 	_, wErr := f.Write(line)
+	var fileSize int64
+	if wErr == nil {
+		if info, statErr := f.Stat(); statErr == nil {
+			fileSize = info.Size()
+		}
+	}
 	cErr := f.Close()
 	if wErr != nil {
 		return wErr
@@ -114,7 +137,7 @@ func AppendAudit(e AuditEntry) error {
 	}
 
 	// Compact if file grew past limit
-	if info, err := os.Stat(p); err == nil && info.Size() > maxAuditBytes {
+	if fileSize > maxAuditBytes {
 		compactAuditLocked(p)
 	}
 	return nil
@@ -158,7 +181,7 @@ func ListAudit(limit int) ([]AuditEntry, error) {
 	auditMu.Lock()
 	defer auditMu.Unlock()
 
-	p, err := auditFilePath()
+	p, err := auditFilePathLocked(false)
 	if err != nil {
 		return nil, err
 	}
@@ -170,29 +193,22 @@ func ListAudit(limit int) ([]AuditEntry, error) {
 		return nil, err
 	}
 
-	var all []AuditEntry
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 0, 16<<10), 256<<10)
-	for scanner.Scan() {
-		raw := bytes.TrimSpace(scanner.Bytes())
-		if len(raw) == 0 {
-			continue
+	// Scan lines backward so we only JSON-unmarshal at most `limit` newest entries.
+	all := make([]AuditEntry, 0, min(limit, 64))
+	end := len(data)
+	for end > 0 && len(all) < limit {
+		idx := bytes.LastIndexByte(data[:end], '\n')
+		raw := bytes.TrimSpace(data[idx+1 : end])
+		if len(raw) > 0 {
+			var e AuditEntry
+			if json.Unmarshal(raw, &e) == nil {
+				all = append(all, e)
+			}
 		}
-		var e AuditEntry
-		if json.Unmarshal(raw, &e) == nil {
-			all = append(all, e)
+		if idx < 0 {
+			break
 		}
-	}
-	// Reverse to newest-first and cap to limit
-	n := len(all)
-	if n > limit {
-		all = all[n-limit:]
-	}
-	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
-		all[i], all[j] = all[j], all[i]
-	}
-	if all == nil {
-		all = []AuditEntry{}
+		end = idx
 	}
 	return all, nil
 }
@@ -201,7 +217,7 @@ func ListAudit(limit int) ([]AuditEntry, error) {
 func ClearAudit() error {
 	auditMu.Lock()
 	defer auditMu.Unlock()
-	p, err := auditFilePath()
+	p, err := auditFilePathLocked(false)
 	if err != nil {
 		return err
 	}

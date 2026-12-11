@@ -588,13 +588,16 @@ func parseZipArchive(zipPath string) (ImportPreviewResult, error) {
 			}
 			continue
 		}
-		if ext == ".ini" && strings.Contains(decodeTextAuto(data), `S:"Hostname"=`) {
-			hosts := parseSecureCRTINI(filepath.Base(f.Name), decodeTextAuto(data), folder)
-			if len(hosts) > 0 {
-				formats["SecureCRT 导出包"] = true
-				out.Hosts = append(out.Hosts, hosts...)
+		if ext == ".ini" {
+			decoded := decodeTextAuto(data)
+			if strings.Contains(decoded, `S:"Hostname"=`) {
+				hosts := parseSecureCRTINI(filepath.Base(f.Name), decoded, folder)
+				if len(hosts) > 0 {
+					formats["SecureCRT 导出包"] = true
+					out.Hosts = append(out.Hosts, hosts...)
+				}
+				continue
 			}
-			continue
 		}
 		if sub, err := ParseImportBytes(filepath.Base(f.Name), data); err == nil && len(sub.Hosts) > 0 {
 			for i := range sub.Hosts {
@@ -936,9 +939,8 @@ func parseSecureCRTXML(text string) []ImportedHost {
 	var out []ImportedHost
 	dec := xml.NewDecoder(strings.NewReader(text))
 	type node struct {
-		name  string
-		isKey bool
-		vals  map[string]string
+		name string
+		vals map[string]string
 	}
 	var stack []*node
 	for {
@@ -955,7 +957,7 @@ func parseSecureCRTXML(text string) []ImportedHost {
 				}
 			}
 			if t.Name.Local == "key" {
-				stack = append(stack, &node{name: nameAttr, isKey: true, vals: map[string]string{}})
+				stack = append(stack, &node{name: nameAttr, vals: map[string]string{}})
 			} else if len(stack) > 0 && (t.Name.Local == "string" || t.Name.Local == "dword") {
 				var content string
 				_ = dec.DecodeElement(&content, &t)
@@ -1688,14 +1690,7 @@ func sshConfigHostsToImported(entries []SSHConfigHost) []ImportedHost {
 }
 
 func parseOpenSSHConfigText(text string) []ImportedHost {
-	tmp, err := os.CreateTemp("", "shell-sshcfg-*")
-	if err != nil {
-		return nil
-	}
-	defer os.Remove(tmp.Name())
-	_, _ = tmp.WriteString(text)
-	tmp.Close()
-	entries, err := ParseSSHConfig(tmp.Name())
+	entries, err := parseSSHConfig(strings.NewReader(text), "")
 	if err != nil {
 		return nil
 	}

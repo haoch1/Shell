@@ -135,7 +135,17 @@ var (
 		"sh": true, "bash": true, "zsh": true, "dash": true, "ash": true, "eval": true, "exec": true,
 		"python": true, "python3": true, "perl": true, "ruby": true, "node": true, "php": true,
 	}
+
+	anyHardDangerRe *regexp.Regexp
 )
+
+func init() {
+	parts := make([]string, len(hardDangerPatterns))
+	for i, re := range hardDangerPatterns {
+		parts[i] = "(?:" + re.String() + ")"
+	}
+	anyHardDangerRe = regexp.MustCompile(strings.Join(parts, "|"))
+}
 
 type heredocSpec struct {
 	delim     string
@@ -146,6 +156,9 @@ type heredocSpec struct {
 // extractHeredocSpecs scans a single shell command line (outside quotes) for POSIX heredocs
 // (`<<EOF`, `<<'PY'`, `<<"EOF"`, `<<-EOF`), ignoring `<<<` here-strings.
 func extractHeredocSpecs(line string) ([]heredocSpec, bool) {
+	if !strings.Contains(line, "<<") {
+		return nil, true
+	}
 	var specs []heredocSpec
 	runes := []rune(line)
 	inSingle, inDouble, escaped := false, false, false
@@ -356,6 +369,10 @@ func extractHeredocSubstitutions(body string) []string {
 // SplitShellSegments lexes a shell command line into atomic command segments, respecting quotes,
 // heredocs (<<EOF / <<'PY'), operators (&&, ||, ;, |, newline), redirections, and embedded $(...) / backtick substitutions.
 func SplitShellSegments(command string) []CommandSegment {
+	return splitShellSegments(command, true, "")
+}
+
+func splitShellSegments(command string, fullDanger bool, trimmedSource string) []CommandSegment {
 	command = strings.ReplaceAll(command, "\r\n", "\n")
 	command = strings.ReplaceAll(command, "\r", "\n")
 
@@ -517,10 +534,13 @@ func SplitShellSegments(command string) []CommandSegment {
 
 	segments := make([]CommandSegment, 0, len(rawChunks)+len(subshells))
 	for _, chunk := range rawChunks {
-		segments = append(segments, analyzeAtomicSegment(chunk))
+		// If the caller already ran anyHardDangerRe on the identical single-segment command
+		// and found no match, skip re-scanning the same text.
+		checkDanger := fullDanger || trimmedSource == "" || chunk != trimmedSource
+		segments = append(segments, analyzeAtomicSegment(chunk, checkDanger))
 	}
 	for _, sub := range subshells {
-		for _, nested := range SplitShellSegments(sub) {
+		for _, nested := range splitShellSegments(sub, true, "") {
 			segments = append(segments, nested)
 		}
 	}
@@ -533,7 +553,7 @@ func SplitShellSegments(command string) []CommandSegment {
 	return segments
 }
 
-func analyzeAtomicSegment(raw string) CommandSegment {
+func analyzeAtomicSegment(raw string, checkHardDanger bool) CommandSegment {
 	tokens := tokenizeSimple(raw)
 	seg := CommandSegment{Raw: raw, Risk: "caution"}
 	if len(tokens) == 0 {
@@ -598,13 +618,11 @@ func analyzeAtomicSegment(raw string) CommandSegment {
 	seg.Program = path.Base(cleaned[idx])
 	seg.Args = cleaned[idx+1:]
 
-	// 1. Check hard danger patterns on atomic segment
-	for _, re := range hardDangerPatterns {
-		if re.MatchString(raw) {
-			seg.Risk = "danger"
-			seg.Reason = "匹配高危破坏性操作模式"
-			return seg
-		}
+	// 1. Check hard danger patterns on atomic segment (single combined RE2 pass)
+	if checkHardDanger && anyHardDangerRe.MatchString(raw) {
+		seg.Risk = "danger"
+		seg.Reason = "匹配高危破坏性操作模式"
+		return seg
 	}
 
 	// 2. Shell interpreters / arbitrary code execution
@@ -746,17 +764,31 @@ func tokenizeSimple(s string) []string {
 
 // MatchGlob performs case-insensitive glob matching (* and ?) for allow/deny command & path patterns.
 func MatchGlob(pattern, target string) bool {
+	return matchGlobLower(pattern, strings.ToLower(strings.TrimSpace(target)))
+}
+
+func matchGlobLower(pattern, targetLower string) bool {
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" {
 		return false
 	}
+	p := strings.ToLower(pattern)
 	// If pattern has no wildcard, treat as prefix or exact match on normalized whitespace
-	if !strings.ContainsAny(pattern, "*?") {
-		p := strings.ToLower(pattern)
-		t := strings.ToLower(strings.TrimSpace(target))
-		return t == p || strings.HasPrefix(t, p+" ") || strings.HasPrefix(t, p+"/")
+	if !strings.ContainsAny(p, "*?") {
+		return targetLower == p || strings.HasPrefix(targetLower, p+" ") || strings.HasPrefix(targetLower, p+"/")
 	}
-	return wildcardMatch(strings.ToLower(pattern), strings.ToLower(strings.TrimSpace(target)))
+	return wildcardMatch(p, targetLower)
+}
+
+func riskRank(risk string) int {
+	switch risk {
+	case "danger":
+		return 2
+	case "caution":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func wildcardMatch(pat, str string) bool {
@@ -809,24 +841,17 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 		return Evaluation{Decision: DecisionDeny, Risk: "safe", Reason: "命令为空"}
 	}
 
-	// 1. Top-level full-line hard danger checks (e.g. curl ... | bash spanning pipe)
-	fullDanger := false
-	for _, re := range hardDangerPatterns {
-		if re.MatchString(trimmed) {
-			fullDanger = true
-			break
-		}
-	}
+	// 1. Top-level full-line hard danger checks (single combined RE2 pass)
+	fullDanger := anyHardDangerRe.MatchString(trimmed)
 
 	// 2. Structural split & per-segment risk analysis
-	segments := SplitShellSegments(command)
+	segments := splitShellSegments(command, fullDanger, trimmed)
 	highestRisk := "safe"
 	reason := "只读查询命令"
 	incompleteHeredoc := false
-	rank := map[string]int{"safe": 0, "caution": 1, "danger": 2}
 	for _, seg := range segments {
 		incompleteHeredoc = incompleteHeredoc || seg.malformedHeredoc
-		if rank[seg.Risk] > rank[highestRisk] {
+		if riskRank(seg.Risk) > riskRank(highestRisk) {
 			highestRisk = seg.Risk
 			if seg.Reason != "" {
 				reason = seg.Reason
@@ -843,9 +868,11 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 		return Evaluation{Decision: DecisionAllow, Risk: highestRisk, Reason: "完全托管模式自动放行", Segments: segments}
 	}
 
+	trimmedLower := strings.ToLower(trimmed)
+
 	// 4. Explicit user DENY rules (Highest precedence outside full_auto — ALWAYS deny!)
 	for _, pat := range cfg.DenyPatterns {
-		if MatchGlob(pat, trimmed) {
+		if matchGlobLower(pat, trimmedLower) {
 			return Evaluation{Decision: DecisionDeny, Risk: "danger", Reason: "命中禁止规则：" + pat, Segments: segments}
 		}
 		for _, seg := range segments {
@@ -863,7 +890,7 @@ func EvaluateCommand(command string, cfg PolicyConfig, hostAccess string) Evalua
 	userAllowed := false
 	if highestRisk != "danger" {
 		for _, pat := range cfg.AllowPatterns {
-			if MatchGlob(pat, trimmed) {
+			if matchGlobLower(pat, trimmedLower) {
 				userAllowed = true
 				break
 			}
@@ -909,8 +936,11 @@ func EvaluatePath(remotePath string, write bool, cfg PolicyConfig, hostAccess st
 	}
 	cleaned := path.Clean(strings.TrimSpace(remotePath))
 	rooted := "/" + strings.TrimPrefix(cleaned, "/")
+	cleanedLower := strings.ToLower(cleaned)
+	rootedLower := strings.ToLower(rooted)
+	baseLower := strings.ToLower(path.Base(cleaned))
 	for _, pat := range cfg.DeniedPaths {
-		if MatchGlob(pat, cleaned) || MatchGlob(pat, rooted) || MatchGlob(pat, path.Base(cleaned)) {
+		if matchGlobLower(pat, cleanedLower) || matchGlobLower(pat, rootedLower) || matchGlobLower(pat, baseLower) {
 			return Evaluation{Decision: DecisionDeny, Risk: "danger", Reason: "命中敏感路径保护规则：" + pat}
 		}
 	}

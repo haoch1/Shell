@@ -294,6 +294,11 @@ func TestSFTPRichOperations(t *testing.T) {
 	}
 }
 
+func parseTelemetry(raw string) ServerStats {
+	st, _, _ := parseTelemetryWithCPU(raw)
+	return st
+}
+
 func TestTelemetryParser(t *testing.T) {
 	sample := strings.Join([]string{
 		"H:prod-tokyo-01",
@@ -359,8 +364,8 @@ func TestSessionRingBufferWrapAndUTF8(t *testing.T) {
 	if !strings.HasSuffix(got, "FINAL_LINE_OK") {
 		t.Fatalf("expected FINAL_LINE_OK suffix, got %q", got)
 	}
-	if len(s.ringBuf) != ringBufferLimit {
-		t.Fatalf("expected fixed ring capacity %d, got %d", ringBufferLimit, len(s.ringBuf))
+	if s.ring.Len() != ringBufferLimit {
+		t.Fatalf("expected fixed ring capacity %d, got %d", ringBufferLimit, s.ring.Len())
 	}
 }
 

@@ -51,10 +51,6 @@ func marshalProtected(value any) ([]byte, error) {
 	return dpapi(plain, true)
 }
 
-func readProtected(path string, value any) error {
-	return readProtectedLimited(path, 128<<10, value)
-}
-
 func readProtectedLimited(path string, limit int64, value any) error {
 	sealed, err := readLimited(path, limit)
 	if err != nil {
@@ -69,7 +65,7 @@ func decodeProtected(sealed []byte, value any) error {
 		return err
 	}
 	defer clear(plain)
-	if !json.Valid(plain) || json.Unmarshal(plain, value) != nil {
+	if json.Unmarshal(plain, value) != nil {
 		return errors.New("加密设置格式无效")
 	}
 	return nil
@@ -196,7 +192,7 @@ func HasSecret(id string) (bool, error) {
 		return false, nil
 	}
 	var saved bool
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		items, err := readCredentialVault(dir)
 		if err != nil {
 			return err
@@ -208,13 +204,37 @@ func HasSecret(id string) (bool, error) {
 	return saved, err
 }
 
+// SecretFlagsForProfile checks both host and proxy secret presence under a single shared store lock.
+func SecretFlagsForProfile(p Profile) (hasSecret bool, hasProxySecret bool, err error) {
+	if p.ID == "" {
+		return false, false, nil
+	}
+	needProxy := p.ProxyType == "socks5" || p.ProxyType == "http"
+	err = withStoreRead(func(dir string) error {
+		items, err := readCredentialVault(dir)
+		if err != nil {
+			return err
+		}
+		if item, ok := items[p.ID]; ok && item.Secret != "" {
+			hasSecret = true
+		}
+		if needProxy {
+			if item, ok := items[proxySecretKey(p.ID)]; ok && item.Secret != "" {
+				hasProxySecret = true
+			}
+		}
+		return nil
+	})
+	return hasSecret, hasProxySecret, err
+}
+
 // SecretIDs checks which profile IDs currently have saved DPAPI credentials under a single lock.
 func SecretIDs(ids []string) (map[string]bool, error) {
 	result := make(map[string]bool, len(ids))
 	if len(ids) == 0 {
 		return result, nil
 	}
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		items, err := readCredentialVault(dir)
 		if err != nil {
 			return err
@@ -268,7 +288,7 @@ func RememberSecret(p Profile, secret string) error {
 
 func LoadSecret(p Profile) (string, error) {
 	var secret string
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		match, err := matchesStored(dir, p)
 		if err != nil || !match {
 			return err
@@ -398,7 +418,7 @@ func LoadProxySecretForTarget(profileID, target string) (string, error) {
 func loadProxySecret(profileID, target string, requireTarget bool) (string, error) {
 	key := proxySecretKey(profileID)
 	var secret string
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		items, err := readCredentialVault(dir)
 		if err != nil {
 			return err

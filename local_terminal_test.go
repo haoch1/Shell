@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ func TestAppLocalTerminalLifecycleAndWebSocketIO(t *testing.T) {
 	}
 	app.ws = srv
 	defer srv.Stop()
-	defer app.DisconnectAllSessions()
+	defer app.disconnectAllSessions()
 
 	shells := app.LocalShells()
 	if len(shells) == 0 {
@@ -85,7 +86,7 @@ func TestAppLocalTerminalLifecycleAndWebSocketIO(t *testing.T) {
 	const sid = "local-ws-test-1"
 
 	// Connect WS first so binary output streams straight to the client with zero drops.
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+itoa(srv.port), 2*time.Second)
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(srv.port), 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial ws failed: %v", err)
 	}
@@ -126,8 +127,8 @@ func TestAppLocalTerminalLifecycleAndWebSocketIO(t *testing.T) {
 	if prof.ID != "cmd" {
 		t.Fatalf("expected defaultLocalShell cmd to resolve, got %+v", prof)
 	}
-	if app.ActiveSessionCount() != 1 {
-		t.Fatalf("expected ActiveSessionCount=1, got %d", app.ActiveSessionCount())
+	if app.activeSessionCount() != 1 {
+		t.Fatalf("expected activeSessionCount=1, got %d", app.activeSessionCount())
 	}
 
 	// Duplicate session ID must be rejected.
@@ -173,7 +174,7 @@ func TestAppLocalTerminalLifecycleAndWebSocketIO(t *testing.T) {
 
 	// Disconnect must cleanly remove session and tear down process tree.
 	app.Disconnect(sid)
-	if app.ActiveSessionCount() != 0 {
-		t.Fatalf("expected ActiveSessionCount=0 after Disconnect, got %d", app.ActiveSessionCount())
+	if app.activeSessionCount() != 0 {
+		t.Fatalf("expected activeSessionCount=0 after Disconnect, got %d", app.activeSessionCount())
 	}
 }

@@ -18,13 +18,13 @@ import (
 
 	"github.com/Microsoft/go-winio"
 	"github.com/haoch1/Shell/internal/local"
+	"github.com/haoch1/Shell/internal/winfs"
 	"golang.org/x/sys/windows"
 )
 
 type singleInstanceLock struct {
 	mutex    windows.Handle
 	listener net.Listener
-	pipeName string
 
 	mu              sync.Mutex
 	onActivate      func()
@@ -54,14 +54,11 @@ func singleInstanceNames(scope string) (mutexName, pipeName string) {
 }
 
 func singleInstancePipeSDDL() string {
-	tok := windows.GetCurrentProcessToken()
-	user, err := tok.GetTokenUser()
-	if err != nil || user == nil || user.User.Sid == nil {
+	sddl, err := winfs.CurrentUserPipeSDDL()
+	if err != nil {
 		return ""
 	}
-	sid := user.User.Sid.String()
-	// Deny network logon clients; allow full access only to the current Windows user SID.
-	return "O:" + sid + "D:P(D;;GA;;;NU)(A;;GA;;;" + sid + ")"
+	return sddl
 }
 
 func createSingleInstanceMutex(mutexName string) (windows.Handle, bool, error) {
@@ -128,7 +125,6 @@ func acquireSingleInstance(scope string, activate bool, waitIfExiting bool) (*si
 	lock := &singleInstanceLock{
 		mutex:    h,
 		listener: ln,
-		pipeName: pipeName,
 		done:     make(chan struct{}),
 	}
 	if listenErr == nil && ln != nil {

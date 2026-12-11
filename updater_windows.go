@@ -19,12 +19,14 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"github.com/haoch1/Shell/internal/local"
 	"github.com/haoch1/Shell/internal/remote"
+	"github.com/haoch1/Shell/internal/winfs"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
 )
@@ -108,6 +110,52 @@ func resolveSystemProxyURL(sp remote.SystemProxyInfo, host string) *url.URL {
 	return u
 }
 
+var (
+	updaterProxyCacheMu   sync.Mutex
+	updaterProxyCacheAt   time.Time
+	updaterProxyCacheDir  string
+	updaterSettingsProxy  *url.URL
+	updaterSysProxyCached remote.SystemProxyInfo
+)
+
+func invalidateUpdaterProxyCache() {
+	updaterProxyCacheMu.Lock()
+	updaterProxyCacheAt = time.Time{}
+	updaterProxyCacheDir = ""
+	updaterSettingsProxy = nil
+	updaterSysProxyCached = remote.SystemProxyInfo{}
+	updaterProxyCacheMu.Unlock()
+}
+
+func cachedUpdaterProxyConfig() (*url.URL, remote.SystemProxyInfo) {
+	dataDir, _ := local.DataDir()
+	updaterProxyCacheMu.Lock()
+	if !updaterProxyCacheAt.IsZero() && updaterProxyCacheDir == dataDir && time.Since(updaterProxyCacheAt) < 3*time.Second {
+		stURL := updaterSettingsProxy
+		sp := updaterSysProxyCached
+		updaterProxyCacheMu.Unlock()
+		return stURL, sp
+	}
+	updaterProxyCacheMu.Unlock()
+
+	var stURL *url.URL
+	if st, err := local.LoadSettings(); err == nil {
+		stURL = resolveSettingsProxy(st)
+	}
+	var sp remote.SystemProxyInfo
+	if stURL == nil {
+		sp = remote.DetectSystemProxy()
+	}
+
+	updaterProxyCacheMu.Lock()
+	updaterProxyCacheAt = time.Now()
+	updaterProxyCacheDir = dataDir
+	updaterSettingsProxy = stURL
+	updaterSysProxyCached = sp
+	updaterProxyCacheMu.Unlock()
+	return stURL, sp
+}
+
 // outboundHTTPProxy resolves an HTTP/SOCKS5 proxy URL for outbound app requests (auto-update).
 // It honors environment variables first, then configured Shell global proxy, then Windows system proxy.
 func outboundHTTPProxy(req *http.Request) (*url.URL, error) {
@@ -121,12 +169,11 @@ func outboundHTTPProxy(req *http.Request) (*url.URL, error) {
 	if envURL, err := http.ProxyFromEnvironment(req); err == nil && envURL != nil {
 		return envURL, nil
 	}
-	if st, err := local.LoadSettings(); err == nil {
-		if u := resolveSettingsProxy(st); u != nil {
-			return u, nil
-		}
+	stURL, sp := cachedUpdaterProxyConfig()
+	if stURL != nil {
+		return stURL, nil
 	}
-	if u := resolveSystemProxyURL(remote.DetectSystemProxy(), host); u != nil {
+	if u := resolveSystemProxyURL(sp, host); u != nil {
 		return u, nil
 	}
 	return nil, nil
@@ -477,17 +524,6 @@ func downloadVerifiedExecutable(
 	return nil
 }
 
-func isAccessDenied(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, os.ErrPermission) ||
-		errors.Is(err, syscall.EACCES) ||
-		errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
-		errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) ||
-		errors.Is(err, windows.ERROR_ELEVATION_REQUIRED)
-}
-
 func isRetryableMoveErr(err error) bool {
 	if err == nil {
 		return false
@@ -666,15 +702,7 @@ func scheduleDeleteOnReboot(path string) {
 var delayDeleteOnReboot = scheduleDeleteOnReboot
 
 func moveFileExOnce(from, to string) error {
-	fromPtr, err := windows.UTF16PtrFromString(from)
-	if err != nil {
-		return err
-	}
-	toPtr, err := windows.UTF16PtrFromString(to)
-	if err != nil {
-		return err
-	}
-	return windows.MoveFileEx(fromPtr, toPtr, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	return winfs.MoveFileAtomic(from, to, true, 1, 0)
 }
 
 func moveFileWithRetry(from, to string, attempts int, baseDelay, maxDelay time.Duration) error {
@@ -708,22 +736,6 @@ func uniqueOldBackupPath(exePath string) string {
 		}
 	}
 	return candidate
-}
-
-// swapExecutableAtomically replaces exePath with newPath on Windows using rename-in-place.
-// It uses a unique per-PID backup filename so a stale/locked legacy .old file never blocks updates,
-// and uses MoveFileEx with short retry backoff for transient Defender/sharing locks.
-func swapExecutableAtomically(exePath, newPath string) (oldPath string, err error) {
-	oldPath = uniqueOldBackupPath(exePath)
-	if err := moveFileWithRetry(exePath, oldPath, 6, 100*time.Millisecond, 300*time.Millisecond); err != nil {
-		return "", fmt.Errorf("无法替换运行中的程序文件（目录可能受系统保护）：%w", err)
-	}
-	if err := moveFileWithRetry(newPath, exePath, 6, 100*time.Millisecond, 300*time.Millisecond); err != nil {
-		// Roll back immediately so the user never ends up with a missing executable.
-		_ = moveFileWithRetry(oldPath, exePath, 6, 100*time.Millisecond, 300*time.Millisecond)
-		return "", fmt.Errorf("应用新版本文件失败，已自动回滚：%w", err)
-	}
-	return oldPath, nil
 }
 
 func joinWindowsArgs(args []string) string {
@@ -1214,7 +1226,7 @@ func (a *App) DownloadAndApplyUpdate() error {
 	emit(UpdateProgress{Phase: "restarting", Percent: 100, Message: fmt.Sprintf("已更新至 v%s，正在重启…", info.LatestVersion)})
 	go func() {
 		time.Sleep(120 * time.Millisecond)
-		a.QuitApp()
+		a.quitApp()
 	}()
 	return nil
 }

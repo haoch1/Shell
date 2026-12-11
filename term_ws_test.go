@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func TestTermWSServerAuthOriginAndBinaryFraming(t *testing.T) {
 	defer srv.Stop()
 
 	// 1. Reject bad token
-	resp, err := http.Get("http://127.0.0.1:" + itoa(srv.port) + "/ws/term?id=s1&token=wrong")
+	resp, err := http.Get("http://127.0.0.1:" + strconv.Itoa(srv.port) + "/ws/term?id=s1&token=wrong")
 	if err != nil {
 		t.Fatalf("http get failed: %v", err)
 	}
@@ -43,7 +44,7 @@ func TestTermWSServerAuthOriginAndBinaryFraming(t *testing.T) {
 	}
 
 	// 2. Reject evil Origin
-	req, _ := http.NewRequest("GET", "http://127.0.0.1:"+itoa(srv.port)+"/ws/term?id=s1&token="+srv.token, nil)
+	req, _ := http.NewRequest("GET", "http://127.0.0.1:"+strconv.Itoa(srv.port)+"/ws/term?id=s1&token="+srv.token, nil)
 	req.Header.Set("Origin", "https://evil.example.com")
 	resp2, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -55,7 +56,7 @@ func TestTermWSServerAuthOriginAndBinaryFraming(t *testing.T) {
 	}
 
 	// 3. Valid RFC 6455 upgrade + instant binary output delivery
-	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+itoa(srv.port), 2*time.Second)
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(srv.port), 2*time.Second)
 	if err != nil {
 		t.Fatalf("dial ws failed: %v", err)
 	}

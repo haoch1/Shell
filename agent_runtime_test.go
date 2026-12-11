@@ -105,7 +105,7 @@ func TestAgentBridgeConfigAndTokenLifecycle(t *testing.T) {
 func TestLocalTerminalAgentToolsPolicyRedactionAndRecentOutput(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	app := newApp()
-	defer app.DisconnectAllSessions()
+	defer app.disconnectAllSessions()
 
 	const sid = "local-agent-test-1"
 	if _, err := app.StartLocalTerminal(sid, "cmd", t.TempDir(), 90, 28); err != nil {

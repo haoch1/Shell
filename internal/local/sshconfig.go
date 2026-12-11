@@ -3,6 +3,7 @@ package local
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -80,6 +81,22 @@ func sshConfigArgs(s string) ([]string, bool) {
 	return args, true
 }
 
+func parseSSHHostPort(spec string) (string, int, bool) {
+	host, portStr, err := net.SplitHostPort(spec)
+	if err != nil {
+		if !strings.HasPrefix(spec, "/") && strings.Count(spec, "/") == 1 {
+			host, portStr, _ = strings.Cut(spec, "/")
+		} else {
+			return "", 0, false
+		}
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return "", 0, false
+	}
+	return strings.TrimSpace(host), p, true
+}
+
 func parseSSHBindSpec(spec string) (string, int, bool) {
 	spec = strings.TrimSpace(spec)
 	if spec == "" {
@@ -91,19 +108,10 @@ func parseSSHBindSpec(spec string) (string, int, bool) {
 		}
 		return "", 0, false
 	}
-	host, portStr, err := net.SplitHostPort(spec)
-	if err != nil {
-		if !strings.HasPrefix(spec, "/") && strings.Count(spec, "/") == 1 {
-			host, portStr, _ = strings.Cut(spec, "/")
-		} else {
-			return "", 0, false
-		}
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil || p < 1 || p > 65535 {
+	host, p, ok := parseSSHHostPort(spec)
+	if !ok {
 		return "", 0, false
 	}
-	host = strings.TrimSpace(host)
 	if host == "" || host == "*" {
 		host = "0.0.0.0"
 	}
@@ -115,20 +123,8 @@ func parseSSHTargetSpec(spec string) (string, int, bool) {
 	if spec == "" {
 		return "", 0, false
 	}
-	host, portStr, err := net.SplitHostPort(spec)
-	if err != nil {
-		if !strings.HasPrefix(spec, "/") && strings.Count(spec, "/") == 1 {
-			host, portStr, _ = strings.Cut(spec, "/")
-		} else {
-			return "", 0, false
-		}
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil || p < 1 || p > 65535 {
-		return "", 0, false
-	}
-	host = strings.TrimSpace(host)
-	if host == "" {
+	host, p, ok := parseSSHHostPort(spec)
+	if !ok || host == "" {
 		return "", 0, false
 	}
 	return host, p, true
@@ -277,7 +273,10 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 		}
 		return nil, err
 	}
+	return parseSSHConfig(nil, configPath)
+}
 
+func parseSSHConfig(initial io.Reader, configPath string) ([]SSHConfigHost, error) {
 	type directive struct {
 		conditions [][]string
 		key        string
@@ -298,32 +297,14 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 		return true
 	}
 
+	var parseReader func(r io.Reader, absPath string, depth int, inherited [][]string) error
 	var parseFile func(filePath string, depth int, inherited [][]string) error
-	parseFile = func(filePath string, depth int, inherited [][]string) error {
-		absPath, err := filepath.Abs(filePath)
-		if err != nil {
-			absPath = filepath.Clean(filePath)
-		}
-		activeKey := strings.ToLower(absPath)
-		if activeFiles[activeKey] {
-			return nil
-		}
-		f, err := os.Open(absPath)
-		if err != nil {
-			if depth > 0 {
-				return nil
-			}
-			return err
-		}
-		defer f.Close()
 
-		activeFiles[activeKey] = true
-		defer delete(activeFiles, activeKey)
-
+	parseReader = func(r io.Reader, absPath string, depth int, inherited [][]string) error {
 		current := inherited
 		skippingMatch := false
 
-		scanner := bufio.NewScanner(f)
+		scanner := bufio.NewScanner(r)
 		firstLine := true
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -368,7 +349,7 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 				continue
 			}
 			if key == "include" {
-				if depth < maxSSHIncludeDepth {
+				if depth < maxSSHIncludeDepth && absPath != "" {
 					for _, pat := range args {
 						for _, matchedPath := range resolveSSHIncludeGlobs(absPath, pat) {
 							info, statErr := os.Stat(matchedPath)
@@ -395,7 +376,34 @@ func ParseSSHConfig(configPath string) ([]SSHConfigHost, error) {
 		return nil
 	}
 
-	if err := parseFile(configPath, 0, nil); err != nil {
+	parseFile = func(filePath string, depth int, inherited [][]string) error {
+		absPath, err := filepath.Abs(filePath)
+		if err != nil {
+			absPath = filepath.Clean(filePath)
+		}
+		activeKey := strings.ToLower(absPath)
+		if activeFiles[activeKey] {
+			return nil
+		}
+		f, err := os.Open(absPath)
+		if err != nil {
+			if depth > 0 {
+				return nil
+			}
+			return err
+		}
+		defer f.Close()
+
+		activeFiles[activeKey] = true
+		defer delete(activeFiles, activeKey)
+		return parseReader(f, absPath, depth, inherited)
+	}
+
+	if initial != nil {
+		if err := parseReader(initial, "", 0, nil); err != nil {
+			return nil, err
+		}
+	} else if err := parseFile(configPath, 0, nil); err != nil {
 		return nil, err
 	}
 
@@ -505,7 +513,7 @@ func DiscoverSSHConfig() ([]SSHConfigHost, error) {
 	return entries, nil
 }
 
-// ImportSSHConfigEntries imports selected OpenSSH config entries into Shell profiles in a single batched write (linking ProxyJump where matched).
+// ImportSSHConfigEntries imports selected OpenSSH config entries into Shell profiles via ImportParsedHosts.
 func ImportSSHConfigEntries(entries []SSHConfigHost, group string) ([]Profile, error) {
 	if group == "" {
 		group = "SSH Config"
@@ -513,116 +521,19 @@ func ImportSSHConfigEntries(entries []SSHConfigHost, group string) ([]Profile, e
 	if len(entries) == 0 {
 		return []Profile{}, nil
 	}
-	var created []Profile
-	err := withStore(func(dir string) error {
-		list, err := readProfiles(dir)
-		if err != nil {
-			return err
-		}
-		type pendingJump struct {
-			listIdx int
-			alias   string
-		}
-		createdIndices := make([]int, 0, len(entries))
-		aliasToID := make(map[string]string, len(entries))
-		byID := make(map[string]int, len(list)+len(entries))
-		for idx, ep := range list {
-			byID[ep.ID] = idx
-		}
-		var pendingJumps []pendingJump
-		dirty := false
-
-		for _, e := range entries {
-			auth := "agent"
-			if e.PasswordAuth {
-				auth = "password"
-			}
-			keyPath := ""
-			if e.IdentityFile != "" {
-				if _, err := os.Stat(e.IdentityFile); err == nil {
-					auth = "key"
-					keyPath = e.IdentityFile
+	imported := sshConfigHostsToImported(entries)
+	for i, e := range entries {
+		imported[i].Tags = []string{"ssh-config"}
+		if e.IdentityFile != "" {
+			if _, err := os.Stat(e.IdentityFile); err != nil {
+				imported[i].KeyPath = ""
+				if e.PasswordAuth {
+					imported[i].Auth = "password"
+				} else {
+					imported[i].Auth = "agent"
 				}
 			}
-			var tunnels []TunnelRule
-			if len(e.Tunnels) > 0 {
-				tunnels = append([]TunnelRule(nil), e.Tunnels...)
-			}
-			p := Profile{
-				Name:         e.Alias,
-				Group:        group,
-				Host:         e.HostName,
-				Port:         e.Port,
-				User:         e.User,
-				Auth:         auth,
-				KeyPath:      keyPath,
-				ForwardAgent: e.ForwardAgent,
-				KeepAliveSec: e.KeepAliveSec,
-				Tags:         []string{"ssh-config"},
-				Tunnels:      tunnels,
-			}
-			saved, err := normalize(p)
-			if err != nil {
-				continue
-			}
-			id, err := newID()
-			if err != nil {
-				return err
-			}
-			saved.ID = id
-			listIdx := len(list)
-			list = append(list, saved)
-			byID[saved.ID] = listIdx
-			dirty = true
-			aliasToID[strings.ToLower(e.Alias)] = saved.ID
-			createdIndices = append(createdIndices, listIdx)
-			if e.ProxyJump != "" {
-				pendingJumps = append(pendingJumps, pendingJump{listIdx: listIdx, alias: e.ProxyJump})
-			}
 		}
-
-		// Second pass: resolve ProxyJump alias references (including comma-separated multi-hop chains) in memory.
-		for _, pj := range pendingJumps {
-			selfID := list[pj.listIdx].ID
-			hops := strings.FieldsFunc(pj.alias, func(r rune) bool { return r == ',' || r == ';' })
-			var prevID string
-			for _, hop := range hops {
-				hop = strings.TrimSpace(hop)
-				if hop == "" {
-					continue
-				}
-				jumpID, ok := aliasToID[strings.ToLower(hop)]
-				if !ok || jumpID == selfID {
-					continue
-				}
-				if prevID != "" && prevID != jumpID {
-					if hopIdx, ok := byID[jumpID]; ok && list[hopIdx].JumpHostID == "" {
-						list[hopIdx].JumpHostID = prevID
-					}
-				}
-				prevID = jumpID
-			}
-			if prevID != "" && prevID != selfID {
-				list[pj.listIdx].JumpHostID = prevID
-			}
-		}
-
-		if dirty {
-			if err := writeProfiles(dir, list); err != nil {
-				return err
-			}
-		}
-		created = make([]Profile, 0, len(createdIndices))
-		for _, idx := range createdIndices {
-			created = append(created, list[idx])
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	if created == nil {
-		created = []Profile{}
-	}
-	return created, nil
+	return ImportParsedHosts(imported, group)
 }

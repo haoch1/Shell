@@ -55,7 +55,7 @@ func NormalizeAgentConfig(c AgentConfig) AgentConfig {
 
 func LoadAgentConfig() (AgentConfig, error) {
 	cfg := DefaultAgentConfig()
-	err := withStore(func(dir string) error {
+	err := withStoreRead(func(dir string) error {
 		return readAgentConfig(dir, &cfg)
 	})
 	return cfg, err
@@ -87,27 +87,6 @@ func writeAgentConfig(dir string, cfg AgentConfig) error {
 func SaveAgentConfig(cfg AgentConfig) (AgentConfig, error) {
 	cfg = NormalizeAgentConfig(cfg)
 	err := withStore(func(dir string) error {
-		return writeAgentConfig(dir, cfg)
-	})
-	return cfg, err
-}
-
-// SetAgentPermissionMode changes only the desktop assistant's mode selection.
-func SetAgentPermissionMode(mode security.PermissionMode) (AgentConfig, error) {
-	switch mode {
-	case security.ModeReadOnly, security.ModeAskAll, security.ModeSmart, security.ModeTrusted, security.ModeFullAuto:
-	default:
-		return AgentConfig{}, errors.New("AI 助手不支持此权限选项")
-	}
-	cfg := DefaultAgentConfig()
-	err := withStore(func(dir string) error {
-		if err := readAgentConfig(dir, &cfg); err != nil {
-			return err
-		}
-		if cfg.Policy.Mode == mode {
-			return nil
-		}
-		cfg.Policy.Mode = mode
 		return writeAgentConfig(dir, cfg)
 	})
 	return cfg, err

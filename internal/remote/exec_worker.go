@@ -82,7 +82,9 @@ func startExecWorker(ctx context.Context, client *ssh.Client) (*sshExecWorker, e
 	initCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	finishSetup, err := sshChannelSetup(initCtx, client)
+	// Bind channel setup cancellation to the caller/session ctx rather than the 5s warm
+	// timeout so a slow shell startup never tears down the shared *ssh.Client transport.
+	finishSetup, err := sshChannelSetup(ctx, client)
 	if err != nil {
 		return nil, err
 	}
@@ -344,11 +346,21 @@ func ConnectHeadless(ctx context.Context, cfg Config, cb Callbacks) (*Session, e
 
 // execOneShot runs a command over a dedicated SSH session channel (used for concurrent calls or fallback).
 func (s *Session) execOneShot(ctx context.Context, command string, maxBytes int64) (ExecResult, error) {
+	return s.execOneShotWithSetupCtx(ctx, ctx, command, maxBytes)
+}
+
+func (s *Session) execOneShotWithSetupCtx(setupCtx, runCtx context.Context, command string, maxBytes int64) (ExecResult, error) {
 	if s.closed.Load() {
 		return ExecResult{}, net.ErrClosed
 	}
+	if setupCtx == nil {
+		setupCtx = runCtx
+	}
+	if err := runCtx.Err(); err != nil {
+		return ExecResult{}, err
+	}
 	t0 := time.Now()
-	finishSetup, err := sshChannelSetup(ctx, s.client)
+	finishSetup, err := sshChannelSetup(setupCtx, s.client)
 	if err != nil {
 		return ExecResult{}, err
 	}
@@ -369,7 +381,7 @@ func (s *Session) execOneShot(ctx context.Context, command string, maxBytes int6
 	if err := finishSetup(sess.Start(command)); err != nil {
 		return ExecResult{}, err
 	}
-	stop := context.AfterFunc(ctx, func() { sess.Close() })
+	stop := context.AfterFunc(runCtx, func() { sess.Close() })
 	defer stop()
 
 	if maxBytes <= 0 {
@@ -381,11 +393,11 @@ func (s *Session) execOneShot(ctx context.Context, command string, maxBytes int6
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(&outBuf, stdout)
+		_, _ = copyWithPool(&outBuf, stdout)
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(&errBuf, stderr)
+		_, _ = copyWithPool(&errBuf, stderr)
 	}()
 	wg.Wait()
 
@@ -405,8 +417,8 @@ func (s *Session) execOneShot(ctx context.Context, command string, maxBytes int6
 			res.ExitCode = -1
 		}
 	}
-	if ctx.Err() != nil {
-		return res, ctx.Err()
+	if runCtx.Err() != nil {
+		return res, runCtx.Err()
 	}
 	return res, waitErr
 }

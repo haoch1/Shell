@@ -3,14 +3,12 @@ package main
 import (
 	"os"
 	goruntime "runtime"
-	"sort"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 
-	"github.com/haoch1/Shell/internal/local"
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
 )
 
@@ -35,7 +33,6 @@ var (
 	procGetSystemMetrics         = modUser32.NewProc("GetSystemMetrics")
 	procCreatePopupMenu          = modUser32.NewProc("CreatePopupMenu")
 	procAppendMenuW              = modUser32.NewProc("AppendMenuW")
-	procSetMenuDefaultItem       = modUser32.NewProc("SetMenuDefaultItem")
 	procTrackPopupMenuEx         = modUser32.NewProc("TrackPopupMenuEx")
 	procDestroyMenu              = modUser32.NewProc("DestroyMenu")
 	procGetCursorPos             = modUser32.NewProc("GetCursorPos")
@@ -90,40 +87,30 @@ const (
 	wmTrayIcon       = wmApp + 1
 
 	nimAdd    = 0x00000000
-	nimModify = 0x00000001
 	nimDelete = 0x00000002
 
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
 
-	imageIcon       = 1
-	lrDefaultColor  = 0x00000000
-	smCxSmIcon      = 49
-	smCySmIcon      = 50
-	idiApplication  = 32512
+	imageIcon      = 1
+	lrDefaultColor = 0x00000000
+	smCxSmIcon     = 49
+	smCySmIcon     = 50
+	idiApplication = 32512
 
 	mfString    = 0x00000000
 	mfSeparator = 0x00000800
 	mfGrayed    = 0x00000001
 	mfDisabled  = 0x00000002
-	mfChecked   = 0x00000008
-	mfPopup     = 0x00000010
 
 	tpmLeftAlign   = 0x0000
 	tpmBottomAlign = 0x0020
 	tpmRightButton = 0x0002
 	tpmReturnCmd   = 0x0100
 
-	trayCmdShow          = 1001
-	trayCmdNewConn       = 1002
 	trayCmdDisconnectAll = 1003
-	trayCmdToggleMCP     = 1004
-	trayCmdOpenMCP       = 1005
-	trayCmdSettings      = 1006
-	trayCmdToggleClose   = 1007
 	trayCmdQuit          = 1099
-	trayCmdHostBase      = 2000
 )
 
 type wndClassExW struct {
@@ -177,16 +164,13 @@ type notifyIconDataW struct {
 type systemTray struct {
 	app           *App
 	hwnd          uintptr
-	hInst         uintptr
 	hIcon         uintptr
 	ownsIcon      bool
 	taskbarMsg    uint32
-	classNamePtr  *uint16
 	mu            sync.Mutex
 	stopped       bool
 	stopOnce      sync.Once
 	done          chan struct{}
-	quickHostIDs  []string
 	lastRestoreAt time.Time
 }
 
@@ -214,9 +198,18 @@ func (t *systemTray) shouldTriggerRestore() bool {
 }
 
 var (
-	activeTrayMu sync.RWMutex
-	activeTray   *systemTray
+	activeTrayMu    sync.RWMutex
+	activeTray      *systemTray
+	trayWndProcOnce sync.Once
+	trayWndProcPtr  uintptr
 )
+
+func getTrayWndProcCallback() uintptr {
+	trayWndProcOnce.Do(func() {
+		trayWndProcPtr = syscall.NewCallback(trayWndProc)
+	})
+	return trayWndProcPtr
+}
 
 func startSystemTray(app *App) *systemTray {
 	t := &systemTray{
@@ -259,18 +252,16 @@ func (t *systemTray) runLoop() {
 	defer goruntime.UnlockOSThread()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	t.hInst = hInst
 
 	tbName, _ := windows.UTF16PtrFromString("TaskbarCreated")
 	msgID, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbName)))
 	t.taskbarMsg = uint32(msgID)
 
 	className, _ := windows.UTF16PtrFromString("ShellNativeTrayWindow")
-	t.classNamePtr = className
 
 	wc := wndClassExW{
 		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		lpfnWndProc:   syscall.NewCallback(trayWndProc),
+		lpfnWndProc:   getTrayWndProcCallback(),
 		hInstance:     hInst,
 		lpszClassName: className,
 	}
@@ -394,7 +385,7 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 				// Grant foreground activation rights synchronously while Windows is
 				// still dispatching the tray click input event.
 				_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
-				go t.app.ShowMainWindow()
+				go t.app.showMainWindow()
 			}
 		case wmRButtonUp, wmContextMenu:
 			if t != nil {
@@ -422,23 +413,6 @@ func appendMenuSep(hMenu uintptr) {
 	_, _, _ = procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 }
 
-func trayHostChoices(profiles []local.Profile, limit int) []local.Profile {
-	cp := append([]local.Profile(nil), profiles...)
-	sort.SliceStable(cp, func(i, j int) bool {
-		if cp[i].Pinned != cp[j].Pinned {
-			return cp[i].Pinned
-		}
-		if cp[i].LastUsedAt != cp[j].LastUsedAt {
-			return cp[i].LastUsedAt > cp[j].LastUsedAt
-		}
-		return cp[i].Name < cp[j].Name
-	})
-	if limit > 0 && len(cp) > limit {
-		cp = cp[:limit]
-	}
-	return cp
-}
-
 func (t *systemTray) showContextMenu() {
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
@@ -447,7 +421,7 @@ func (t *systemTray) showContextMenu() {
 	defer procDestroyMenu.Call(hMenu)
 
 	discFlags := uintptr(mfString)
-	if t.app.ActiveSessionCount() == 0 {
+	if t.app.activeSessionCount() == 0 {
 		discFlags |= mfGrayed | mfDisabled
 	}
 	appendMenuText(hMenu, discFlags, trayCmdDisconnectAll, "断开全部会话")
@@ -474,30 +448,11 @@ func (t *systemTray) showContextMenu() {
 }
 
 func (t *systemTray) handleCommand(cmd int) {
-	switch {
-	case cmd == trayCmdShow:
-		t.app.ShowMainWindow()
-	case cmd == trayCmdNewConn:
-		t.app.ShowMainWindow()
-		runtime.EventsEmit(t.app.ctx, "shell:tray_action", "new_host")
-	case cmd == trayCmdDisconnectAll:
-		t.app.DisconnectAllSessions()
-	case cmd == trayCmdToggleMCP:
-		t.app.ToggleMCPFromTray()
-	case cmd == trayCmdOpenMCP:
-		t.app.ShowMainWindow()
-		runtime.EventsEmit(t.app.ctx, "shell:tray_action", "open_agent_settings")
-	case cmd == trayCmdSettings:
-		t.app.ShowMainWindow()
-		runtime.EventsEmit(t.app.ctx, "shell:tray_action", "open_settings")
-	case cmd == trayCmdToggleClose:
-		t.app.ToggleCloseToTray()
-	case cmd == trayCmdQuit:
-		t.app.QuitApp()
-	case cmd >= trayCmdHostBase && cmd < trayCmdHostBase+len(t.quickHostIDs):
-		hostID := t.quickHostIDs[cmd-trayCmdHostBase]
-		t.app.ShowMainWindow()
-		runtime.EventsEmit(t.app.ctx, "agent:connect_profile", hostID)
+	switch cmd {
+	case trayCmdDisconnectAll:
+		t.app.disconnectAllSessions()
+	case trayCmdQuit:
+		t.app.quitApp()
 	}
 }
 
@@ -534,49 +489,76 @@ func windowText(hwnd uintptr) string {
 	return windows.UTF16ToString(buf[:n])
 }
 
+var (
+	enumMainWinOnce sync.Once
+	enumMainWinCB   uintptr
+	enumMainWinMu   sync.Mutex
+	enumMainWinReq  struct {
+		selfPID        uint32
+		excludeHWND    uintptr
+		preferredTitle string
+		exactMatch     uintptr
+		fallbackMatch  uintptr
+	}
+)
+
+func getEnumMainWinCallback() uintptr {
+	enumMainWinOnce.Do(func() {
+		enumMainWinCB = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+			if hwnd == 0 || hwnd == enumMainWinReq.excludeHWND {
+				return 1
+			}
+			var pid uint32
+			_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+			if pid != enumMainWinReq.selfPID {
+				return 1
+			}
+			owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
+			if owner != 0 {
+				return 1
+			}
+			style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
+			if style&wsChild != 0 {
+				return 1
+			}
+			exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
+			if exStyle&wsExToolWin != 0 {
+				return 1
+			}
+			title := windowText(hwnd)
+			if enumMainWinReq.preferredTitle != "" && title == enumMainWinReq.preferredTitle {
+				enumMainWinReq.exactMatch = hwnd
+				return 0
+			}
+			if enumMainWinReq.fallbackMatch == 0 && title != "" {
+				enumMainWinReq.fallbackMatch = hwnd
+			}
+			return 1
+		})
+	})
+	return enumMainWinCB
+}
+
 // findOwnMainWindow locates this process's top-level main application window by PID,
 // excluding the hidden tray helper window and any owned/tool/child windows.
 func findOwnMainWindow(excludeHWND uintptr, preferredTitle string) uintptr {
-	selfPID := uint32(os.Getpid())
-	var exactMatch uintptr
-	var fallbackMatch uintptr
+	cb := getEnumMainWinCallback()
+	enumMainWinMu.Lock()
+	defer enumMainWinMu.Unlock()
 
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if hwnd == 0 || hwnd == excludeHWND {
-			return 1
-		}
-		var pid uint32
-		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if pid != selfPID {
-			return 1
-		}
-		owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
-		if owner != 0 {
-			return 1
-		}
-		style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
-		if style&wsChild != 0 {
-			return 1
-		}
-		exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
-		if exStyle&wsExToolWin != 0 {
-			return 1
-		}
-		title := windowText(hwnd)
-		if preferredTitle != "" && title == preferredTitle {
-			exactMatch = hwnd
-			return 0
-		}
-		if fallbackMatch == 0 && title != "" {
-			fallbackMatch = hwnd
-		}
-		return 1
-	})
+	enumMainWinReq.selfPID = uint32(os.Getpid())
+	enumMainWinReq.excludeHWND = excludeHWND
+	enumMainWinReq.preferredTitle = preferredTitle
+	enumMainWinReq.exactMatch = 0
+	enumMainWinReq.fallbackMatch = 0
+
 	_, _, _ = procEnumWindows.Call(cb, 0)
-	if exactMatch != 0 {
-		return exactMatch
+	exact, fallback := enumMainWinReq.exactMatch, enumMainWinReq.fallbackMatch
+	enumMainWinReq.preferredTitle = ""
+	if exact != 0 {
+		return exact
 	}
-	return fallbackMatch
+	return fallback
 }
 
 // raiseWindowToFront reliably shows, raises Z-order, and activates hwnd on Windows 10/11
@@ -601,22 +583,16 @@ func raiseWindowToFront(hwnd uintptr) bool {
 	}
 	targetTid, _, _ := procGetWindowThreadProcessId.Call(hwnd, 0)
 
-	attachedFg := false
 	if fgTid != 0 && fgTid != curTid {
 		if r, _, _ := procAttachThreadInput.Call(curTid, fgTid, 1); r != 0 {
-			attachedFg = true
 			defer procAttachThreadInput.Call(curTid, fgTid, 0)
 		}
 	}
-	attachedTarget := false
 	if targetTid != 0 && targetTid != curTid && targetTid != fgTid {
 		if r, _, _ := procAttachThreadInput.Call(curTid, targetTid, 1); r != 0 {
-			attachedTarget = true
 			defer procAttachThreadInput.Call(curTid, targetTid, 0)
 		}
 	}
-	_ = attachedFg
-	_ = attachedTarget
 
 	// Briefly promote to TOPMOST and immediately restore to NOTOPMOST to force Z-order
 	// above any normal foreground window without leaving Shell permanently always-on-top.
@@ -634,6 +610,8 @@ func raiseWindowToFront(hwnd uintptr) bool {
 	return afterFg == hwnd
 }
 
+var focusRetryActive atomic.Bool
+
 func focusShellWindow(excludeHWND uintptr) {
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
@@ -643,26 +621,39 @@ func focusShellWindow(excludeHWND uintptr) {
 		return
 	}
 
-	// Wait briefly for Wails's async runtime.WindowShow Invoke callback to apply
-	// first-show state (e.g. StartHidden + WindowStartState) before elevating Z-order.
-	deadline := time.Now().Add(180 * time.Millisecond)
-	for !isWindowVisible(hwnd) && time.Now().Before(deadline) {
-		time.Sleep(15 * time.Millisecond)
+	// Fast path when the main window is already visible, unminimized, and foreground.
+	if isWindowVisible(hwnd) && !isWindowIconic(hwnd) {
+		if fg, _, _ := procGetForegroundWindow.Call(); fg == hwnd {
+			return
+		}
+	} else {
+		// Wait briefly for Wails's async runtime.WindowShow Invoke callback to apply
+		// first-show state (e.g. StartHidden + WindowStartState) before elevating Z-order.
+		deadline := time.Now().Add(180 * time.Millisecond)
+		for !isWindowVisible(hwnd) && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
 	}
 
 	raiseWindowToFront(hwnd)
 
-	// Guard against Windows 11 tray overflow (^) flyout dismissing ~30-100ms after the click
-	// and briefly handing foreground back to Explorer or the previous application.
-	for _, delay := range []time.Duration{70 * time.Millisecond, 110 * time.Millisecond} {
-		time.Sleep(delay)
-		if !isWindowValid(hwnd) || !isWindowVisible(hwnd) || isWindowIconic(hwnd) {
-			return
-		}
-		fg, _, _ := procGetForegroundWindow.Call()
-		if fg == hwnd {
-			return
-		}
-		raiseWindowToFront(hwnd)
+	// Guard asynchronously against Windows 11 tray overflow (^) flyout dismissing ~30-100ms
+	// after a tray click without blocking callers such as MCP approval dialogs.
+	if focusRetryActive.CompareAndSwap(false, true) {
+		go func(target uintptr) {
+			defer focusRetryActive.Store(false)
+			goruntime.LockOSThread()
+			defer goruntime.UnlockOSThread()
+			for _, delay := range []time.Duration{70 * time.Millisecond, 110 * time.Millisecond} {
+				time.Sleep(delay)
+				if !isWindowValid(target) || !isWindowVisible(target) || isWindowIconic(target) {
+					return
+				}
+				if fg, _, _ := procGetForegroundWindow.Call(); fg == target {
+					return
+				}
+				raiseWindowToFront(target)
+			}
+		}(hwnd)
 	}
 }

@@ -1,6 +1,7 @@
 package agentbridge
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -36,7 +37,8 @@ func ProxyStdioToHTTP(in io.Reader, out io.Writer, resolve func() (Endpoint, err
 }
 
 func proxyStdio(in io.Reader, out io.Writer, resolve func() (Endpoint, error), discoveryLimit time.Duration) error {
-	scanner := bufioNewScanner(in)
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64<<10), 2<<20)
 	enc := json.NewEncoder(out)
 	var endpoint Endpoint
 	var client *http.Client
@@ -112,8 +114,17 @@ func proxyStdio(in io.Reader, out io.Writer, resolve func() (Endpoint, error), d
 			}
 			continue
 		}
-		// Re-encoding RawMessage compacts pretty-printed HTTP JSON to one stdio line.
-		if err := enc.Encode(response); err != nil {
+		// Fast-path already single-line JSON responses without re-parsing; fall back to
+		// json.Encoder to compact pretty-printed multi-line HTTP payloads to one stdio line.
+		trimmed := bytes.TrimSpace(response)
+		if bytes.IndexAny(trimmed, "\r\n") < 0 {
+			if _, err := out.Write(trimmed); err != nil {
+				return err
+			}
+			if _, err := out.Write([]byte{'\n'}); err != nil {
+				return err
+			}
+		} else if err := enc.Encode(response); err != nil {
 			return err
 		}
 	}

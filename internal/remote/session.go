@@ -10,18 +10,30 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
+	"github.com/haoch1/Shell/internal/termbuf"
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32<<10)
+		return &b
+	},
+}
+
+func copyWithPool(dst io.Writer, src io.Reader) (int64, error) {
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
 
 // JumpDialFunc acquires an authenticated *ssh.Client for a ProxyJump hop.
 // If owned is true, the caller owns the client and closes it when the child session closes.
@@ -117,15 +129,7 @@ type Session struct {
 	tunnelMu         sync.Mutex
 	tunnels          map[string]*activeTunnel
 	latencyMs        atomic.Int64
-	ringMu           sync.Mutex
-	ringBuf          []byte
-	ringPos          int
-	ringFull         bool
-	inAltScreen      bool
-	bracketedPaste   bool
-	subMu            sync.Mutex
-	subs             map[uint64]chan []byte
-	nextSubID        uint64
+	ring             termbuf.Ring
 	ptyExecMu        sync.Mutex
 	statsMu          sync.Mutex
 	prevCPU          [7]float64
@@ -155,8 +159,7 @@ func (w *outputWriter) Write(b []byte) (int, error) {
 			w.capture(b)
 		}
 		if w.output != nil {
-			cp := append([]byte(nil), b...)
-			w.output(cp)
+			w.output(termbuf.CopyChunk(b))
 		}
 		w.mu.Unlock()
 	}
@@ -164,183 +167,35 @@ func (w *outputWriter) Write(b []byte) (int, error) {
 }
 
 func (s *Session) appendRing(b []byte) {
-	if len(b) == 0 {
-		return
-	}
-	s.ringMu.Lock()
-	if s.ringBuf == nil {
-		s.ringBuf = make([]byte, ringBufferLimit)
-	}
-	if len(b) >= ringBufferLimit {
-		copy(s.ringBuf, b[len(b)-ringBufferLimit:])
-		s.ringPos = 0
-		s.ringFull = true
-		s.updateTerminalModesLocked(len(b))
-		s.ringMu.Unlock()
-		s.broadcastOutput(b)
-		return
-	}
-	n := copy(s.ringBuf[s.ringPos:], b)
-	if n < len(b) {
-		copy(s.ringBuf, b[n:])
-		s.ringPos = len(b) - n
-		s.ringFull = true
-		s.updateTerminalModesLocked(len(b))
-		s.ringMu.Unlock()
-		s.broadcastOutput(b)
-		return
-	}
-	s.ringPos += n
-	if s.ringPos == ringBufferLimit {
-		s.ringPos = 0
-		s.ringFull = true
-	}
-	s.updateTerminalModesLocked(len(b))
-	s.ringMu.Unlock()
-	s.broadcastOutput(b)
-}
-
-func (s *Session) broadcastOutput(b []byte) {
-	if len(b) == 0 {
-		return
-	}
-	s.subMu.Lock()
-	if len(s.subs) == 0 {
-		s.subMu.Unlock()
-		return
-	}
-	for _, ch := range s.subs {
-		cp := append([]byte(nil), b...)
-		select {
-		case ch <- cp:
-		default:
-		}
-	}
-	s.subMu.Unlock()
+	s.ring.Append(b)
 }
 
 // SubscribeOutput registers a non-blocking subscriber for live raw PTY output bytes.
 func (s *Session) SubscribeOutput() (<-chan []byte, func()) {
-	ch := make(chan []byte, 256)
-	s.subMu.Lock()
-	if s.subs == nil {
-		s.subs = make(map[uint64]chan []byte)
-	}
-	s.nextSubID++
-	id := s.nextSubID
-	s.subs[id] = ch
-	s.subMu.Unlock()
-	cancel := func() {
-		s.subMu.Lock()
-		delete(s.subs, id)
-		s.subMu.Unlock()
-	}
-	return ch, cancel
-}
-
-var (
-	ansiEscapeRe     = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
-	altScreenRe      = regexp.MustCompile(`\x1b\[\?(?:[0-9;]*;)?(?:1049|1047|47)(?:;[0-9;]*)?([hl])`)
-	bracketedPasteRe = regexp.MustCompile(`\x1b\[\?(?:[0-9;]*;)?2004(?:;[0-9;]*)?([hl])`)
-)
-
-func (s *Session) ringTailLocked(window int) []byte {
-	total := s.ringPos
-	if s.ringFull {
-		total = ringBufferLimit
-	}
-	if total == 0 || window <= 0 {
-		return nil
-	}
-	if window > total {
-		window = total
-	}
-	out := make([]byte, window)
-	start := s.ringPos - window
-	if start >= 0 {
-		copy(out, s.ringBuf[start:s.ringPos])
-	} else {
-		n := copy(out, s.ringBuf[ringBufferLimit+start:])
-		copy(out[n:], s.ringBuf[:s.ringPos])
-	}
-	return out
-}
-
-func (s *Session) updateTerminalModesLocked(added int) {
-	tail := s.ringTailLocked(added + 32)
-	if len(tail) == 0 || bytes.IndexByte(tail, 0x1b) < 0 {
-		return
-	}
-	if matches := altScreenRe.FindAllSubmatch(tail, -1); len(matches) > 0 {
-		last := matches[len(matches)-1][1]
-		s.inAltScreen = len(last) == 1 && last[0] == 'h'
-	}
-	if matches := bracketedPasteRe.FindAllSubmatch(tail, -1); len(matches) > 0 {
-		last := matches[len(matches)-1][1]
-		s.bracketedPaste = len(last) == 1 && last[0] == 'h'
-	}
+	return s.ring.Subscribe()
 }
 
 func (s *Session) isInAltScreen() bool {
-	s.ringMu.Lock()
-	defer s.ringMu.Unlock()
-	return s.inAltScreen
+	return s.ring.InAltScreen()
 }
 
 func (s *Session) isBracketedPaste() bool {
-	s.ringMu.Lock()
-	defer s.ringMu.Unlock()
-	return s.bracketedPaste
+	return s.ring.BracketedPaste()
 }
 
 func (s *Session) hasRingOutput() bool {
-	s.ringMu.Lock()
-	has := s.ringFull || s.ringPos > 0
-	s.ringMu.Unlock()
-	return has
-}
-
-func (s *Session) snapshotRingLocked() []byte {
-	if s.ringFull {
-		rawBytes := make([]byte, ringBufferLimit)
-		n := copy(rawBytes, s.ringBuf[s.ringPos:])
-		copy(rawBytes[n:], s.ringBuf[:s.ringPos])
-		return rawBytes
-	}
-	if s.ringPos > 0 {
-		rawBytes := make([]byte, s.ringPos)
-		copy(rawBytes, s.ringBuf[:s.ringPos])
-		return rawBytes
-	}
-	return nil
+	return s.ring.HasOutput()
 }
 
 // RecentOutput returns the last `maxLines` lines of cleaned terminal output from the session ring buffer.
 func (s *Session) RecentOutput(maxLines int) string {
-	if maxLines <= 0 || maxLines > 500 {
-		maxLines = 120
-	}
-	s.ringMu.Lock()
-	rawBytes := s.snapshotRingLocked()
-	s.ringMu.Unlock()
-
-	for len(rawBytes) > 0 && !utf8.RuneStart(rawBytes[0]) {
-		rawBytes = rawBytes[1:]
-	}
-	clean := ansiEscapeRe.ReplaceAllString(string(rawBytes), "")
-	clean = strings.ReplaceAll(clean, "\r\n", "\n")
-	clean = strings.ReplaceAll(clean, "\r", "")
-	lines := strings.Split(clean, "\n")
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
-	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	return s.ring.RecentOutput(maxLines)
 }
 
+const promptTailWindow = 4 << 10
+
 func (s *Session) lastPromptLine() string {
-	s.ringMu.Lock()
-	rawBytes := s.snapshotRingLocked()
-	s.ringMu.Unlock()
+	rawBytes := s.ring.Tail(promptTailWindow)
 	if len(rawBytes) == 0 {
 		return ""
 	}
@@ -361,10 +216,7 @@ func (s *Session) IsPromptIdle() bool {
 		return false
 	}
 
-	s.ringMu.Lock()
-	inAlt := s.inAltScreen
-	rawBytes := s.snapshotRingLocked()
-	s.ringMu.Unlock()
+	rawBytes, inAlt := s.ring.TailAndAltScreen(promptTailWindow)
 	if inAlt || len(rawBytes) == 0 {
 		return false
 	}
@@ -533,10 +385,6 @@ func expandKeyPath(path string) string {
 		}
 	}
 	return path
-}
-
-func readKey(path, passphrase string) (ssh.Signer, error) {
-	return readKeyInteractive(context.Background(), "", "", path, passphrase, nil)
 }
 
 func readKeyInteractive(ctx context.Context, host, user, path, passphrase string, ask ssh.KeyboardInteractiveChallenge) (ssh.Signer, error) {
@@ -752,7 +600,7 @@ func newJumpStream(raw net.Conn) *jumpStream {
 	local, relay := net.Pipe()
 	stream := &jumpStream{Conn: local, raw: raw}
 	pump := func(dst io.Writer, src io.Reader) {
-		_, _ = io.Copy(dst, src)
+		_, _ = copyWithPool(dst, src)
 		_ = relay.Close()
 		_ = stream.Close()
 	}
@@ -1672,6 +1520,10 @@ func (s *Session) ExecDetailed(ctx context.Context, command string, maxBytes int
 				}
 				return s.execOneShot(ctx, command, maxBytes)
 			}
+			if s.closed.Load() {
+				w.close()
+				return ExecResult{ExitCode: -1}, net.ErrClosed
+			}
 			s.execWorker = w
 		}
 		res, dispatched, err := s.execWorker.run(ctx, command, maxBytes)
@@ -1797,6 +1649,17 @@ func (s *Session) closeInternal() {
 			s.execWorker = nil
 		}
 		s.execWorkerMu.Unlock()
+	} else {
+		// client.Close() above unblocks any in-flight execWorker setup/run; ensure the
+		// worker handle is still closed once the lock is released.
+		go func() {
+			s.execWorkerMu.Lock()
+			if s.execWorker != nil {
+				s.execWorker.close()
+				s.execWorker = nil
+			}
+			s.execWorkerMu.Unlock()
+		}()
 	}
 	s.CloseAllTunnels()
 	for _, st := range s.stops {

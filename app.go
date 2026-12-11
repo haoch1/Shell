@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -21,9 +20,10 @@ import (
 	"github.com/haoch1/Shell/internal/local"
 	"github.com/haoch1/Shell/internal/localpty"
 	"github.com/haoch1/Shell/internal/remote"
+	"github.com/haoch1/Shell/internal/termbuf"
+	"github.com/haoch1/Shell/internal/winfs"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/crypto/ssh"
-	"golang.org/x/sys/windows"
 )
 
 type liveSession struct {
@@ -64,14 +64,11 @@ type App struct {
 	jumpDials        map[string]*jumpDialAttempt
 	deadJumpClients  map[*ssh.Client]struct{}
 	jumpIdleTimeout  time.Duration
-	jumpGen          uint64
-	cacheMu          sync.RWMutex
-	profCache        profileCacheState
-	profGen          uint64
-	settingsCache    settingsCacheState
-	settingsGen      uint64
-	updateMu         sync.Mutex
-	updating         bool
+	jumpGen         uint64
+	profCache       fileCache[profileSnapshot]
+	settingsCache   fileCache[local.AppSettings]
+	updateMu        sync.Mutex
+	updating        bool
 }
 
 type challengeReply struct {
@@ -133,12 +130,14 @@ func (a *App) startup(ctx context.Context) {
 	a.tray = startSystemTray(a)
 	if a.singleInstance != nil {
 		a.singleInstance.SetHandler(func() {
-			a.ShowMainWindow()
+			a.showMainWindow()
 		})
 	}
 	go func() {
-		if err := local.EnsureDefaultAutoStart(); err == nil {
-			a.invalidateSettingsCache()
+		if st, err := a.getCachedSettings(); err != nil || !st.AutoStartInitialized {
+			if err := local.EnsureDefaultAutoStart(); err == nil {
+				a.invalidateSettingsCache()
+			}
 		}
 		_ = local.SyncAutoStartPath()
 	}()
@@ -183,7 +182,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	return false
 }
 
-func (a *App) ShowMainWindow() {
+func (a *App) showMainWindow() {
 	if a.ctx == nil {
 		return
 	}
@@ -198,7 +197,7 @@ func (a *App) ShowMainWindow() {
 	focusShellWindow(trayHWND)
 }
 
-func (a *App) QuitApp() {
+func (a *App) quitApp() {
 	if !a.uninstalling.Load() {
 		a.saveWindowBounds(a.ctx)
 	}
@@ -211,13 +210,13 @@ func (a *App) QuitApp() {
 	}
 }
 
-func (a *App) ActiveSessionCount() int {
+func (a *App) activeSessionCount() int {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.live) + len(a.headless)
 }
 
-func (a *App) DisconnectAllSessions() {
+func (a *App) closeAllSessions(cancelTransfers bool) int {
 	a.mu.Lock()
 	ids := make([]string, 0, len(a.live))
 	for id := range a.live {
@@ -228,6 +227,12 @@ func (a *App) DisconnectAllSessions() {
 		headlessList = append(headlessList, e)
 		delete(a.headless, id)
 		a.clearSessionApprovalsLocked(id)
+	}
+	if cancelTransfers {
+		for tid, cancel := range a.transfers {
+			cancel()
+			delete(a.transfers, tid)
+		}
 	}
 	a.mu.Unlock()
 	for _, id := range ids {
@@ -247,43 +252,13 @@ func (a *App) DisconnectAllSessions() {
 		}
 	}
 	a.closeAllPooledJumps()
-	total := len(ids) + len(headlessList)
+	return len(ids) + len(headlessList)
+}
+
+func (a *App) disconnectAllSessions() {
+	total := a.closeAllSessions(false)
 	if a.ctx != nil && total > 0 {
 		runtime.EventsEmit(a.ctx, "shell:notice", fmt.Sprintf("已关闭 %d 个终端会话", total))
-	}
-}
-
-func (a *App) ToggleMCPFromTray() {
-	cfg, err := local.LoadAgentConfig()
-	if err != nil {
-		return
-	}
-	cfg.Enabled = !cfg.Enabled
-	st, err := a.SaveAgentConfig(cfg)
-	if err != nil {
-		return
-	}
-	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "agent:status", st)
-		if st.Running {
-			runtime.EventsEmit(a.ctx, "shell:notice", fmt.Sprintf("MCP 服务已开启 (127.0.0.1:%d)", st.Port))
-		} else {
-			runtime.EventsEmit(a.ctx, "shell:notice", "MCP 服务已暂停")
-		}
-	}
-}
-
-func (a *App) ToggleCloseToTray() {
-	saved, err := local.UpdateSettings(func(st *local.AppSettings) error {
-		st.CloseToTray = !st.CloseToTray
-		return nil
-	})
-	if err != nil {
-		return
-	}
-	a.invalidateSettingsCache()
-	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "shell:settings_updated", saved)
 	}
 }
 
@@ -298,39 +273,7 @@ func (a *App) stopRuntimeServices(clearBridge bool) {
 		a.ws.Stop()
 	}
 	a.stopAgentBridge(clearBridge)
-	a.mu.Lock()
-	ids := make([]string, 0, len(a.live))
-	for id := range a.live {
-		ids = append(ids, id)
-	}
-	headlessList := make([]*liveSession, 0, len(a.headless))
-	for id, e := range a.headless {
-		headlessList = append(headlessList, e)
-		delete(a.headless, id)
-		a.clearSessionApprovalsLocked(id)
-	}
-	for tid, cancel := range a.transfers {
-		cancel()
-		delete(a.transfers, tid)
-	}
-	a.mu.Unlock()
-	for _, id := range ids {
-		a.Disconnect(id)
-	}
-	for _, e := range headlessList {
-		if e != nil {
-			if e.cancel != nil {
-				e.cancel()
-			}
-			if e.session != nil {
-				e.session.Close()
-			}
-			if e.localPTY != nil {
-				_ = e.localPTY.Close()
-			}
-		}
-	}
-	a.closeAllPooledJumps()
+	a.closeAllSessions(true)
 }
 
 func (a *App) shutdown(context.Context) {
@@ -381,10 +324,10 @@ func (a *App) UninstallAndQuit(removeData bool) error {
 	if a.ctx != nil {
 		go func() {
 			time.Sleep(80 * time.Millisecond)
-			a.QuitApp()
+			a.quitApp()
 		}()
 	} else {
-		a.QuitApp()
+		a.quitApp()
 	}
 	return nil
 }
@@ -408,7 +351,7 @@ func (a *App) OpenDataDir() error {
 		return err
 	}
 	_ = os.MkdirAll(dir, 0700)
-	return exec.Command("explorer.exe", dir).Start()
+	return openInExplorer(dir, false)
 }
 
 // --- Profiles ---
@@ -442,14 +385,7 @@ type ProfileView struct {
 	Remembered       bool               `json:"remembered"`
 }
 
-func view(p local.Profile) (ProfileView, error) {
-	saved, err := local.HasSecret(p.ID)
-	hasProxyPassword := p.HasProxyPassword
-	if !hasProxyPassword && (p.ProxyType == "socks5" || p.ProxyType == "http") && p.ID != "" {
-		if ok, pErr := local.HasProxySecret(p.ID); pErr == nil {
-			hasProxyPassword = ok
-		}
-	}
+func toProfileView(p local.Profile, remembered, hasProxyPassword bool) ProfileView {
 	return ProfileView{
 		ID:               p.ID,
 		Name:             p.Name,
@@ -476,14 +412,18 @@ func view(p local.Profile) (ProfileView, error) {
 		AgentAccess:      p.AgentAccess,
 		Tunnels:          p.Tunnels,
 		LastUsedAt:       p.LastUsedAt,
-		Remembered:       saved,
-	}, err
+		Remembered:       remembered,
+	}
 }
 
-func (a *App) Profiles() ([]ProfileView, error) {
-	rows, err := a.getCachedProfiles()
-	if err != nil {
-		return nil, err
+func view(p local.Profile) (ProfileView, error) {
+	saved, hasProxy, err := local.SecretFlagsForProfile(p)
+	return toProfileView(p, saved, p.HasProxyPassword || hasProxy), err
+}
+
+func profileViewsBatch(rows []local.Profile) ([]ProfileView, error) {
+	if len(rows) == 0 {
+		return []ProfileView{}, nil
 	}
 	ids := make([]string, 0, len(rows)*2)
 	for _, p := range rows {
@@ -502,36 +442,17 @@ func (a *App) Profiles() ([]ProfileView, error) {
 		if !hasProxyPassword && (p.ProxyType == "socks5" || p.ProxyType == "http") {
 			hasProxyPassword = savedMap["proxy:"+p.ID]
 		}
-		result = append(result, ProfileView{
-			ID:               p.ID,
-			Name:             p.Name,
-			Group:            p.Group,
-			Tags:             p.Tags,
-			Color:            p.Color,
-			Icon:             p.Icon,
-			Pinned:           p.Pinned,
-			Host:             p.Host,
-			Port:             p.Port,
-			User:             p.User,
-			Auth:             p.Auth,
-			KeyPath:          p.KeyPath,
-			JumpHostID:       p.JumpHostID,
-			ProxyType:        p.ProxyType,
-			ProxyHost:        p.ProxyHost,
-			ProxyPort:        p.ProxyPort,
-			ProxyUser:        p.ProxyUser,
-			HasProxyPassword: hasProxyPassword,
-			ForwardAgent:     p.ForwardAgent,
-			KeepAliveSec:     p.KeepAliveSec,
-			StartupCommand:   p.StartupCommand,
-			Notes:            p.Notes,
-			AgentAccess:      p.AgentAccess,
-			Tunnels:          p.Tunnels,
-			LastUsedAt:       p.LastUsedAt,
-			Remembered:       savedMap[p.ID],
-		})
+		result = append(result, toProfileView(p, savedMap[p.ID], hasProxyPassword))
 	}
 	return result, nil
+}
+
+func (a *App) Profiles() ([]ProfileView, error) {
+	rows, err := a.getCachedProfiles()
+	if err != nil {
+		return nil, err
+	}
+	return profileViewsBatch(rows)
 }
 
 func preserveProxyPasswordFlag(p *local.Profile) {
@@ -570,35 +491,13 @@ func (a *App) GetProfileSecret(id string) (string, error) {
 }
 
 func (a *App) SaveProfileWithSecret(p local.Profile, secret string, remember bool, keepExisting bool) (ProfileView, error) {
-	carriedSecret := secret
-	if carriedSecret == "" && keepExisting && remember && p.ID != "" && (p.Auth == "password" || p.Auth == "key") {
-		old, ok, err := local.GetProfile(p.ID)
-		if err != nil {
-			return ProfileView{}, err
-		}
-		if ok {
-			carriedSecret, err = local.LoadSecret(old)
-			if err != nil {
-				return ProfileView{}, err
-			}
-		}
-	}
-	preserveProxyPasswordFlag(&p)
-	saved, err := local.SaveProfile(p)
+	saved, hasSecret, hasProxySecret, err := local.SaveProfileWithSecret(p, secret, remember, keepExisting)
 	if err != nil {
 		return ProfileView{}, err
 	}
 	a.invalidateProfileCache()
 	a.retirePooledJumpsByProfile(saved.ID)
-	if remember && (saved.Auth == "password" || saved.Auth == "key") && carriedSecret != "" {
-		err = local.RememberSecret(saved, carriedSecret)
-	} else {
-		err = local.ForgetProfileSecret(saved)
-	}
-	if err != nil {
-		return ProfileView{}, err
-	}
-	return view(saved)
+	return toProfileView(saved, hasSecret, saved.HasProxyPassword || hasProxySecret), nil
 }
 
 func (a *App) DuplicateProfile(id string) (ProfileView, error) {
@@ -646,16 +545,21 @@ func (a *App) ForgetSecret(id string) error {
 	return err
 }
 
-func (a *App) SaveProxySecret(profileID, secret string) error {
-	if err := local.SaveProxySecret(profileID, secret); err != nil {
-		return err
-	}
-	a.invalidateProfileCache()
+func (a *App) retireProxyJumps(profileID string) {
 	if id := strings.TrimSpace(profileID); id == "" || strings.EqualFold(id, "global") {
 		a.retirePooledJumpsByProfile("")
 	} else {
 		a.retirePooledJumpsByProfile(id)
 	}
+}
+
+func (a *App) SaveProxySecret(profileID, secret string) error {
+	if err := local.SaveProxySecret(profileID, secret); err != nil {
+		return err
+	}
+	a.invalidateProfileCache()
+	invalidateUpdaterProxyCache()
+	a.retireProxyJumps(profileID)
 	return nil
 }
 
@@ -668,11 +572,8 @@ func (a *App) DeleteProxySecret(profileID string) error {
 		return err
 	}
 	a.invalidateProfileCache()
-	if id := strings.TrimSpace(profileID); id == "" || strings.EqualFold(id, "global") {
-		a.retirePooledJumpsByProfile("")
-	} else {
-		a.retirePooledJumpsByProfile(id)
-	}
+	invalidateUpdaterProxyCache()
+	a.retireProxyJumps(profileID)
 	return nil
 }
 
@@ -686,28 +587,6 @@ func (a *App) PickKey() (string, error) {
 		Title:            "选择 SSH 私钥",
 		DefaultDirectory: defaultDir,
 	})
-}
-
-// --- OpenSSH Config Import ---
-
-func (a *App) DiscoverSSHConfig() ([]local.SSHConfigHost, error) {
-	return local.DiscoverSSHConfig()
-}
-
-func (a *App) ImportSSHConfig(entries []local.SSHConfigHost, group string) ([]ProfileView, error) {
-	saved, err := local.ImportSSHConfigEntries(entries, group)
-	if err != nil {
-		return nil, err
-	}
-	a.invalidateProfileCache()
-	out := make([]ProfileView, 0, len(saved))
-	for _, p := range saved {
-		v, err := view(p)
-		if err == nil {
-			out = append(out, v)
-		}
-	}
-	return out, nil
 }
 
 // --- SSH Connection & Auth ---
@@ -1015,12 +894,7 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 			}
 		},
 		Output: func(data []byte) {
-			if a.ws != nil && a.ws.SendOutput(id, data) {
-				return
-			}
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "ssh:data", id, base64.StdEncoding.EncodeToString(data))
-			}
+			a.sendTerminalOutput(id, data)
 		},
 		Latency: func(ms int64) {
 			if a.ctx != nil {
@@ -1285,12 +1159,7 @@ func (a *App) StartLocalTerminal(id, shellID, cwd string, cols, rows int) (local
 		Cols:    cols,
 		Rows:    rows,
 		OnOutput: func(data []byte) {
-			if a.ws != nil && a.ws.SendOutput(id, data) {
-				return
-			}
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "ssh:data", id, base64.StdEncoding.EncodeToString(data))
-			}
+			a.sendTerminalOutput(id, data)
 		},
 		OnExit: func(exitCode int, exitErr error) {
 			exited.Store(true)
@@ -1411,49 +1280,18 @@ var saveTranscriptDialog = func(ctx context.Context, opts runtime.SaveDialogOpti
 	return runtime.SaveFileDialog(ctx, opts)
 }
 
-func writeTranscriptAtomic(dest string, data []byte) error {
-	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return err
+func (a *App) sendTerminalOutput(sessionID string, data []byte) {
+	if a.ws != nil && a.ws.SendOutput(sessionID, data) {
+		return
 	}
-	tmp, err := os.CreateTemp(dir, ".shell-transcript-*.tmp")
-	if err != nil {
-		return err
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "ssh:data", sessionID, base64.StdEncoding.EncodeToString(data))
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	termbuf.PutChunk(data)
+}
 
-	_, writeErr := tmp.Write(data)
-	if writeErr == nil {
-		writeErr = tmp.Sync()
-	}
-	closeErr := tmp.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	from, err := windows.UTF16PtrFromString(tmpPath)
-	if err != nil {
-		return err
-	}
-	to, err := windows.UTF16PtrFromString(dest)
-	if err != nil {
-		return err
-	}
-	var moveErr error
-	for attempt := 0; attempt < 6; attempt++ {
-		moveErr = windows.MoveFileEx(from, to, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
-		if moveErr == nil {
-			return nil
-		}
-		if !errors.Is(moveErr, windows.ERROR_ACCESS_DENIED) && !errors.Is(moveErr, windows.ERROR_SHARING_VIOLATION) {
-			return moveErr
-		}
-		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
-	}
-	return moveErr
+func writeTranscriptAtomic(dest string, data []byte) error {
+	return winfs.WriteAtomic(dest, data)
 }
 
 func (a *App) SaveTranscript(defaultName, content string) (string, error) {
@@ -1565,67 +1403,25 @@ func (a *App) UploadLocalPaths(id, dir string, paths []string, overwrite bool) (
 		}
 		leaf := filepath.Base(filepath.Clean(localPath))
 		target := path.Join(dir, leaf)
-		tid, ctx, cleanup := a.registerTransfer()
-		speed := newTransferSpeedTracker()
-
+		var upErr error
 		if info.IsDir() {
-			a.emitTransferRich(tid, id, leaf, "upload", 0, 0, 0, "running", "", localPath, target, "")
-			var lastDone, lastTotal int64
-			var lastItem string
-			lastEmit := time.Time{}
-			_, upErr := s.UploadDir(ctx, localPath, target, overwrite, func(done, total int64, currentItem string) {
-				lastDone = done
-				if total > 0 {
-					lastTotal = total
-				}
-				now := time.Now()
-				if currentItem == lastItem && !lastEmit.IsZero() && now.Sub(lastEmit) < 80*time.Millisecond && done < total {
-					return
-				}
-				lastItem = currentItem
-				lastEmit = now
-				a.emitTransferRich(tid, id, leaf, "upload", done, total, speed.sample(done), "running", "", localPath, target, currentItem)
+			upErr = a.runTrackedTransfer(id, leaf, "upload", localPath, target, 0, true, func(ctx context.Context, report func(int64, int64, string)) error {
+				_, err := s.UploadDir(ctx, localPath, target, overwrite, report)
+				return err
 			})
-			cleanup()
-			if upErr != nil {
-				status := "error"
-				if errors.Is(upErr, context.Canceled) {
-					status = "canceled"
-				}
-				a.emitTransferRich(tid, id, leaf, "upload", lastDone, lastTotal, 0, status, upErr.Error(), localPath, target, lastItem)
-				if firstErr == nil {
-					firstErr = upErr
-				}
-				continue
-			}
-			finalTotal := lastTotal
-			if finalTotal <= 0 {
-				finalTotal = lastDone
-			}
-			a.emitTransferRich(tid, id, leaf, "upload", finalTotal, finalTotal, speed.final(finalTotal), "done", "", localPath, target, "")
-			uploaded = append(uploaded, target)
-			continue
+		} else {
+			upErr = a.runTrackedTransfer(id, leaf, "upload", localPath, target, info.Size(), false, func(ctx context.Context, report func(int64, int64, string)) error {
+				return s.UploadFile(ctx, localPath, target, overwrite, func(done, total int64) {
+					report(done, total, "")
+				})
+			})
 		}
-
-		a.emitTransferRich(tid, id, leaf, "upload", 0, info.Size(), 0, "running", "", localPath, target, "")
-		var lastDone int64
-		upErr := s.UploadFile(ctx, localPath, target, overwrite, func(done, total int64) {
-			lastDone = done
-			a.emitTransferRich(tid, id, leaf, "upload", done, total, speed.sample(done), "running", "", localPath, target, "")
-		})
-		cleanup()
 		if upErr != nil {
-			status := "error"
-			if errors.Is(upErr, context.Canceled) {
-				status = "canceled"
-			}
-			a.emitTransferRich(tid, id, leaf, "upload", lastDone, info.Size(), 0, status, upErr.Error(), localPath, target, "")
 			if firstErr == nil {
 				firstErr = upErr
 			}
 			continue
 		}
-		a.emitTransferRich(tid, id, leaf, "upload", info.Size(), info.Size(), speed.final(info.Size()), "done", "", localPath, target, "")
 		uploaded = append(uploaded, target)
 	}
 	return uploaded, firstErr

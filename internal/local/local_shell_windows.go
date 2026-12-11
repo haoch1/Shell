@@ -8,17 +8,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 
+	"github.com/haoch1/Shell/internal/termbuf"
 	"golang.org/x/sys/windows"
 )
-
-var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 
 // localProcessJob binds a hidden local shell child process tree to a single Windows Job Object
 // so cancelling the context kills the root shell and every child it spawned.
@@ -227,8 +225,8 @@ func RunLocalShellCommand(ctx context.Context, shellCmd string, shellID string, 
 	}
 	waitErr := cmd.Wait()
 	durationMs = time.Since(start).Milliseconds()
-	stdout = ansiEscapeRe.ReplaceAllString(outBuf.buf.String(), "")
-	stderr = ansiEscapeRe.ReplaceAllString(errBuf.buf.String(), "")
+	stdout = termbuf.StripANSI(outBuf.buf.String())
+	stderr = termbuf.StripANSI(errBuf.buf.String())
 	if waitErr != nil {
 		if ctx.Err() != nil {
 			return stdout, stderr, -1, durationMs, ctx.Err()

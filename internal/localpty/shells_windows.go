@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -25,9 +27,40 @@ type ShellProfile struct {
 	IsDefault bool     `json:"isDefault,omitempty"`
 }
 
+const shellDetectCacheTTL = 30 * time.Second
+
+var (
+	shellCacheMu  sync.Mutex
+	shellCacheAt  time.Time
+	shellCacheVal []ShellProfile
+)
+
+func cloneShellProfiles(in []ShellProfile) []ShellProfile {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]ShellProfile, len(in))
+	for i, p := range in {
+		if len(p.Args) > 0 {
+			p.Args = append([]string(nil), p.Args...)
+		}
+		out[i] = p
+	}
+	return out
+}
+
 // DetectShells discovers installed local Windows shells and WSL distributions using pure
-// filesystem and registry lookups (never spawns subprocesses).
+// filesystem and registry lookups (never spawns subprocesses), cached briefly to avoid
+// redundant registry/PATH probes on repeated opens.
 func DetectShells() []ShellProfile {
+	shellCacheMu.Lock()
+	if !shellCacheAt.IsZero() && time.Since(shellCacheAt) < shellDetectCacheTTL {
+		cached := cloneShellProfiles(shellCacheVal)
+		shellCacheMu.Unlock()
+		return cached
+	}
+	shellCacheMu.Unlock()
+
 	var profiles []ShellProfile
 
 	if p := detectPwsh(); p != "" {
@@ -79,7 +112,35 @@ func DetectShells() []ShellProfile {
 	if len(profiles) > 0 {
 		profiles[0].IsDefault = true
 	}
+
+	shellCacheMu.Lock()
+	shellCacheVal = cloneShellProfiles(profiles)
+	shellCacheAt = time.Now()
+	shellCacheMu.Unlock()
 	return profiles
+}
+
+func defaultShell(shells []ShellProfile) ShellProfile {
+	for _, s := range shells {
+		if s.IsDefault {
+			return s
+		}
+	}
+	return shells[0]
+}
+
+func findShellByID(shells []ShellProfile, id string) (ShellProfile, bool) {
+	for _, s := range shells {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	for _, s := range shells {
+		if strings.EqualFold(s.ID, id) {
+			return s, true
+		}
+	}
+	return ShellProfile{}, false
 }
 
 // ResolveShell returns the ShellProfile matching shellID, or the default shell if shellID is empty.
@@ -90,36 +151,27 @@ func ResolveShell(shellID string) (ShellProfile, error) {
 		return ShellProfile{}, errors.New("未在系统中检测到可用的本地终端 Shell")
 	}
 	if id == "" {
-		for _, s := range shells {
-			if s.IsDefault {
-				return s, nil
-			}
-		}
-		return shells[0], nil
+		return defaultShell(shells), nil
 	}
-	for _, s := range shells {
-		if s.ID == id {
-			return s, nil
-		}
-	}
-	for _, s := range shells {
-		if strings.EqualFold(s.ID, id) {
-			return s, nil
-		}
+	if s, ok := findShellByID(shells, id); ok {
+		return s, nil
 	}
 	return ShellProfile{}, fmt.Errorf("未找到指定的本地终端：%s", id)
 }
 
 // ResolveShellOrDefault resolves preferredID if available, otherwise gracefully falls back
-// to the current system default shell.
+// to the current system default shell in a single DetectShells lookup.
 func ResolveShellOrDefault(preferredID string) (ShellProfile, error) {
-	id := strings.TrimSpace(preferredID)
-	if id != "" {
-		if s, err := ResolveShell(id); err == nil {
+	shells := DetectShells()
+	if len(shells) == 0 {
+		return ShellProfile{}, errors.New("未在系统中检测到可用的本地终端 Shell")
+	}
+	if id := strings.TrimSpace(preferredID); id != "" {
+		if s, ok := findShellByID(shells, id); ok {
 			return s, nil
 		}
 	}
-	return ResolveShell("")
+	return defaultShell(shells), nil
 }
 
 func systemRoot() string {
@@ -197,18 +249,17 @@ func detectPwsh() string {
 }
 
 func detectWindowsPowerShell() string {
-	return firstExistingFile(
-		filepath.Join(systemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-		lookPathSafe("powershell.exe"),
-	)
+	if p := firstExistingFile(filepath.Join(systemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")); p != "" {
+		return p
+	}
+	return firstExistingFile(lookPathSafe("powershell.exe"))
 }
 
 func detectCmd() string {
-	return firstExistingFile(
-		os.Getenv("COMSPEC"),
-		filepath.Join(systemRoot(), "System32", "cmd.exe"),
-		lookPathSafe("cmd.exe"),
-	)
+	if p := firstExistingFile(os.Getenv("COMSPEC"), filepath.Join(systemRoot(), "System32", "cmd.exe")); p != "" {
+		return p
+	}
+	return firstExistingFile(lookPathSafe("cmd.exe"))
 }
 
 func readRegistryString(root registry.Key, subkey, valueName string) string {

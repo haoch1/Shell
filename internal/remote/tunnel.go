@@ -271,6 +271,19 @@ func (s *Session) serveTunnel(t *activeTunnel) {
 	}
 }
 
+type countingWriter struct {
+	w       io.Writer
+	counter *atomic.Int64
+}
+
+func (cw countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	if n > 0 {
+		cw.counter.Add(int64(n))
+	}
+	return n, err
+}
+
 func (t *activeTunnel) pipe(a, b net.Conn) {
 	if !t.track(b) {
 		return
@@ -283,16 +296,14 @@ func (t *activeTunnel) pipe(a, b net.Conn) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(b, a)
-		t.bytesOut.Add(n)
+		_, _ = copyWithPool(countingWriter{w: b, counter: &t.bytesOut}, a)
 		if tc, ok := b.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(a, b)
-		t.bytesIn.Add(n)
+		_, _ = copyWithPool(countingWriter{w: a, counter: &t.bytesIn}, b)
 		if tc, ok := a.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		}
@@ -303,11 +314,11 @@ func (t *activeTunnel) pipe(a, b net.Conn) {
 // handleSOCKS5 implements a minimal RFC 1928 SOCKS5 CONNECT proxy over the SSH connection.
 func (s *Session) handleSOCKS5(t *activeTunnel, c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(15 * time.Second))
-	hdr := make([]byte, 2)
-	if _, err := io.ReadFull(c, hdr); err != nil || hdr[0] != 0x05 {
+	var buf [260]byte
+	if _, err := io.ReadFull(c, buf[:2]); err != nil || buf[0] != 0x05 {
 		return
 	}
-	methods := make([]byte, int(hdr[1]))
+	methods := buf[:int(buf[1])]
 	if _, err := io.ReadFull(c, methods); err != nil {
 		return
 	}
@@ -319,44 +330,39 @@ func (s *Session) handleSOCKS5(t *activeTunnel, c net.Conn) {
 	if _, err := c.Write([]byte{0x05, 0x00}); err != nil {
 		return
 	}
-	req := make([]byte, 4)
-	if _, err := io.ReadFull(c, req); err != nil || req[0] != 0x05 || req[1] != 0x01 {
+	if _, err := io.ReadFull(c, buf[:4]); err != nil || buf[0] != 0x05 || buf[1] != 0x01 {
 		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
 	var host string
-	switch req[3] {
+	switch buf[3] {
 	case 0x01: // IPv4
-		addr := make([]byte, 4)
-		if _, err := io.ReadFull(c, addr); err != nil {
+		if _, err := io.ReadFull(c, buf[:4]); err != nil {
 			return
 		}
-		host = net.IP(addr).String()
+		host = net.IP(buf[:4]).String()
 	case 0x03: // Domain
-		var l [1]byte
-		if _, err := io.ReadFull(c, l[:]); err != nil {
+		if _, err := io.ReadFull(c, buf[:1]); err != nil {
 			return
 		}
-		dom := make([]byte, int(l[0]))
+		dom := buf[:int(buf[0])]
 		if _, err := io.ReadFull(c, dom); err != nil {
 			return
 		}
 		host = string(dom)
 	case 0x04: // IPv6
-		addr := make([]byte, 16)
-		if _, err := io.ReadFull(c, addr); err != nil {
+		if _, err := io.ReadFull(c, buf[:16]); err != nil {
 			return
 		}
-		host = net.IP(addr).String()
+		host = net.IP(buf[:16]).String()
 	default:
 		_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	var portBuf [2]byte
-	if _, err := io.ReadFull(c, portBuf[:]); err != nil {
+	if _, err := io.ReadFull(c, buf[:2]); err != nil {
 		return
 	}
-	port := int(binary.BigEndian.Uint16(portBuf[:]))
+	port := int(binary.BigEndian.Uint16(buf[:2]))
 	if host == "" || port == 0 {
 		_, _ = c.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return

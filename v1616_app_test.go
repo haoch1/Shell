@@ -489,7 +489,7 @@ func TestAppTestConnectionValidationAndLiveSSH(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("LOCALAPPDATA", root)
 	app := newApp()
-	defer app.DisconnectAllSessions()
+	defer app.disconnectAllSessions()
 
 	// 1. Validation failures (must fail fast without dialing).
 	invalidProfiles := []local.Profile{

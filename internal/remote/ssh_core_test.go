@@ -18,6 +18,10 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func readKey(path, passphrase string) (ssh.Signer, error) {
+	return readKeyInteractive(context.Background(), "", "", path, passphrase, nil)
+}
+
 func TestSSHCoreHostKeyChangedRecovery(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	host1, _ := signer(t)

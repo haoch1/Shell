@@ -2,25 +2,8 @@
 
 package security
 
-import (
-	"errors"
-	"os"
-	"time"
-
-	"golang.org/x/sys/windows"
-)
+import "github.com/haoch1/Shell/internal/winfs"
 
 func replaceAuditFile(tmpName, dest string) error {
-	var err error
-	for attempt := 0; attempt < 6; attempt++ {
-		err = os.Rename(tmpName, dest)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return err
-		}
-		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
-	}
-	return err
+	return winfs.ReplaceFile(tmpName, dest)
 }

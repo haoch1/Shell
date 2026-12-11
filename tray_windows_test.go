@@ -152,3 +152,20 @@ func TestTrayRestoreDebounce(t *testing.T) {
 		t.Fatal("click after debounce window should trigger restore")
 	}
 }
+
+func TestTrayCallbacksReusedWithoutLeak(t *testing.T) {
+	cb1 := getEnumMainWinCallback()
+	cb2 := getEnumMainWinCallback()
+	if cb1 == 0 || cb1 != cb2 {
+		t.Fatalf("expected stable reused EnumWindows callback pointer, got 0x%x vs 0x%x", cb1, cb2)
+	}
+	w1 := getTrayWndProcCallback()
+	w2 := getTrayWndProcCallback()
+	if w1 == 0 || w1 != w2 {
+		t.Fatalf("expected stable reused trayWndProc callback pointer, got 0x%x vs 0x%x", w1, w2)
+	}
+	// Calling findOwnMainWindow many times must reuse the single callback slot without exhausting Go's table.
+	for i := 0; i < 64; i++ {
+		_ = findOwnMainWindow(0, "NonExistentWindowTitleForLeakCheck")
+	}
+}

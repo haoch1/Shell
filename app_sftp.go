@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/haoch1/Shell/internal/remote"
+	"github.com/haoch1/Shell/internal/winfs"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -82,46 +83,93 @@ func sanitizeWinName(name string) string {
 	if cleaned == "" || cleaned == "." || cleaned == ".." {
 		return "download"
 	}
-	base := cleaned
-	if dot := strings.IndexByte(base, '.'); dot >= 0 {
-		base = base[:dot]
-	}
-	switch strings.ToUpper(base) {
-	case "CON", "PRN", "AUX", "NUL",
-		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+	if winfs.IsReservedName(cleaned) {
 		return "_" + cleaned
 	}
 	return cleaned
+}
+
+type transferProgressEvent struct {
+	TransferID  string `json:"transferId"`
+	SessionID   string `json:"sessionId"`
+	Name        string `json:"name"`
+	Direction   string `json:"direction"`
+	Transferred int64  `json:"transferred"`
+	Total       int64  `json:"total"`
+	SpeedBps    int64  `json:"speedBps,omitempty"`
+	Status      string `json:"status"`
+	Error       string `json:"error"`
+	LocalPath   string `json:"localPath,omitempty"`
+	RemotePath  string `json:"remotePath,omitempty"`
+	CurrentItem string `json:"currentItem,omitempty"`
 }
 
 func (a *App) emitTransferRich(tid, sessionID, name, direction string, transferred, total, speedBps int64, status, errMsg, localPath, remotePath, currentItem string) {
 	if a.ctx == nil {
 		return
 	}
-	payload := map[string]any{
-		"transferId":  tid,
-		"sessionId":   sessionID,
-		"name":        name,
-		"direction":   direction,
-		"transferred": transferred,
-		"total":       total,
-		"status":      status,
-		"error":       errMsg,
+	runtime.EventsEmit(a.ctx, "sftp:progress", transferProgressEvent{
+		TransferID:  tid,
+		SessionID:   sessionID,
+		Name:        name,
+		Direction:   direction,
+		Transferred: transferred,
+		Total:       total,
+		SpeedBps:    speedBps,
+		Status:      status,
+		Error:       errMsg,
+		LocalPath:   localPath,
+		RemotePath:  remotePath,
+		CurrentItem: currentItem,
+	})
+}
+
+func (a *App) runTrackedTransfer(
+	sessionID, label, direction, localPath, remotePath string,
+	initialTotal int64,
+	throttleDir bool,
+	run func(ctx context.Context, report func(done, total int64, currentItem string)) error,
+) error {
+	tid, ctx, cleanup := a.registerTransfer()
+	defer cleanup()
+
+	speed := newTransferSpeedTracker()
+	a.emitTransferRich(tid, sessionID, label, direction, 0, initialTotal, 0, "running", "", localPath, remotePath, "")
+
+	var lastDone int64
+	lastTotal := initialTotal
+	var lastItem string
+	var lastEmit time.Time
+
+	err := run(ctx, func(done, total int64, currentItem string) {
+		lastDone = done
+		if total > 0 {
+			lastTotal = total
+		}
+		if throttleDir {
+			now := time.Now()
+			if currentItem == lastItem && !lastEmit.IsZero() && now.Sub(lastEmit) < 80*time.Millisecond && done < total {
+				return
+			}
+			lastItem = currentItem
+			lastEmit = now
+		}
+		a.emitTransferRich(tid, sessionID, label, direction, done, total, speed.sample(done), "running", "", localPath, remotePath, currentItem)
+	})
+	if err != nil {
+		status := "error"
+		if errors.Is(err, context.Canceled) {
+			status = "canceled"
+		}
+		a.emitTransferRich(tid, sessionID, label, direction, lastDone, lastTotal, 0, status, err.Error(), localPath, remotePath, lastItem)
+		return err
 	}
-	if speedBps > 0 {
-		payload["speedBps"] = speedBps
+	finalTotal := lastTotal
+	if finalTotal <= 0 {
+		finalTotal = lastDone
 	}
-	if localPath != "" {
-		payload["localPath"] = localPath
-	}
-	if remotePath != "" {
-		payload["remotePath"] = remotePath
-	}
-	if currentItem != "" {
-		payload["currentItem"] = currentItem
-	}
-	runtime.EventsEmit(a.ctx, "sftp:progress", payload)
+	a.emitTransferRich(tid, sessionID, label, direction, finalTotal, finalTotal, speed.final(finalTotal), "done", "", localPath, remotePath, "")
+	return nil
 }
 
 func (a *App) PickUploadFolder() (string, error) {
@@ -131,74 +179,18 @@ func (a *App) PickUploadFolder() (string, error) {
 }
 
 func (a *App) downloadRemoteDirInto(s *remote.Session, id, remoteDir, destDir, label string) error {
-	tid, ctx, cleanup := a.registerTransfer()
-	defer cleanup()
-
-	speed := newTransferSpeedTracker()
-	a.emitTransferRich(tid, id, label, "download", 0, 0, 0, "running", "", destDir, remoteDir, "")
-
-	var lastDone, lastTotal int64
-	var lastItem string
-	lastEmit := time.Time{}
-
-	_, err := s.DownloadDir(ctx, remoteDir, destDir, true, func(done, total int64, currentItem string) {
-		lastDone = done
-		if total > 0 {
-			lastTotal = total
-		}
-		now := time.Now()
-		if currentItem == lastItem && !lastEmit.IsZero() && now.Sub(lastEmit) < 80*time.Millisecond && done < total {
-			return
-		}
-		lastItem = currentItem
-		lastEmit = now
-		a.emitTransferRich(tid, id, label, "download", done, total, speed.sample(done), "running", "", destDir, remoteDir, currentItem)
-	})
-	if err != nil {
-		status := "error"
-		if errors.Is(err, context.Canceled) {
-			status = "canceled"
-		}
-		a.emitTransferRich(tid, id, label, "download", lastDone, lastTotal, 0, status, err.Error(), destDir, remoteDir, lastItem)
+	return a.runTrackedTransfer(id, label, "download", destDir, remoteDir, 0, true, func(ctx context.Context, report func(int64, int64, string)) error {
+		_, err := s.DownloadDir(ctx, remoteDir, destDir, true, report)
 		return err
-	}
-	finalTotal := lastTotal
-	if finalTotal <= 0 {
-		finalTotal = lastDone
-	}
-	a.emitTransferRich(tid, id, label, "download", finalTotal, finalTotal, speed.final(finalTotal), "done", "", destDir, remoteDir, "")
-	return nil
+	})
 }
 
 func (a *App) downloadRemoteFileInto(s *remote.Session, id, remotePath, localPath, label string) error {
-	tid, ctx, cleanup := a.registerTransfer()
-	defer cleanup()
-
-	speed := newTransferSpeedTracker()
-	a.emitTransferRich(tid, id, label, "download", 0, 0, 0, "running", "", localPath, remotePath, "")
-
-	var lastDone, lastTotal int64
-	err := s.DownloadFile(ctx, remotePath, localPath, true, func(done, total int64) {
-		lastDone = done
-		if total > 0 {
-			lastTotal = total
-		}
-		a.emitTransferRich(tid, id, label, "download", done, total, speed.sample(done), "running", "", localPath, remotePath, "")
+	return a.runTrackedTransfer(id, label, "download", localPath, remotePath, 0, false, func(ctx context.Context, report func(int64, int64, string)) error {
+		return s.DownloadFile(ctx, remotePath, localPath, true, func(done, total int64) {
+			report(done, total, "")
+		})
 	})
-	if err != nil {
-		status := "error"
-		if errors.Is(err, context.Canceled) {
-			status = "canceled"
-		}
-		a.emitTransferRich(tid, id, label, "download", lastDone, lastTotal, 0, status, err.Error(), localPath, remotePath, "")
-		return err
-	}
-	finalTotal := lastTotal
-	if finalTotal <= 0 {
-		finalTotal = lastDone
-	}
-	a.emitTransferRich(tid, id, label, "download", finalTotal, finalTotal, speed.final(finalTotal), "done", "", localPath, remotePath, "")
-	return nil
 }
 
 func (a *App) DownloadDirectory(id, remoteDir string) (string, error) {
@@ -372,11 +364,7 @@ func validateRevealLocalPath(localPath string) (string, os.FileInfo, error) {
 	return absPath, info, nil
 }
 
-func (a *App) RevealLocalPath(localPath string) error {
-	absPath, info, err := validateRevealLocalPath(localPath)
-	if err != nil {
-		return err
-	}
+func openInExplorer(absPath string, selectFile bool) error {
 	explorer := "explorer.exe"
 	if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
 		candidate := filepath.Join(sysRoot, "explorer.exe")
@@ -385,15 +373,28 @@ func (a *App) RevealLocalPath(localPath string) error {
 		}
 	}
 	var cmd *exec.Cmd
-	if info.IsDir() {
-		cmd = exec.Command(explorer, absPath)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	} else {
+	if selectFile {
 		cmd = exec.Command(explorer)
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			HideWindow: true,
 			CmdLine:    fmt.Sprintf(`"%s" /select,"%s"`, explorer, absPath),
 		}
+	} else {
+		cmd = exec.Command(explorer, absPath)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// Reap the launcher child process so its Windows process handle is released promptly.
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+func (a *App) RevealLocalPath(localPath string) error {
+	absPath, info, err := validateRevealLocalPath(localPath)
+	if err != nil {
+		return err
+	}
+	return openInExplorer(absPath, !info.IsDir())
 }

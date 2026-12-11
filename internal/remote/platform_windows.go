@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Microsoft/go-winio"
+	"github.com/haoch1/Shell/internal/winfs"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/sys/windows"
@@ -142,12 +143,12 @@ func forwardWindowsAgentPipe(ctx context.Context, client *ssh.Client, endpoint s
 					wg.Add(2)
 					go func() {
 						defer wg.Done()
-						_, _ = io.Copy(pipe, ch)
+						_, _ = copyWithPool(pipe, ch)
 						_ = pipe.Close()
 					}()
 					go func() {
 						defer wg.Done()
-						_, _ = io.Copy(ch, pipe)
+						_, _ = copyWithPool(ch, pipe)
 						_ = ch.CloseWrite()
 					}()
 					wg.Wait()
@@ -219,37 +220,10 @@ func lockPins(ctx context.Context, path string) (func(), error) {
 	}
 }
 
-// publishDownload moves temp to dest without overwriting an existing file.
-func publishDownload(temp, dest string) error {
-	return publishDownloadMode(temp, dest, false)
-}
-
 func publishDownloadMode(temp, dest string, overwrite bool) error {
-	oldName, err := windows.UTF16PtrFromString(temp)
-	if err != nil {
-		return err
-	}
-	newName, err := windows.UTF16PtrFromString(dest)
-	if err != nil {
-		return err
-	}
-	flags := uint32(windows.MOVEFILE_WRITE_THROUGH)
-	if overwrite {
-		flags |= windows.MOVEFILE_REPLACE_EXISTING
-	}
-	for attempt := 0; attempt < 6; attempt++ {
-		err = windows.MoveFileEx(oldName, newName, flags)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return err
-		}
-		time.Sleep(time.Duration(10*(attempt+1)) * time.Millisecond)
-	}
-	return err
+	return winfs.ReplaceFileMode(temp, dest, overwrite)
 }
 
 func replaceFileAtomic(temp, dest string) error {
-	return publishDownloadMode(temp, dest, true)
+	return winfs.ReplaceFile(temp, dest)
 }

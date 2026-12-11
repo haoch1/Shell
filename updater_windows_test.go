@@ -114,86 +114,9 @@ func TestCheckDownloadVerifyAndAtomicSwap(t *testing.T) {
 	if len(phases) == 0 {
 		t.Fatal("expected progress events")
 	}
-
-	curExe := filepath.Join(tmp, "Shell.exe")
-	if err := os.WriteFile(curExe, []byte("old-binary"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	oldPath, err := swapExecutableAtomically(curExe, destNew)
-	if err != nil {
-		t.Fatalf("swapExecutableAtomically failed: %v", err)
-	}
-	wantOld := fmt.Sprintf("%s.old.%d", curExe, os.Getpid())
-	if oldPath != wantOld {
-		t.Fatalf("oldPath = %q, want %q", oldPath, wantOld)
-	}
-	gotNew, err := os.ReadFile(curExe)
+	gotNew, err := os.ReadFile(destNew)
 	if err != nil || len(gotNew) != len(fakeExe) || gotNew[0] != 'M' || gotNew[1] != 'Z' {
-		t.Fatalf("swapped executable invalid: len=%d err=%v", len(gotNew), err)
-	}
-	gotOld, err := os.ReadFile(oldPath)
-	if err != nil || string(gotOld) != "old-binary" {
-		t.Fatalf("backup old executable mismatch: %q err=%v", string(gotOld), err)
-	}
-}
-
-func TestSwapExecutableAtomicallyWithExistingLockedOldFile(t *testing.T) {
-	tmp := t.TempDir()
-	curExe := filepath.Join(tmp, "Shell.exe")
-	staleOld := curExe + ".old"
-	newExe := fmt.Sprintf("%s.new.%d", curExe, os.Getpid())
-
-	if err := os.WriteFile(curExe, []byte("current-v1"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(staleOld, []byte("locked-stale-old"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	newPayload := append([]byte{'M', 'Z'}, []byte(strings.Repeat("v2", 64))...)
-	if err := os.WriteFile(newExe, newPayload, 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Lock legacy Shell.exe.old without FILE_SHARE_DELETE to simulate Defender / another process.
-	stalePtr, err := windows.UTF16PtrFromString(staleOld)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := windows.CreateFile(
-		stalePtr,
-		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
-		0,
-	)
-	if err != nil {
-		t.Fatalf("failed to lock stale .old file: %v", err)
-	}
-	defer windows.CloseHandle(h)
-
-	oldPath, err := swapExecutableAtomically(curExe, newExe)
-	if err != nil {
-		t.Fatalf("swapExecutableAtomically failed despite locked .old: %v", err)
-	}
-	wantOld := fmt.Sprintf("%s.old.%d", curExe, os.Getpid())
-	if oldPath != wantOld {
-		t.Fatalf("oldPath = %q, want unique %q", oldPath, wantOld)
-	}
-	if got, err := os.ReadFile(curExe); err != nil || !bytes.Equal(got, newPayload) {
-		t.Fatalf("target exe content mismatch after swap: err=%v len=%d", err, len(got))
-	}
-	if got, err := os.ReadFile(oldPath); err != nil || string(got) != "current-v1" {
-		t.Fatalf("unique backup content mismatch: %q err=%v", string(got), err)
-	}
-
-	// Verify rollback if the replacement source file does not exist.
-	if _, err := swapExecutableAtomically(curExe, filepath.Join(tmp, "missing.new")); err == nil {
-		t.Fatal("expected swapExecutableAtomically to fail for missing newPath")
-	}
-	if got, err := os.ReadFile(curExe); err != nil || !bytes.Equal(got, newPayload) {
-		t.Fatalf("expected rollback to preserve curExe: err=%v len=%d", err, len(got))
+		t.Fatalf("downloaded executable invalid: len=%d err=%v", len(gotNew), err)
 	}
 }
 
@@ -469,14 +392,8 @@ func TestUpdaterHelpersAndCLIValidation(t *testing.T) {
 	if isDirWritable(filepath.Join(t.TempDir(), "does-not-exist")) {
 		t.Fatal("expected non-existent directory not to be writable")
 	}
-	if !isAccessDenied(fmt.Errorf("wrapped: %w", windows.ERROR_ACCESS_DENIED)) {
-		t.Fatal("expected wrapped ERROR_ACCESS_DENIED to match isAccessDenied")
-	}
-	if !isAccessDenied(os.ErrPermission) {
-		t.Fatal("expected os.ErrPermission to match isAccessDenied")
-	}
-	if isAccessDenied(windows.ERROR_SHARING_VIOLATION) {
-		t.Fatal("expected ERROR_SHARING_VIOLATION not to match isAccessDenied")
+	if !isRetryableMoveErr(fmt.Errorf("wrapped: %w", windows.ERROR_SHARING_VIOLATION)) {
+		t.Fatal("expected wrapped ERROR_SHARING_VIOLATION to match isRetryableMoveErr")
 	}
 
 	joined := joinWindowsArgs([]string{

@@ -192,3 +192,48 @@ func TestSetProfilesGroup(t *testing.T) {
 		t.Fatal("expected error for control character in group name")
 	}
 }
+
+func TestSaveProfileWithSecretAtomicLifecycle(t *testing.T) {
+	isolated(t)
+
+	// Create new profile + secret atomically.
+	saved, hasSec, hasProxy, err := SaveProfileWithSecret(
+		Profile{Name: "app-01", Host: "10.10.0.1", User: "ops", Auth: "password", ProxyType: "socks5", ProxyHost: "127.0.0.1", ProxyPort: 1080},
+		"initial-secret-123",
+		true,
+		false,
+	)
+	if err != nil || saved.ID == "" || !hasSec || hasProxy {
+		t.Fatalf("unexpected initial SaveProfileWithSecret: id=%q hasSec=%v hasProxy=%v err=%v", saved.ID, hasSec, hasProxy, err)
+	}
+	if err := SaveProxySecret(saved.ID, "proxy-pass-999"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update host (identity changes) while keeping existing secret and preserving proxy password flag.
+	updated := saved
+	updated.Host = "10.10.0.2"
+	updated.HasProxyPassword = false
+	saved2, hasSec2, hasProxy2, err := SaveProfileWithSecret(updated, "", true, true)
+	if err != nil || !hasSec2 || !hasProxy2 || !saved2.HasProxyPassword {
+		t.Fatalf("unexpected carry-over SaveProfileWithSecret: hasSec=%v hasProxy=%v flag=%v err=%v", hasSec2, hasProxy2, saved2.HasProxyPassword, err)
+	}
+	if got, err := LoadSecret(saved2); err != nil || got != "initial-secret-123" {
+		t.Fatalf("carried secret mismatch: %q err=%v", got, err)
+	}
+	fs, fp, err := SecretFlagsForProfile(saved2)
+	if err != nil || !fs || !fp {
+		t.Fatalf("SecretFlagsForProfile = (%v, %v, %v), want (true, true, nil)", fs, fp, err)
+	}
+
+	// Disable proxy and forget secret atomically.
+	updated2 := saved2
+	updated2.ProxyType = ""
+	saved3, hasSec3, hasProxy3, err := SaveProfileWithSecret(updated2, "", false, false)
+	if err != nil || hasSec3 || hasProxy3 || saved3.HasProxyPassword {
+		t.Fatalf("unexpected clear SaveProfileWithSecret: hasSec=%v hasProxy=%v flag=%v err=%v", hasSec3, hasProxy3, saved3.HasProxyPassword, err)
+	}
+	if got, err := LoadProxySecret(saved3.ID); err != nil || got != "" {
+		t.Fatalf("proxy secret should have been cleared when proxy disabled, got %q err=%v", got, err)
+	}
+}

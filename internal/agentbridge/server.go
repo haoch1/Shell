@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,7 +48,7 @@ type Server struct {
 	listeners []net.Listener
 	port      int
 	pipeID    string
-	token     string
+	token     atomic.Pointer[string]
 	handler   Handler
 	version   string
 }
@@ -108,8 +109,9 @@ func (s *Server) StartWithConfig(port int, token string, saveConfig func() error
 		listeners = append(listeners, pipe)
 	}
 	s.mu.Lock()
-	s.srv, s.listeners, s.port, s.pipeID, s.token = srv, listeners, port, pipeID, token
+	s.srv, s.listeners, s.port, s.pipeID = srv, listeners, port, pipeID
 	s.mu.Unlock()
+	s.SetToken(token)
 	go srv.Serve(ln)
 	if pipe != nil {
 		go srv.Serve(pipe)
@@ -118,9 +120,12 @@ func (s *Server) StartWithConfig(port int, token string, saveConfig func() error
 }
 
 func (s *Server) SetToken(token string) {
-	s.mu.Lock()
-	s.token = token
-	s.mu.Unlock()
+	if token == "" {
+		s.token.Store(nil)
+		return
+	}
+	t := token
+	s.token.Store(&t)
 }
 
 func (s *Server) Running() (bool, int) {
@@ -139,8 +144,9 @@ func (s *Server) stop() {
 	s.mu.Lock()
 	srv := s.srv
 	listeners := s.listeners
-	s.srv, s.listeners, s.port, s.pipeID, s.token = nil, nil, 0, "", ""
+	s.srv, s.listeners, s.port, s.pipeID = nil, nil, 0, ""
 	s.mu.Unlock()
+	s.SetToken("")
 	if srv == nil {
 		return
 	}
@@ -170,16 +176,15 @@ func (s *Server) validateSecurity(w http.ResponseWriter, r *http.Request) bool {
 			return false
 		}
 	}
-	s.mu.Lock()
-	expected := s.token
-	s.mu.Unlock()
-	if expected == "" {
+	expectedPtr := s.token.Load()
+	if expectedPtr == nil || *expectedPtr == "" {
 		http.Error(w, "Bridge token unavailable", http.StatusServiceUnavailable)
 		return false
 	}
+	expected := *expectedPtr
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	provided := ""
-	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+	if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
 		provided = strings.TrimSpace(auth[7:])
 	}
 	if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
@@ -209,6 +214,53 @@ type rpcResponse struct {
 	Error   *rpcError       `json:"error,omitempty"`
 }
 
+type healthResponse struct {
+	OK       bool   `json:"ok"`
+	Service  string `json:"service"`
+	Protocol string `json:"protocol"`
+	Port     int    `json:"port"`
+}
+
+type toolsListResponse struct {
+	Tools []ToolSpec `json:"tools"`
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+type mcpInitResult struct {
+	ProtocolVersion string          `json:"protocolVersion"`
+	Capabilities    mcpCapabilities `json:"capabilities"`
+	ServerInfo      mcpServerInfo   `json:"serverInfo"`
+	Instructions    string          `json:"instructions"`
+}
+
+type mcpCapabilities struct {
+	Tools mcpToolsCap `json:"tools"`
+}
+
+type mcpToolsCap struct {
+	ListChanged bool `json:"listChanged"`
+}
+
+type mcpServerInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+}
+
+type mcpTextContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type mcpCallResult struct {
+	Content [1]mcpTextContent `json:"content"`
+	IsError bool              `json:"isError"`
+}
+
+var emptyObjectResult = struct{}{}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
@@ -220,11 +272,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, port := s.Running()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"service":  "shell-mcp-bridge",
-		"protocol": "2025-03-26",
-		"port":     port,
+	writeJSON(w, http.StatusOK, healthResponse{
+		OK:       true,
+		Service:  "shell-mcp-bridge",
+		Protocol: "2025-03-26",
+		Port:     port,
 	})
 }
 
@@ -232,7 +284,7 @@ func (s *Server) handleRESTTools(w http.ResponseWriter, r *http.Request) {
 	if !s.validateSecurity(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tools": s.handler.ListTools()})
+	writeJSON(w, http.StatusOK, toolsListResponse{Tools: s.handler.ListTools()})
 }
 
 func (s *Server) handleRESTCall(w http.ResponseWriter, r *http.Request) {
@@ -249,7 +301,7 @@ func (s *Server) handleRESTCall(w http.ResponseWriter, r *http.Request) {
 		ClientName string         `json:"clientName"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&body); err != nil || body.Name == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid tool call payload"})
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid tool call payload"})
 		return
 	}
 	client := strings.TrimSpace(body.ClientName)
@@ -333,27 +385,22 @@ func (s *Server) dispatchMCP(ctx context.Context, req rpcRequest, clientName str
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result: map[string]any{
-				"protocolVersion": proto,
-				"capabilities": map[string]any{
-					"tools": map[string]any{"listChanged": false},
-				},
-				"serverInfo": map[string]any{
-					"name":    "Shell SSH Client",
-					"version": s.version,
-				},
-				"instructions": "Shell SSH Client MCP Bridge. You can pass `host` (saved host name, IP, or ID) directly to shell_exec, shell_sftp_*, or shell_server_stats for automatic zero-friction connection & persistent-channel execution. Outputs are automatically redacted for secrets/PII.",
+			Result: mcpInitResult{
+				ProtocolVersion: proto,
+				Capabilities:    mcpCapabilities{Tools: mcpToolsCap{ListChanged: false}},
+				ServerInfo:      mcpServerInfo{Name: "Shell SSH Client", Version: s.version},
+				Instructions:    "Shell SSH Client MCP Bridge. You can pass `host` (saved host name, IP, or ID) directly to shell_exec, shell_sftp_*, or shell_server_stats for automatic zero-friction connection & persistent-channel execution. Outputs are automatically redacted for secrets/PII.",
 			},
 		}
 
 	case "ping":
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: emptyObjectResult}
 
 	case "tools/list":
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": s.handler.ListTools()},
+			Result:  toolsListResponse{Tools: s.handler.ListTools()},
 		}
 
 	case "tools/call":
@@ -368,11 +415,9 @@ func (s *Server) dispatchMCP(ctx context.Context, req rpcRequest, clientName str
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result: map[string]any{
-				"content": []map[string]any{
-					{"type": "text", "text": out.Text},
-				},
-				"isError": out.IsError,
+			Result: mcpCallResult{
+				Content: [1]mcpTextContent{{Type: "text", Text: out.Text}},
+				IsError: out.IsError,
 			},
 		}
 

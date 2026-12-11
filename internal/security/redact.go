@@ -38,9 +38,8 @@ type RedactResult struct {
 }
 
 type secretRule struct {
-	tag   string
-	re    *regexp.Regexp
-	group int // 0 = replace entire match; >0 = replace only capture group while preserving prefix/key
+	tag string
+	re  *regexp.Regexp
 }
 
 var (
@@ -61,6 +60,7 @@ var (
 		{tag: "HF_TOKEN", re: regexp.MustCompile(`\bhf_[A-Za-z0-9]{24,64}\b`)},
 		{tag: "JWT", re: regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b`)},
 	}
+	anyTokenRe *regexp.Regexp
 
 	// HTTP Authorization / Cookie / Bearer headers
 	authHeaderRe = regexp.MustCompile(`(?im)^([ \t]*(?:Authorization|Proxy-Authorization|X-Api-Key|X-Auth-Token|Cookie|Set-Cookie)[ \t]*:[ \t]*(?:Bearer[ \t]+|Basic[ \t]+|Token[ \t]+)?)([^\r\n]{6,})`)
@@ -79,6 +79,53 @@ var (
 	cardNumberRe = regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`)
 	ipv4Re       = regexp.MustCompile(`\b((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
 )
+
+func init() {
+	parts := make([]string, len(tokenRules))
+	for i, rule := range tokenRules {
+		parts[i] = "(?:" + rule.re.String() + ")"
+	}
+	anyTokenRe = regexp.MustCompile(strings.Join(parts, "|"))
+}
+
+func hasASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// replaceSubmatchIndex replaces regex matches in a single pass using FindAllStringSubmatchIndex
+// without re-running FindStringSubmatch per match or allocating when nothing is replaced.
+func replaceSubmatchIndex(s string, re *regexp.Regexp, fn func(s string, loc []int) (string, bool)) string {
+	locs := re.FindAllStringSubmatchIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	var b strings.Builder
+	built := false
+	last := 0
+	for _, loc := range locs {
+		repl, ok := fn(s, loc)
+		if !ok {
+			continue
+		}
+		if !built {
+			b.Grow(len(s) + 32)
+			built = true
+		}
+		b.WriteString(s[last:loc[0]])
+		b.WriteString(repl)
+		last = loc[1]
+	}
+	if !built {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
 
 var (
 	regexCacheMu sync.RWMutex
@@ -146,120 +193,142 @@ func Redact(input string, cfg RedactionConfig) RedactResult {
 
 	if cfg.MaskSecrets {
 		// 1. PEM Private Key blocks
-		out = pemPrivateKeyRe.ReplaceAllStringFunc(out, func(m string) string {
-			if isAllowed(m) {
-				return m
-			}
-			record("PRIVATE_KEY")
-			return "[REDACTED:PRIVATE_KEY]"
-		})
-
-		// 2. Known high-precision cloud/SaaS tokens
-		for _, rule := range tokenRules {
-			out = rule.re.ReplaceAllStringFunc(out, func(m string) string {
+		if strings.Contains(out, "PRIVATE KEY-----") {
+			out = pemPrivateKeyRe.ReplaceAllStringFunc(out, func(m string) string {
 				if isAllowed(m) {
 					return m
 				}
-				record(rule.tag)
-				return "[REDACTED:" + rule.tag + "]"
+				record("PRIVATE_KEY")
+				return "[REDACTED:PRIVATE_KEY]"
 			})
 		}
 
-		// 3. Database / URL credentials (preserve host & username)
-		out = dsnSecretRe.ReplaceAllStringFunc(out, func(m string) string {
-			sub := dsnSecretRe.FindStringSubmatch(m)
-			if len(sub) < 4 || isAllowed(sub[2]) {
-				return m
+		// 2. Known high-precision cloud/SaaS tokens (single combined fast-reject pass)
+		if anyTokenRe.MatchString(out) {
+			for _, rule := range tokenRules {
+				out = rule.re.ReplaceAllStringFunc(out, func(m string) string {
+					if isAllowed(m) {
+						return m
+					}
+					record(rule.tag)
+					return "[REDACTED:" + rule.tag + "]"
+				})
 			}
-			record("DSN_CREDENTIAL")
-			return sub[1] + "[REDACTED:CREDENTIAL]" + sub[3]
-		})
+		}
+
+		// 3. Database / URL credentials (preserve host & username)
+		if strings.Contains(out, "://") {
+			out = replaceSubmatchIndex(out, dsnSecretRe, func(s string, loc []int) (string, bool) {
+				if len(loc) < 8 || loc[4] < 0 || isAllowed(s[loc[4]:loc[5]]) {
+					return "", false
+				}
+				record("DSN_CREDENTIAL")
+				return s[loc[2]:loc[3]] + "[REDACTED:CREDENTIAL]" + s[loc[6]:loc[7]], true
+			})
+		}
 
 		// 4. HTTP Authorization / Cookie headers
-		out = authHeaderRe.ReplaceAllStringFunc(out, func(m string) string {
-			sub := authHeaderRe.FindStringSubmatch(m)
-			if len(sub) < 3 || isAllowed(sub[2]) {
-				return m
-			}
-			record("AUTH_HEADER")
-			return sub[1] + "[REDACTED:AUTH]"
-		})
+		if strings.IndexByte(out, ':') >= 0 {
+			out = replaceSubmatchIndex(out, authHeaderRe, func(s string, loc []int) (string, bool) {
+				if len(loc) < 6 || loc[4] < 0 || isAllowed(s[loc[4]:loc[5]]) {
+					return "", false
+				}
+				record("AUTH_HEADER")
+				return s[loc[2]:loc[3]] + "[REDACTED:AUTH]", true
+			})
+		}
 
 		// 5. Key-value secrets (.env / JSON / YAML)
-		out = kvSecretRe.ReplaceAllStringFunc(out, func(m string) string {
-			sub := kvSecretRe.FindStringSubmatch(m)
-			if len(sub) < 3 {
-				return m
-			}
-			val := sub[2]
-			if isAllowed(val) || isPlaceholderValue(val) {
-				return m
-			}
-			// Guard against false-positive boolean/numeric config flags like "password_required=true" or "token_ttl=3600"
-			if isTrivialLiteral(val) && shannonEntropy(val) < 2.2 {
-				return m
-			}
-			record("SECRET_VALUE")
-			return sub[1] + "[REDACTED:SECRET]"
-		})
+		if strings.IndexAny(out, "=:") >= 0 {
+			out = replaceSubmatchIndex(out, kvSecretRe, func(s string, loc []int) (string, bool) {
+				if len(loc) < 6 || loc[4] < 0 {
+					return "", false
+				}
+				val := s[loc[4]:loc[5]]
+				if isAllowed(val) || isPlaceholderValue(val) {
+					return "", false
+				}
+				// Guard against false-positive boolean/numeric config flags like "password_required=true" or "token_ttl=3600"
+				if isTrivialLiteral(val) && shannonEntropy(val) < 2.2 {
+					return "", false
+				}
+				record("SECRET_VALUE")
+				return s[loc[2]:loc[3]] + "[REDACTED:SECRET]", true
+			})
+		}
 
 		// 6. CLI password/token flags (--password=xxx, --token xxx)
-		out = cliPassRe.ReplaceAllStringFunc(out, func(m string) string {
-			sub := cliPassRe.FindStringSubmatch(m)
-			if len(sub) < 5 || isAllowed(sub[3]) || isPlaceholderValue(sub[3]) {
-				return m
-			}
-			// Skip numeric port flags like `ssh -p 2222`
-			if strings.HasSuffix(strings.TrimSpace(sub[1]), "-p") && isDigitsOnly(sub[3]) {
-				return m
-			}
-			record("CLI_SECRET")
-			return sub[1] + sub[2] + "[REDACTED:SECRET]" + sub[4]
-		})
+		if strings.IndexByte(out, '-') >= 0 {
+			out = replaceSubmatchIndex(out, cliPassRe, func(s string, loc []int) (string, bool) {
+				if len(loc) < 10 || loc[6] < 0 {
+					return "", false
+				}
+				val := s[loc[6]:loc[7]]
+				if isAllowed(val) || isPlaceholderValue(val) {
+					return "", false
+				}
+				// Skip numeric port flags like `ssh -p 2222`
+				if strings.HasSuffix(strings.TrimSpace(s[loc[2]:loc[3]]), "-p") && isDigitsOnly(val) {
+					return "", false
+				}
+				record("CLI_SECRET")
+				return s[loc[2]:loc[3]] + s[loc[4]:loc[5]] + "[REDACTED:SECRET]" + s[loc[8]:loc[9]], true
+			})
+		}
 	}
 
 	if cfg.MaskPII {
 		// 7. Email addresses
-		out = emailRe.ReplaceAllStringFunc(out, func(m string) string {
-			if isAllowed(m) {
-				return m
-			}
-			record("EMAIL")
-			return "[REDACTED:EMAIL]"
-		})
+		if strings.IndexByte(out, '@') >= 0 {
+			out = emailRe.ReplaceAllStringFunc(out, func(m string) string {
+				if isAllowed(m) {
+					return m
+				}
+				record("EMAIL")
+				return "[REDACTED:EMAIL]"
+			})
+		}
 
-		// 8. Chinese 18-digit National ID (checksum verified -> near-zero false positives)
-		out = cnIDCardRe.ReplaceAllStringFunc(out, func(m string) string {
-			sub := cnIDCardRe.FindStringSubmatch(m)
-			if len(sub) < 2 || isAllowed(sub[1]) || !validChineseID(sub[1]) {
-				return m
-			}
-			record("ID_CARD")
-			return strings.Replace(m, sub[1], "[REDACTED:ID_CARD]", 1)
-		})
+		if hasASCIIDigit(out) {
+			// 8. Chinese 18-digit National ID (checksum verified -> near-zero false positives)
+			out = replaceSubmatchIndex(out, cnIDCardRe, func(s string, loc []int) (string, bool) {
+				if len(loc) < 4 || loc[2] < 0 {
+					return "", false
+				}
+				id := s[loc[2]:loc[3]]
+				if isAllowed(id) || !validChineseID(id) {
+					return "", false
+				}
+				record("ID_CARD")
+				return s[loc[0]:loc[2]] + "[REDACTED:ID_CARD]" + s[loc[3]:loc[1]], true
+			})
 
-		// 9. Chinese 11-digit mobile phone numbers
-		out = cnMobileRe.ReplaceAllStringFunc(out, func(m string) string {
-			sub := cnMobileRe.FindStringSubmatch(m)
-			if len(sub) < 2 || isAllowed(sub[1]) {
-				return m
-			}
-			record("PHONE")
-			return strings.Replace(m, sub[1], "[REDACTED:PHONE]", 1)
-		})
+			// 9. Chinese 11-digit mobile phone numbers
+			out = replaceSubmatchIndex(out, cnMobileRe, func(s string, loc []int) (string, bool) {
+				if len(loc) < 4 || loc[2] < 0 {
+					return "", false
+				}
+				phone := s[loc[2]:loc[3]]
+				if isAllowed(phone) {
+					return "", false
+				}
+				record("PHONE")
+				return s[loc[0]:loc[2]] + "[REDACTED:PHONE]" + s[loc[3]:loc[1]], true
+			})
 
-		// 10. Payment card numbers (Luhn validated -> avoids random log numbers)
-		out = cardNumberRe.ReplaceAllStringFunc(out, func(m string) string {
-			digits := stripNonDigits(m)
-			if len(digits) < 13 || len(digits) > 19 || isAllowed(m) || !validLuhn(digits) {
-				return m
-			}
-			record("CARD_NUMBER")
-			return "[REDACTED:CARD]"
-		})
+			// 10. Payment card numbers (Luhn validated -> avoids random log numbers)
+			out = cardNumberRe.ReplaceAllStringFunc(out, func(m string) string {
+				digits := stripNonDigits(m)
+				if len(digits) < 13 || len(digits) > 19 || isAllowed(m) || !validLuhn(digits) {
+					return m
+				}
+				record("CARD_NUMBER")
+				return "[REDACTED:CARD]"
+			})
+		}
 	}
 
-	if cfg.MaskIPs {
+	if cfg.MaskIPs && strings.IndexByte(out, '.') >= 0 && hasASCIIDigit(out) {
 		out = ipv4Re.ReplaceAllStringFunc(out, func(m string) string {
 			if m == "127.0.0.1" || m == "0.0.0.0" || isAllowed(m) {
 				return m
@@ -295,6 +364,27 @@ func Redact(input string, cfg RedactionConfig) RedactResult {
 func shannonEntropy(s string) float64 {
 	if len(s) == 0 {
 		return 0
+	}
+	var ascii [128]int
+	nonASCII := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 128 {
+			nonASCII = true
+			break
+		}
+		ascii[s[i]]++
+	}
+	if !nonASCII {
+		n := float64(len(s))
+		var h float64
+		for _, c := range ascii {
+			if c == 0 {
+				continue
+			}
+			p := float64(c) / n
+			h -= p * math.Log2(p)
+		}
+		return h
 	}
 	freq := make(map[rune]float64, len(s))
 	n := 0.0

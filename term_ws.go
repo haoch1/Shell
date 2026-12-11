@@ -13,9 +13,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/haoch1/Shell/internal/termbuf"
 )
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -23,24 +26,24 @@ const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 // termWSServer provides a loopback-only RFC 6455 binary WebSocket stream for low-latency
 // full-duplex terminal I/O, bypassing Wails JSON/Base64 ExecuteScript IPC overhead.
 type termWSServer struct {
-	app      *App
-	token    string
-	listener net.Listener
-	server   *http.Server
-	port     int
+	app    *App
+	token  string
+	server *http.Server
+	port   int
 
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	conns map[string]*termWSConn
 }
 
 type termWSConn struct {
-	sessionID string
-	raw       net.Conn
-	bw        *bufio.Writer
-	outCh     chan []byte
-	done      chan struct{}
-	closeOnce sync.Once
-	writeMu   sync.Mutex
+	sessionID    string
+	raw          net.Conn
+	bw           *bufio.Writer
+	outCh        chan []byte
+	done         chan struct{}
+	closeOnce    sync.Once
+	writeMu      sync.Mutex
+	lastDeadline time.Time
 }
 
 func startTermWSServer(app *App) (*termWSServer, error) {
@@ -53,11 +56,10 @@ func startTermWSServer(app *App) (*termWSServer, error) {
 		return nil, err
 	}
 	s := &termWSServer{
-		app:      app,
-		token:    hex.EncodeToString(rawTok[:]),
-		listener: ln,
-		port:     ln.Addr().(*net.TCPAddr).Port,
-		conns:    make(map[string]*termWSConn),
+		app:   app,
+		token: hex.EncodeToString(rawTok[:]),
+		port:  ln.Addr().(*net.TCPAddr).Port,
+		conns: make(map[string]*termWSConn),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/term", s.handleUpgrade)
@@ -85,21 +87,7 @@ func (s *termWSServer) URLForSession(sessionID string) string {
 	if s == nil || s.port == 0 {
 		return ""
 	}
-	return "ws://127.0.0.1:" + itoa(s.port) + "/ws/term?id=" + url.QueryEscape(sessionID) + "&token=" + s.token
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [16]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
+	return "ws://127.0.0.1:" + strconv.Itoa(s.port) + "/ws/term?id=" + url.QueryEscape(sessionID) + "&token=" + s.token
 }
 
 // SendOutput transfers ownership of a terminal output buffer to the attached WebSocket.
@@ -108,9 +96,9 @@ func (s *termWSServer) SendOutput(sessionID string, data []byte) bool {
 	if s == nil || len(data) == 0 {
 		return false
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	c := s.conns[sessionID]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if c == nil {
 		return false
 	}
@@ -135,9 +123,9 @@ func (s *termWSServer) FinishSession(sessionID string) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
+	s.mu.RLock()
 	c := s.conns[sessionID]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if c == nil {
 		return
 	}
@@ -274,16 +262,18 @@ func (c *termWSConn) writeLoop() {
 	var batch []byte
 	defer c.Close()
 	for {
-		var payload []byte
+		var first []byte
 		select {
 		case <-c.done:
 			return
-		case payload = <-c.outCh:
+		case first = <-c.outCh:
 		}
-		if payload == nil {
+		if first == nil {
 			_ = c.writeFrame(0x8, nil)
 			return
 		}
+		payload := first
+		batched := false
 		batch = batch[:0]
 		finished := false
 	drain:
@@ -294,16 +284,25 @@ func (c *termWSConn) writeLoop() {
 					finished = true
 					break drain
 				}
-				if len(batch) == 0 {
-					batch = append(batch, payload...)
+				if !batched {
+					batch = append(batch, first...)
+					termbuf.PutChunk(first)
+					batched = true
 				}
 				batch = append(batch, more...)
+				termbuf.PutChunk(more)
 				payload = batch
 			default:
 				break drain
 			}
 		}
-		if err := c.writeFrame(0x2, payload); err != nil {
+		err := c.writeFrame(0x2, payload)
+		if !batched {
+			termbuf.PutChunk(first)
+		} else if cap(batch) > maxBatch*2 {
+			batch = nil
+		}
+		if err != nil {
 			return
 		}
 		if finished {
@@ -317,7 +316,10 @@ func (c *termWSConn) writeFrame(opcode byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
-	_ = c.raw.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if now := time.Now(); now.Sub(c.lastDeadline) >= 2*time.Second {
+		_ = c.raw.SetWriteDeadline(now.Add(10 * time.Second))
+		c.lastDeadline = now
+	}
 	var hdr [10]byte
 	hdr[0] = 0x80 | (opcode & 0x0F)
 	n := len(payload)
@@ -348,8 +350,9 @@ func (c *termWSConn) writeFrame(opcode byte, payload []byte) error {
 
 func (c *termWSConn) readLoop(br *bufio.Reader, srv *termWSServer) {
 	var msgBuf []byte
+	var frameBuf []byte
 	for {
-		fin, opcode, payload, err := readWSFrame(br, 2<<20)
+		fin, opcode, payload, err := readWSFrameInto(br, 2<<20, &frameBuf)
 		if err != nil {
 			return
 		}
@@ -386,10 +389,17 @@ func (c *termWSConn) readLoop(br *bufio.Reader, srv *termWSServer) {
 				msgBuf = msgBuf[:0]
 			}
 		}
+		if cap(frameBuf) > 64<<10 {
+			frameBuf = nil
+		}
 	}
 }
 
 func readWSFrame(r io.Reader, maxLen int) (fin bool, opcode byte, payload []byte, err error) {
+	return readWSFrameInto(r, maxLen, nil)
+}
+
+func readWSFrameInto(r io.Reader, maxLen int, scratch *[]byte) (fin bool, opcode byte, payload []byte, err error) {
 	var h [2]byte
 	if _, err = io.ReadFull(r, h[:]); err != nil {
 		return false, 0, nil, err
@@ -424,7 +434,15 @@ func readWSFrame(r io.Reader, maxLen int) (fin bool, opcode byte, payload []byte
 	if length == 0 {
 		return fin, opcode, nil, nil
 	}
-	payload = make([]byte, int(length))
+	n := int(length)
+	if scratch != nil {
+		if cap(*scratch) < n {
+			*scratch = make([]byte, n)
+		}
+		payload = (*scratch)[:n]
+	} else {
+		payload = make([]byte, n)
+	}
 	if _, err = io.ReadFull(r, payload); err != nil {
 		return false, 0, nil, err
 	}

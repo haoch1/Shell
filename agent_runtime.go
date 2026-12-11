@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -147,20 +146,6 @@ func (a *App) agentStatusView(cfg local.AgentConfig, token string) AgentStatusVi
 	}
 }
 
-func (a *App) SetAgentPermissionMode(mode string) (AgentStatusView, error) {
-	a.agentLifecycleMu.Lock()
-	defer a.agentLifecycleMu.Unlock()
-	if a.agentStopped {
-		return AgentStatusView{}, errors.New("Shell 正在退出")
-	}
-	cfg, err := local.SetAgentPermissionMode(security.PermissionMode(mode))
-	if err != nil {
-		return AgentStatusView{}, err
-	}
-	a.setCachedAgentConfig(cfg)
-	return a.agentStatusView(cfg, ""), nil
-}
-
 func (a *App) SaveAgentConfig(cfg local.AgentConfig) (AgentStatusView, error) {
 	a.agentLifecycleMu.Lock()
 	defer a.agentLifecycleMu.Unlock()
@@ -291,10 +276,12 @@ func (a *App) CommitImportedHosts(entries []local.ImportedHost, overrideGroup st
 		return nil, err
 	}
 	a.invalidateProfileCache()
-	out := make([]ProfileView, 0, len(saved))
-	for _, p := range saved {
-		if v, err := view(p); err == nil {
-			out = append(out, v)
+	out, err := profileViewsBatch(saved)
+	if err != nil {
+		// Fall back to returning views without remembered flags if the vault cannot be read.
+		out = make([]ProfileView, 0, len(saved))
+		for _, p := range saved {
+			out = append(out, toProfileView(p, false, p.HasProxyPassword))
 		}
 	}
 	return out, nil
@@ -497,8 +484,7 @@ func (a *App) requestApproval(ctx context.Context, source, clientName, host, ses
 		a.mu.Unlock()
 	}()
 
-	// Bring window forward if user approval is required so the prompt isn't missed in tray.
-	a.ShowMainWindow()
+	// Emit the approval event before raising the window so the modal is already mounted on reveal.
 	if a.ctx != nil {
 		runtime.EventsEmit(a.ctx, "agent:approval", map[string]any{
 			"id":                 reqID,
@@ -514,6 +500,7 @@ func (a *App) requestApproval(ctx context.Context, source, clientName, host, ses
 			"canRememberSession": eval.Risk != "danger" && cacheKey != "",
 		})
 	}
+	a.showMainWindow()
 
 	timer := time.NewTimer(120 * time.Second)
 	defer timer.Stop()
@@ -541,139 +528,141 @@ func (a *App) requestApproval(ctx context.Context, source, clientName, host, ses
 
 // --- MCP Unified Tool Registry ---
 
+var mcpToolSpecs = []agentbridge.ToolSpec{
+	{
+		Name:        "shell_list_hosts",
+		Description: "List saved SSH host profiles (including activeSessionId if already connected; never returns passwords or keys).",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	},
+	{
+		Name:        "shell_list_sessions",
+		Description: "List active SSH sessions (both GUI tabs and background MCP sessions) with sessionId, host, mode, and latency.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	},
+	{
+		Name:        "shell_connect",
+		Description: "Optional: pre-connect to a saved host by ID, display name, or IP and return sessionId (reuses active sessions/jump hosts and pre-warms the exec channel). You do NOT need to call shell_connect before shell_exec, shell_sftp_*, or shell_server_stats—pass host directly to those tools in a single call to save a round-trip.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"host": map[string]any{"type": "string", "description": "Saved profile ID, display name, or hostname/IP"},
+			},
+			"required": []string{"host"},
+		},
+	},
+	{
+		Name:        "shell_exec",
+		Description: "Execute a shell command over a fast persistent 1-RTT SSH exec channel. Preferred single-call pattern: pass host directly (auto-reuses existing sessions & jump hosts or auto-connects—no need to call shell_connect first), or pass sessionId. Output is automatically redacted.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId":  map[string]any{"type": "string", "description": "Active sessionId (optional if host is provided or only one session is open)"},
+				"host":       map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (preferred: auto-reuses or auto-connects in one call without calling shell_connect first)"},
+				"command":    map[string]any{"type": "string", "description": "POSIX shell command or multi-line script to run"},
+				"timeoutSec": map[string]any{"type": "integer", "description": "Optional timeout in seconds (default 30, max 120)"},
+			},
+			"required": []string{"command"},
+		},
+	},
+	{
+		Name:        "shell_read_terminal",
+		Description: "Read the most recent cleaned lines from an active interactive terminal buffer (redacted).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId": map[string]any{"type": "string", "description": "Active sessionId (optional if host is provided or only one session is open)"},
+				"host":      map[string]any{"type": "string", "description": "Optional host name, IP, or profile ID"},
+				"lines":     map[string]any{"type": "integer", "description": "Number of recent lines to read (default 80, max 400)"},
+			},
+		},
+	},
+	{
+		Name:        "shell_send_terminal",
+		Description: "Type and execute a command visibly inside the live interactive PTY terminal.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId": map[string]any{"type": "string", "description": "Active sessionId"},
+				"host":      map[string]any{"type": "string", "description": "Optional host name, IP, or profile ID"},
+				"command":   map[string]any{"type": "string", "description": "Command to send to the terminal"},
+				"enter":     map[string]any{"type": "boolean", "description": "Whether to press Enter after the command (default true)"},
+			},
+			"required": []string{"command"},
+		},
+	},
+	{
+		Name:        "shell_sftp_list",
+		Description: "List files and directories at a remote path over SFTP. Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId": map[string]any{"type": "string"},
+				"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
+				"path":      map[string]any{"type": "string", "description": "Remote directory path (default '.')"},
+			},
+		},
+	},
+	{
+		Name:        "shell_sftp_read",
+		Description: "Read a UTF-8 remote text file over SFTP (sensitive paths blocked & secrets redacted). Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId": map[string]any{"type": "string"},
+				"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
+				"path":      map[string]any{"type": "string", "description": "Remote file path"},
+			},
+			"required": []string{"path"},
+		},
+	},
+	{
+		Name:        "shell_sftp_write",
+		Description: "Write or update a UTF-8 remote text file atomically over SFTP. Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId": map[string]any{"type": "string"},
+				"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
+				"path":      map[string]any{"type": "string", "description": "Remote file path"},
+				"content":   map[string]any{"type": "string", "description": "Full text content to save"},
+			},
+			"required": []string{"path", "content"},
+		},
+	},
+	{
+		Name:        "shell_server_stats",
+		Description: "Fetch live CPU, memory, root disk, load average, uptime, and network metrics. Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId": map[string]any{"type": "string"},
+				"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
+			},
+		},
+	},
+	{
+		Name:        "shell_tunnels",
+		Description: "List active port forwarding tunnels (-L/-R/-D), or start/stop a tunnel on an active session.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"sessionId":  map[string]any{"type": "string"},
+				"host":       map[string]any{"type": "string", "description": "Optional host name, IP, or profile ID"},
+				"action":     map[string]any{"type": "string", "enum": []string{"list", "start", "stop"}},
+				"tunnelId":   map[string]any{"type": "string"},
+				"mode":       map[string]any{"type": "string", "enum": []string{"local", "remote", "dynamic"}},
+				"bindHost":   map[string]any{"type": "string"},
+				"bindPort":   map[string]any{"type": "integer"},
+				"targetHost": map[string]any{"type": "string"},
+				"targetPort": map[string]any{"type": "integer"},
+				"name":       map[string]any{"type": "string"},
+			},
+		},
+	},
+}
+
 func (a *App) ListTools() []agentbridge.ToolSpec {
-	return []agentbridge.ToolSpec{
-		{
-			Name:        "shell_list_hosts",
-			Description: "List saved SSH host profiles (including activeSessionId if already connected; never returns passwords or keys).",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			Name:        "shell_list_sessions",
-			Description: "List active SSH sessions (both GUI tabs and background MCP sessions) with sessionId, host, mode, and latency.",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
-		},
-		{
-			Name:        "shell_connect",
-			Description: "Optional: pre-connect to a saved host by ID, display name, or IP and return sessionId (reuses active sessions/jump hosts and pre-warms the exec channel). You do NOT need to call shell_connect before shell_exec, shell_sftp_*, or shell_server_stats—pass host directly to those tools in a single call to save a round-trip.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"host": map[string]any{"type": "string", "description": "Saved profile ID, display name, or hostname/IP"},
-				},
-				"required": []string{"host"},
-			},
-		},
-		{
-			Name:        "shell_exec",
-			Description: "Execute a shell command over a fast persistent 1-RTT SSH exec channel. Preferred single-call pattern: pass host directly (auto-reuses existing sessions & jump hosts or auto-connects—no need to call shell_connect first), or pass sessionId. Output is automatically redacted.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId":  map[string]any{"type": "string", "description": "Active sessionId (optional if host is provided or only one session is open)"},
-					"host":       map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (preferred: auto-reuses or auto-connects in one call without calling shell_connect first)"},
-					"command":    map[string]any{"type": "string", "description": "POSIX shell command or multi-line script to run"},
-					"timeoutSec": map[string]any{"type": "integer", "description": "Optional timeout in seconds (default 30, max 120)"},
-				},
-				"required": []string{"command"},
-			},
-		},
-		{
-			Name:        "shell_read_terminal",
-			Description: "Read the most recent cleaned lines from an active interactive terminal buffer (redacted).",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId": map[string]any{"type": "string", "description": "Active sessionId (optional if host is provided or only one session is open)"},
-					"host":      map[string]any{"type": "string", "description": "Optional host name, IP, or profile ID"},
-					"lines":     map[string]any{"type": "integer", "description": "Number of recent lines to read (default 80, max 400)"},
-				},
-			},
-		},
-		{
-			Name:        "shell_send_terminal",
-			Description: "Type and execute a command visibly inside the live interactive PTY terminal.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId": map[string]any{"type": "string", "description": "Active sessionId"},
-					"host":      map[string]any{"type": "string", "description": "Optional host name, IP, or profile ID"},
-					"command":   map[string]any{"type": "string", "description": "Command to send to the terminal"},
-					"enter":     map[string]any{"type": "boolean", "description": "Whether to press Enter after the command (default true)"},
-				},
-				"required": []string{"command"},
-			},
-		},
-		{
-			Name:        "shell_sftp_list",
-			Description: "List files and directories at a remote path over SFTP. Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId": map[string]any{"type": "string"},
-					"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
-					"path":      map[string]any{"type": "string", "description": "Remote directory path (default '.')"},
-				},
-			},
-		},
-		{
-			Name:        "shell_sftp_read",
-			Description: "Read a UTF-8 remote text file over SFTP (sensitive paths blocked & secrets redacted). Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId": map[string]any{"type": "string"},
-					"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
-					"path":      map[string]any{"type": "string", "description": "Remote file path"},
-				},
-				"required": []string{"path"},
-			},
-		},
-		{
-			Name:        "shell_sftp_write",
-			Description: "Write or update a UTF-8 remote text file atomically over SFTP. Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId": map[string]any{"type": "string"},
-					"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
-					"path":      map[string]any{"type": "string", "description": "Remote file path"},
-					"content":   map[string]any{"type": "string", "description": "Full text content to save"},
-				},
-				"required": []string{"path", "content"},
-			},
-		},
-		{
-			Name:        "shell_server_stats",
-			Description: "Fetch live CPU, memory, root disk, load average, uptime, and network metrics. Pass host directly in a single call (auto-connects/reuses—no need to call shell_connect first) or pass sessionId.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId": map[string]any{"type": "string"},
-					"host":      map[string]any{"type": "string", "description": "Saved host name, IP, or profile ID (auto-connects/reuses in one call)"},
-				},
-			},
-		},
-		{
-			Name:        "shell_tunnels",
-			Description: "List active port forwarding tunnels (-L/-R/-D), or start/stop a tunnel on an active session.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"sessionId":  map[string]any{"type": "string"},
-					"host":       map[string]any{"type": "string", "description": "Optional host name, IP, or profile ID"},
-					"action":     map[string]any{"type": "string", "enum": []string{"list", "start", "stop"}},
-					"tunnelId":   map[string]any{"type": "string"},
-					"mode":       map[string]any{"type": "string", "enum": []string{"local", "remote", "dynamic"}},
-					"bindHost":   map[string]any{"type": "string"},
-					"bindPort":   map[string]any{"type": "integer"},
-					"targetHost": map[string]any{"type": "string"},
-					"targetPort": map[string]any{"type": "integer"},
-					"name":       map[string]any{"type": "string"},
-				},
-			},
-		},
-	}
+	return mcpToolSpecs
 }
 
 func (a *App) mirrorToTerminal(sessionID string, entry *liveSession, text string) {
@@ -683,13 +672,7 @@ func (a *App) mirrorToTerminal(sessionID string, entry *liveSession, text string
 	if entry == nil || current != entry || text == "" {
 		return
 	}
-	data := []byte(text)
-	if a.ws != nil && a.ws.SendOutput(sessionID, data) {
-		return
-	}
-	if a.ctx != nil {
-		runtime.EventsEmit(a.ctx, "ssh:data", sessionID, base64.StdEncoding.EncodeToString(data))
-	}
+	a.sendTerminalOutput(sessionID, []byte(text))
 }
 
 func truncateUTF8(s string, maxBytes int) string {
@@ -707,7 +690,18 @@ func truncateUTF8(s string, maxBytes int) string {
 var mirrorEscapes = regexp.MustCompile(`(?:\x1b\[|\x{009b})[0-?]*[ -/]*[@-~]|(?:\x1b[P\]X^_]|[\x{0090}\x{0098}\x{009d}-\x{009f}])[^\x07\x1b\x{009c}]*(?:\x07|\x1b\\|\x{009c}|$)|\x1b[ -/]*[0-~]`)
 
 func mirrorPlainText(text string) string {
-	if mirrorEscapes.MatchString(text) {
+	hasSpecial := false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if (c < 0x20 && c != '\n') || c >= 0x7f {
+			hasSpecial = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return text
+	}
+	if strings.IndexByte(text, 0x1b) >= 0 || strings.ContainsAny(text, "\u0090\u0098\u009b\u009d\u009e\u009f") {
 		text = mirrorEscapes.ReplaceAllString(text, "")
 	}
 	return strings.Map(func(r rune) rune {
@@ -790,7 +784,6 @@ type pooledJump struct {
 	retired         bool
 	closed          bool
 	idleTimer       *time.Timer
-	lastUsed        time.Time
 }
 
 func collectJumpChainProfileIDs(cfg remote.Config) []string {
@@ -832,108 +825,140 @@ type jumpDialAttempt struct {
 	retry bool
 }
 
-type profileCacheState struct {
+type profileSnapshot struct {
+	list []local.Profile
+	byID map[string]local.Profile
+}
+
+type fileCache[T any] struct {
+	mu      sync.RWMutex
+	gen     uint64
 	loaded  bool
 	path    string
 	missing bool
 	modTime time.Time
 	size    int64
-	list    []local.Profile
-	byID    map[string]local.Profile
+	val     T
 }
 
-type settingsCacheState struct {
-	loaded  bool
-	path    string
-	missing bool
-	modTime time.Time
-	size    int64
-	val     local.AppSettings
+func (c *fileCache[T]) invalidate() {
+	c.mu.Lock()
+	c.gen++
+	c.loaded = false
+	c.path = ""
+	c.missing = false
+	c.modTime = time.Time{}
+	c.size = 0
+	var zero T
+	c.val = zero
+	c.mu.Unlock()
 }
 
-func shellStoreFilePath(name string) (string, error) {
-	return local.ConfigFile(name)
-}
-
-func (a *App) invalidateProfileCache() {
-	a.cacheMu.Lock()
-	a.profGen++
-	a.profCache = profileCacheState{}
-	a.cacheMu.Unlock()
-}
-
-func (a *App) invalidateSettingsCache() {
-	a.cacheMu.Lock()
-	a.settingsGen++
-	a.settingsCache = settingsCacheState{}
-	a.cacheMu.Unlock()
-}
-
-func (a *App) loadProfileCache() (profileCacheState, error) {
-	pPath, pathErr := shellStoreFilePath("profiles.json")
-	if pathErr == nil {
-		info, statErr := os.Stat(pPath)
-		missing := errors.Is(statErr, os.ErrNotExist)
-		if statErr == nil || missing {
-			a.cacheMu.RLock()
-			c := a.profCache
-			a.cacheMu.RUnlock()
-			if c.loaded && c.path == pPath && c.missing == missing &&
-				(missing || (c.size == info.Size() && c.modTime.Equal(info.ModTime()))) {
-				return c, nil
-			}
-		}
+func (c *fileCache[T]) seed(fileName string, val T) {
+	pPath, err := local.ConfigFile(fileName)
+	if err != nil {
+		return
 	}
+	info, statErr := os.Stat(pPath)
+	missing := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !missing {
+		return
+	}
+	c.mu.Lock()
+	if c.gen == 0 && !c.loaded {
+		c.loaded = true
+		c.path = pPath
+		c.missing = missing
+		if !missing {
+			c.size = info.Size()
+			c.modTime = info.ModTime()
+		}
+		c.val = val
+	}
+	c.mu.Unlock()
+}
 
-	a.cacheMu.RLock()
-	startGen := a.profGen
-	a.cacheMu.RUnlock()
-
+func (c *fileCache[T]) get(fileName string, load func() (T, error)) (T, error) {
+	pPath, pathErr := local.ConfigFile(fileName)
 	var beforeInfo os.FileInfo
 	var beforeErr error
 	if pathErr == nil {
 		beforeInfo, beforeErr = os.Stat(pPath)
 	}
+	beforeMissing := pathErr == nil && errors.Is(beforeErr, os.ErrNotExist)
 
-	rows, err := local.Profiles()
+	c.mu.RLock()
+	startGen := c.gen
+	if pathErr == nil && (beforeErr == nil || beforeMissing) &&
+		c.loaded && c.path == pPath && c.missing == beforeMissing &&
+		(beforeMissing || (c.size == beforeInfo.Size() && c.modTime.Equal(beforeInfo.ModTime()))) {
+		val := c.val
+		c.mu.RUnlock()
+		return val, nil
+	}
+	c.mu.RUnlock()
+
+	val, err := load()
 	if err != nil {
-		return profileCacheState{}, err
-	}
-	byID := make(map[string]local.Profile, len(rows))
-	for _, p := range rows {
-		byID[p.ID] = p
-	}
-	next := profileCacheState{
-		loaded: true,
-		path:   pPath,
-		list:   rows,
-		byID:   byID,
+		var zero T
+		return zero, err
 	}
 
-	canCache := false
 	if pathErr == nil {
 		afterInfo, afterErr := os.Stat(pPath)
-		beforeMissing := errors.Is(beforeErr, os.ErrNotExist)
 		afterMissing := errors.Is(afterErr, os.ErrNotExist)
+		canCache := false
+		var size int64
+		var modTime time.Time
 		if beforeMissing && afterMissing {
-			next.missing = true
 			canCache = true
 		} else if beforeErr == nil && afterErr == nil &&
 			beforeInfo.Size() == afterInfo.Size() && beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
-			next.size = afterInfo.Size()
-			next.modTime = afterInfo.ModTime()
+			size = afterInfo.Size()
+			modTime = afterInfo.ModTime()
 			canCache = true
 		}
-	}
-
-	if canCache {
-		a.cacheMu.Lock()
-		if a.profGen == startGen {
-			a.profCache = next
+		if canCache {
+			c.mu.Lock()
+			if c.gen == startGen {
+				c.loaded = true
+				c.path = pPath
+				c.missing = afterMissing
+				c.size = size
+				c.modTime = modTime
+				c.val = val
+			}
+			c.mu.Unlock()
 		}
-		a.cacheMu.Unlock()
 	}
-	return next, nil
+	return val, nil
+}
+
+func (a *App) invalidateProfileCache() {
+	a.profCache.invalidate()
+}
+
+func (a *App) invalidateSettingsCache() {
+	a.settingsCache.invalidate()
+	invalidateUpdaterProxyCache()
+}
+
+func (a *App) seedSettingsCache(st local.AppSettings) {
+	a.settingsCache.seed("settings.json", st)
+}
+
+func (a *App) loadProfileCache() (profileSnapshot, error) {
+	return a.profCache.get("profiles.json", func() (profileSnapshot, error) {
+		rows, err := local.Profiles()
+		if err != nil {
+			return profileSnapshot{}, err
+		}
+		byID := make(map[string]local.Profile, len(rows))
+		for _, p := range rows {
+			byID[p.ID] = p
+		}
+		return profileSnapshot{list: rows, byID: byID}, nil
+	})
 }
 
 func (a *App) getCachedProfiles() ([]local.Profile, error) {
@@ -954,64 +979,7 @@ func (a *App) getCachedProfileByID(id string) (local.Profile, bool, error) {
 }
 
 func (a *App) getCachedSettings() (local.AppSettings, error) {
-	sPath, pathErr := shellStoreFilePath("settings.json")
-	if pathErr == nil {
-		info, statErr := os.Stat(sPath)
-		missing := errors.Is(statErr, os.ErrNotExist)
-		if statErr == nil || missing {
-			a.cacheMu.RLock()
-			c := a.settingsCache
-			a.cacheMu.RUnlock()
-			if c.loaded && c.path == sPath && c.missing == missing &&
-				(missing || (c.size == info.Size() && c.modTime.Equal(info.ModTime()))) {
-				return c.val, nil
-			}
-		}
-	}
-
-	a.cacheMu.RLock()
-	startGen := a.settingsGen
-	a.cacheMu.RUnlock()
-
-	var beforeInfo os.FileInfo
-	var beforeErr error
-	if pathErr == nil {
-		beforeInfo, beforeErr = os.Stat(sPath)
-	}
-
-	val, err := local.LoadSettings()
-	if err != nil {
-		return val, err
-	}
-
-	if pathErr == nil {
-		afterInfo, afterErr := os.Stat(sPath)
-		beforeMissing := errors.Is(beforeErr, os.ErrNotExist)
-		afterMissing := errors.Is(afterErr, os.ErrNotExist)
-		next := settingsCacheState{
-			loaded: true,
-			path:   sPath,
-			val:    val,
-		}
-		canCache := false
-		if beforeMissing && afterMissing {
-			next.missing = true
-			canCache = true
-		} else if beforeErr == nil && afterErr == nil &&
-			beforeInfo.Size() == afterInfo.Size() && beforeInfo.ModTime().Equal(afterInfo.ModTime()) {
-			next.size = afterInfo.Size()
-			next.modTime = afterInfo.ModTime()
-			canCache = true
-		}
-		if canCache {
-			a.cacheMu.Lock()
-			if a.settingsGen == startGen {
-				a.settingsCache = next
-			}
-			a.cacheMu.Unlock()
-		}
-	}
-	return val, nil
+	return a.settingsCache.get("settings.json", local.LoadSettings)
 }
 
 func jumpTargetKey(cfg remote.Config) string {
@@ -1097,7 +1065,6 @@ func (a *App) findLiveJumpClient(profileID string) *ssh.Client {
 
 func (a *App) borrowPooledJumpLocked(e *pooledJump) {
 	e.refCount++
-	e.lastUsed = time.Now()
 	if e.idleTimer != nil {
 		e.idleTimer.Stop()
 		e.idleTimer = nil
@@ -1119,7 +1086,6 @@ func (a *App) releasePooledJump(e *pooledJump) {
 	if e.refCount > 0 {
 		e.refCount--
 	}
-	e.lastUsed = time.Now()
 	if e.refCount == 0 && !e.closed {
 		if e.retired {
 			e.closed = true
@@ -1320,7 +1286,6 @@ func (a *App) dialNewPooledJump(ctx context.Context, key string, jumpCfg remote.
 		chainProfileIDs: collectJumpChainProfileIDs(jumpCfg),
 		client:          client,
 		closeFn:         closeFn,
-		lastUsed:        time.Now(),
 	}, nil
 }
 
@@ -1531,21 +1496,21 @@ func (a *App) dialHeadlessProfile(ctx context.Context, p local.Profile) (string,
 			if a.ctx == nil {
 				return false
 			}
-			a.ShowMainWindow()
+			a.showMainWindow()
 			return a.confirm(sessCtx, sid, host, algorithm, fingerprint)
 		},
 		VerifyChanged: func(host, algorithm, newFingerprint, oldFingerprint string) bool {
 			if a.ctx == nil {
 				return false
 			}
-			a.ShowMainWindow()
+			a.showMainWindow()
 			return a.confirmChanged(sessCtx, sid, host, algorithm, newFingerprint, oldFingerprint)
 		},
 		Challenge: func(user, instruction string, questions []string, echo []bool) ([]string, error) {
 			if a.ctx == nil {
 				return nil, errors.New("后台静默模式无法完成交互式 2FA 认证")
 			}
-			a.ShowMainWindow()
+			a.showMainWindow()
 			return a.challenge(sessCtx, sid, p.Host, user, instruction, questions, echo)
 		},
 		ChallengeWithHost: func(host, user, instruction string, questions []string, echo []bool) ([]string, error) {
@@ -1555,7 +1520,7 @@ func (a *App) dialHeadlessProfile(ctx context.Context, p local.Profile) (string,
 			if strings.TrimSpace(host) == "" {
 				host = p.Host
 			}
-			a.ShowMainWindow()
+			a.showMainWindow()
 			return a.challenge(sessCtx, sid, host, user, instruction, questions, echo)
 		},
 		End: func(error) {
@@ -1585,7 +1550,7 @@ func (a *App) dialHeadlessProfile(ctx context.Context, p local.Profile) (string,
 
 // connectVisibleProfile brings the GUI window up, opens/focuses the host tab, and waits until connected.
 func (a *App) connectVisibleProfile(ctx context.Context, p local.Profile) (string, *liveSession, error) {
-	a.ShowMainWindow()
+	a.showMainWindow()
 	if a.ctx == nil {
 		return "", nil, errors.New("前台窗口尚未就绪")
 	}
@@ -1598,11 +1563,6 @@ func (a *App) connectVisibleProfile(ctx context.Context, p local.Profile) (strin
 	if err == nil {
 		runtime.EventsEmit(a.ctx, "agent:focus_session", sid)
 	}
-	return sid, entry, err
-}
-
-func (a *App) resolveLiveSession(requestedID string) (string, *liveSession, error) {
-	sid, entry, _, err := a.resolveSessionByIDOrSingle(requestedID)
 	return sid, entry, err
 }
 
@@ -1678,7 +1638,7 @@ func (a *App) resolveOrConnectSession(ctx context.Context, reqSessionID, reqHost
 		}
 		if sid, entry, isGUI := a.findExistingSessionForProfile(*prof); entry != nil {
 			if visible && isGUI && a.ctx != nil {
-				a.ShowMainWindow()
+				a.showMainWindow()
 				runtime.EventsEmit(a.ctx, "agent:focus_session", sid)
 				return sid, entry, true, nil
 			}
@@ -1723,7 +1683,7 @@ func (a *App) useLiveAgentSession(ctx context.Context, sid string, entry *liveSe
 		return guiID, gui, true, err
 	}
 	if visible && isGUI && a.ctx != nil {
-		a.ShowMainWindow()
+		a.showMainWindow()
 		runtime.EventsEmit(a.ctx, "agent:focus_session", sid)
 	}
 	return sid, entry, isGUI, nil
@@ -1770,6 +1730,36 @@ func mustJSONText(v any) string {
 func elapsedMs(start time.Time) *int64 {
 	ms := time.Since(start).Milliseconds()
 	return &ms
+}
+
+func (a *App) authorizeShellCommand(
+	ctx context.Context,
+	source, clientName, toolName, sid, cacheKind string,
+	profile local.Profile,
+	cmd, sigInput, denyMsg string,
+	policy security.PolicyConfig,
+	phases *security.AuditPhases,
+) (security.Evaluation, string, *agentbridge.ToolCallOutcome) {
+	eval := security.EvaluateCommand(cmd, policy, profile.AgentAccess)
+	if eval.Decision == security.DecisionDeny {
+		out := agentbridge.ToolCallOutcome{Text: "策略已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"}
+		return eval, "policy-deny", &out
+	}
+	decLabel := "auto-allow"
+	if eval.Decision == security.DecisionAsk {
+		sig := sessionApprovalCacheKey(sid, cacheKind, source, clientName, sigInput, eval)
+		approvalStart := time.Now()
+		d, approved := a.requestApproval(ctx, source, clientName, profile.Name, sid, toolName, cmd, eval, sig)
+		if phases != nil {
+			phases.ApprovalMs = elapsedMs(approvalStart)
+		}
+		decLabel = d
+		if !approved {
+			out := agentbridge.ToolCallOutcome{Text: denyMsg, IsError: true, Risk: eval.Risk, Decision: decLabel}
+			return eval, decLabel, &out
+		}
+	}
+	return eval, decLabel, nil
 }
 
 func (a *App) CallTool(ctx context.Context, source, clientName, toolName string, args map[string]any) agentbridge.ToolCallOutcome {
@@ -1925,7 +1915,7 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 			entry = existingEntry
 			reused = true
 			if mode == "visible" && a.ctx != nil {
-				a.ShowMainWindow()
+				a.showMainWindow()
 				runtime.EventsEmit(a.ctx, "agent:focus_session", sid)
 			}
 		} else if mode == "visible" {
@@ -1964,115 +1954,31 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		}
 		reqSID := strings.TrimSpace(strArg(args, "sessionId"))
 		reqHost := strings.TrimSpace(strArg(args, "host"))
+		var (
+			sid    string
+			entry  *liveSession
+			isGUI  bool
+			isLoc  bool
+			err    error
+		)
 		if reqHost == "" {
 			if localEntry, ok := a.lookupLocalSession(reqSID); ok {
-				audit.SessionID = reqSID
-				audit.Host = localEntry.profile.Name
-				eval := security.EvaluateCommand(cmd, cfg.Policy, localEntry.profile.AgentAccess)
-				if eval.Decision == security.DecisionDeny {
-					return finish(agentbridge.ToolCallOutcome{Text: "策略已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
-				}
-				decLabel := "auto-allow"
-				if eval.Decision == security.DecisionAsk {
-					sig := sessionApprovalCacheKey(reqSID, "exec", source, clientName, cmd, eval)
-					approvalStart := time.Now()
-					d, approved := a.requestApproval(ctx, source, clientName, localEntry.profile.Name, reqSID, toolName, cmd, eval, sig)
-					audit.Phases.ApprovalMs = elapsedMs(approvalStart)
-					decLabel = d
-					if !approved {
-						return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝执行命令：" + cmd, IsError: true, Risk: eval.Risk, Decision: decLabel})
-					}
-				}
-				timeoutSec := intArg(args, "timeoutSec", 45)
-				if timeoutSec < 3 || timeoutSec > 120 {
-					timeoutSec = 45
-				}
-				execCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-				defer cancel()
-				remoteStart := time.Now()
-				var (
-					stdout       string
-					stderr       string
-					exitCode     int
-					durMs        int64
-					interactive  bool
-					stillRunning bool
-					execErr      error
-				)
-				useInteractive := cfg.ExecMode == "visible"
-				if useInteractive {
-					ptyRes, ptyErr := localEntry.localPTY.ExecInPTY(execCtx, cmd, 256<<10, nil)
-					if ptyErr == nil {
-						stdout = ptyRes.Output
-						exitCode = ptyRes.ExitCode
-						durMs = ptyRes.DurationMs
-						interactive = true
-						stillRunning = ptyRes.StillRunning
-					} else if !errors.Is(ptyErr, localpty.ErrPTYBusy) {
-						execErr = ptyErr
-						stdout = ptyRes.Output
-						exitCode = ptyRes.ExitCode
-						durMs = ptyRes.DurationMs
-					} else {
-						useInteractive = false
-					}
-				}
-				if !useInteractive {
-					// Fallback for busy/TUI terminals: run quietly without dumping raw text onto active TUI.
-					stdout, stderr, exitCode, durMs, execErr = local.RunLocalShellCommand(
-						execCtx,
-						localEntry.localShell.Command,
-						localEntry.localShell.ID,
-						localEntry.localShell.Args,
-						localEntry.localCwd,
-						cmd,
-					)
-				}
-				audit.Phases.RemoteMs = elapsedMs(remoteStart)
-				rOut := security.Redact(stdout, cfg.Redaction)
-				rErr := security.Redact(stderr, cfg.Redaction)
-				totalRedacted := rOut.Count + rErr.Count
-				if execErr != nil && exitCode < 0 && !stillRunning {
-					return finish(agentbridge.ToolCallOutcome{Text: execErr.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
-				}
-				payload := map[string]any{
-					"sessionId":     reqSID,
-					"interactive":   interactive,
-					"exitCode":      exitCode,
-					"durationMs":    durMs,
-					"stdout":        rOut.Text,
-					"stderr":        rErr.Text,
-					"redactedCount": totalRedacted,
-				}
-				if stillRunning {
-					payload["stillRunning"] = true
-					payload["note"] = "命令仍在交互终端中运行或等待用户键入确认/密码，请提示用户在左侧终端查看并交互。"
-				}
-				return finish(agentbridge.ToolCallOutcome{Text: mustJSONText(payload), Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
+				sid, entry, isLoc = reqSID, localEntry, true
 			}
 		}
-		sessionStart := time.Now()
-		sid, entry, isGUI, err := a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, false)
-		audit.Phases.SessionMs = elapsedMs(sessionStart)
-		if err != nil {
-			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
+		if !isLoc {
+			sessionStart := time.Now()
+			sid, entry, isGUI, err = a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, false)
+			audit.Phases.SessionMs = elapsedMs(sessionStart)
+			if err != nil {
+				return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
+			}
 		}
 		audit.SessionID = sid
 		audit.Host = entry.profile.Name
-		eval := security.EvaluateCommand(cmd, cfg.Policy, entry.profile.AgentAccess)
-		if eval.Decision == security.DecisionDeny {
-			return finish(agentbridge.ToolCallOutcome{Text: "策略已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
-		}
-		decLabel := "auto-allow"
-		if eval.Decision == security.DecisionAsk {
-			sig := sessionApprovalCacheKey(sid, "exec", source, clientName, cmd, eval)
-			approvalStart := time.Now()
-			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, cmd, eval, sig)
-			audit.Phases.ApprovalMs = elapsedMs(approvalStart)
-			decLabel = d
-			if !ok {
-				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝执行命令：" + cmd, IsError: true, Risk: eval.Risk, Decision: decLabel})
-			}
+		eval, decLabel, blocked := a.authorizeShellCommand(ctx, source, clientName, toolName, sid, "exec", entry.profile, cmd, cmd, "用户已拒绝执行命令："+cmd, cfg.Policy, audit.Phases)
+		if blocked != nil {
+			return finish(*blocked)
 		}
 		timeoutSec := intArg(args, "timeoutSec", 45)
 		if timeoutSec < 3 || timeoutSec > 120 {
@@ -2086,50 +1992,74 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 			interactive  bool
 			stillRunning bool
 			execErr      error
+			canMirror    bool
 		)
-		useInteractive := isGUI && cfg.ExecMode == "visible" && entry.session != nil
-		if useInteractive {
-			ptyRes, ptyErr := entry.session.ExecInPTY(execCtx, cmd, 256<<10, nil)
-			if ptyErr == nil {
-				res = remote.ExecResult{
-					Stdout:     ptyRes.Output,
-					ExitCode:   ptyRes.ExitCode,
-					DurationMs: ptyRes.DurationMs,
+		if isLoc {
+			useInteractive := cfg.ExecMode == "visible"
+			if useInteractive {
+				ptyRes, ptyErr := entry.localPTY.ExecInPTY(execCtx, cmd, 256<<10, nil)
+				if ptyErr == nil {
+					res = remote.ExecResult{Stdout: ptyRes.Output, ExitCode: ptyRes.ExitCode, DurationMs: ptyRes.DurationMs}
+					interactive = true
+					stillRunning = ptyRes.StillRunning
+				} else if !errors.Is(ptyErr, localpty.ErrPTYBusy) {
+					execErr = ptyErr
+					res = remote.ExecResult{Stdout: ptyRes.Output, ExitCode: ptyRes.ExitCode, DurationMs: ptyRes.DurationMs}
+				} else {
+					useInteractive = false
 				}
-				interactive = true
-				stillRunning = ptyRes.StillRunning
-			} else if !errors.Is(ptyErr, remote.ErrPTYBusy) {
-				execErr = ptyErr
-				res = remote.ExecResult{
-					Stdout:     ptyRes.Output,
-					ExitCode:   ptyRes.ExitCode,
-					DurationMs: ptyRes.DurationMs,
-				}
-			} else {
-				useInteractive = false
 			}
-		}
-		if !useInteractive {
-			label := agentMirrorLabel(source, clientName, cfg.ExecMode, isGUI)
-			canMirror := label != "" && entry.session != nil && entry.session.IsPromptIdle()
-			if canMirror {
-				a.mirrorToTerminal(sid, entry, mirrorCommandLine(label, cmd, cfg.Redaction))
+			if !useInteractive {
+				// Fallback for busy/TUI terminals: run quietly without dumping raw text onto active TUI.
+				var durMs int64
+				res.Stdout, res.Stderr, res.ExitCode, durMs, execErr = local.RunLocalShellCommand(
+					execCtx,
+					entry.localShell.Command,
+					entry.localShell.ID,
+					entry.localShell.Args,
+					entry.localCwd,
+					cmd,
+				)
+				res.DurationMs = durMs
 			}
-			res, execErr = entry.session.ExecDetailed(execCtx, cmd, 256<<10)
-			if canMirror {
-				rOutTmp := security.Redact(res.Stdout, cfg.Redaction)
-				rErrTmp := security.Redact(res.Stderr, cfg.Redaction)
-				dur := res.DurationMs
-				if execErr != nil && dur == 0 && audit.Phases.RemoteMs != nil {
-					dur = *audit.Phases.RemoteMs
+		} else {
+			useInteractive := isGUI && cfg.ExecMode == "visible" && entry.session != nil
+			if useInteractive {
+				ptyRes, ptyErr := entry.session.ExecInPTY(execCtx, cmd, 256<<10, nil)
+				if ptyErr == nil {
+					res = remote.ExecResult{Stdout: ptyRes.Output, ExitCode: ptyRes.ExitCode, DurationMs: ptyRes.DurationMs}
+					interactive = true
+					stillRunning = ptyRes.StillRunning
+				} else if !errors.Is(ptyErr, remote.ErrPTYBusy) {
+					execErr = ptyErr
+					res = remote.ExecResult{Stdout: ptyRes.Output, ExitCode: ptyRes.ExitCode, DurationMs: ptyRes.DurationMs}
+				} else {
+					useInteractive = false
 				}
-				a.mirrorToTerminal(sid, entry, mirrorCommandResult(rOutTmp.Text, rErrTmp.Text, res.ExitCode, dur, execErr, cfg.Redaction))
+			}
+			if !useInteractive {
+				label := agentMirrorLabel(source, clientName, cfg.ExecMode, isGUI)
+				canMirror = label != "" && entry.session != nil && entry.session.IsPromptIdle()
+				if canMirror {
+					a.mirrorToTerminal(sid, entry, mirrorCommandLine(label, cmd, cfg.Redaction))
+				}
+				res, execErr = entry.session.ExecDetailed(execCtx, cmd, 256<<10)
 			}
 		}
 		audit.Phases.RemoteMs = elapsedMs(remoteStart)
 		rOut := security.Redact(res.Stdout, cfg.Redaction)
 		rErr := security.Redact(res.Stderr, cfg.Redaction)
 		totalRedacted := rOut.Count + rErr.Count
+		if canMirror {
+			dur := res.DurationMs
+			if execErr != nil && dur == 0 && audit.Phases.RemoteMs != nil {
+				dur = *audit.Phases.RemoteMs
+			}
+			a.mirrorToTerminal(sid, entry, mirrorCommandResult(rOut.Text, rErr.Text, res.ExitCode, dur, execErr, cfg.Redaction))
+		}
+		if execErr != nil && res.ExitCode < 0 && !stillRunning {
+			return finish(agentbridge.ToolCallOutcome{Text: execErr.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
+		}
 		payload := map[string]any{
 			"sessionId":     sid,
 			"interactive":   interactive,
@@ -2142,9 +2072,6 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		if stillRunning {
 			payload["stillRunning"] = true
 			payload["note"] = "命令仍在交互终端中运行或等待用户键入确认/密码，请提示用户在左侧终端查看并交互。"
-		}
-		if execErr != nil && res.ExitCode < 0 && !stillRunning {
-			return finish(agentbridge.ToolCallOutcome{Text: execErr.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
 		}
 		return finish(agentbridge.ToolCallOutcome{Text: mustJSONText(payload), Risk: eval.Risk, Decision: decLabel, RedactedCount: totalRedacted})
 
@@ -2184,55 +2111,42 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		audit.Summary = "pty: " + strings.TrimSpace(cmd)
 		reqSID := strings.TrimSpace(strArg(args, "sessionId"))
 		reqHost := strings.TrimSpace(strArg(args, "host"))
+		var (
+			sid     string
+			entry   *liveSession
+			isLocal bool
+			err     error
+		)
 		if reqHost == "" {
 			if localEntry, ok := a.lookupLocalSession(reqSID); ok {
-				audit.SessionID = reqSID
-				audit.Host = localEntry.profile.Name
-				eval := security.EvaluateCommand(cmd, cfg.Policy, localEntry.profile.AgentAccess)
-				if eval.Decision == security.DecisionDeny {
-					return finish(agentbridge.ToolCallOutcome{Text: "策略已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
-				}
-				payload := cmd
-				if enter {
-					payload = strings.TrimRight(payload, "\r\n") + "\r"
-				}
-				decLabel := "auto-allow"
-				if eval.Decision == security.DecisionAsk {
-					sig := sessionApprovalCacheKey(reqSID, "pty", source, clientName, payload, eval)
-					d, approved := a.requestApproval(ctx, source, clientName, localEntry.profile.Name, reqSID, toolName, cmd, eval, sig)
-					decLabel = d
-					if !approved {
-						return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝发送到终端", IsError: true, Risk: eval.Risk, Decision: decLabel})
-					}
-				}
-				if err := localEntry.localPTY.Write([]byte(payload)); err != nil {
-					return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel})
-				}
-				return finish(agentbridge.ToolCallOutcome{Text: "已将命令发送到本机交互终端。", Risk: eval.Risk, Decision: decLabel})
+				sid, entry, isLocal = reqSID, localEntry, true
 			}
 		}
-		sid, entry, _, err := a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, true)
-		if err != nil {
-			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
+		if !isLocal {
+			sid, entry, _, err = a.resolveOrConnectSession(ctx, reqSID, reqHost, cfg, true)
+			if err != nil {
+				return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
+			}
 		}
 		audit.SessionID = sid
 		audit.Host = entry.profile.Name
-		eval := security.EvaluateCommand(cmd, cfg.Policy, entry.profile.AgentAccess)
-		if eval.Decision == security.DecisionDeny {
-			return finish(agentbridge.ToolCallOutcome{Text: "策略已拦截：" + eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
-		}
 		payload := cmd
-		if enter && !strings.HasSuffix(payload, "\n") {
-			payload += "\n"
-		}
-		decLabel := "auto-allow"
-		if eval.Decision == security.DecisionAsk {
-			sig := sessionApprovalCacheKey(sid, "pty", source, clientName, payload, eval)
-			d, ok := a.requestApproval(ctx, source, clientName, entry.profile.Name, sid, toolName, cmd, eval, sig)
-			decLabel = d
-			if !ok {
-				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝发送到终端", IsError: true, Risk: eval.Risk, Decision: decLabel})
+		if enter {
+			if isLocal {
+				payload = strings.TrimRight(payload, "\r\n") + "\r"
+			} else if !strings.HasSuffix(payload, "\n") {
+				payload += "\n"
 			}
+		}
+		eval, decLabel, blocked := a.authorizeShellCommand(ctx, source, clientName, toolName, sid, "pty", entry.profile, cmd, payload, "用户已拒绝发送到终端", cfg.Policy, nil)
+		if blocked != nil {
+			return finish(*blocked)
+		}
+		if isLocal {
+			if err := entry.localPTY.Write([]byte(payload)); err != nil {
+				return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel})
+			}
+			return finish(agentbridge.ToolCallOutcome{Text: "已将命令发送到本机交互终端。", Risk: eval.Risk, Decision: decLabel})
 		}
 		if err := entry.session.Write([]byte(payload)); err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel})
@@ -2290,9 +2204,9 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 			if !ok {
 				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝读取文件", IsError: true, Risk: eval.Risk, Decision: decLabel})
 			}
-		}
-		if err := recheckRemoteSFTPPath(p, canonicalPath, false, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath); err != nil {
-			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: "path-rejected"})
+			if err := recheckRemoteSFTPPath(p, canonicalPath, false, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath); err != nil {
+				return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: "path-rejected"})
+			}
 		}
 		text, err := entry.session.ReadText(canonicalPath)
 		if err != nil {
@@ -2328,9 +2242,9 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 			if !ok {
 				return finish(agentbridge.ToolCallOutcome{Text: "用户已拒绝写入远端文件", IsError: true, Risk: eval.Risk, Decision: decLabel})
 			}
-		}
-		if err := recheckRemoteSFTPPath(p, canonicalPath, true, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath); err != nil {
-			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: "path-rejected"})
+			if err := recheckRemoteSFTPPath(p, canonicalPath, true, cfg.Policy, entry.profile.AgentAccess, entry.session.RealPath); err != nil {
+				return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: "path-rejected"})
+			}
 		}
 		if err := entry.session.WriteText(canonicalPath, content); err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true, Risk: eval.Risk, Decision: decLabel})

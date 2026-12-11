@@ -7,10 +7,10 @@ import (
 	"context"
 	"errors"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/haoch1/Shell/internal/termbuf"
 )
 
 // ErrPTYBusy indicates the local interactive ConPTY is running another foreground command
@@ -27,40 +27,24 @@ type PTYExecResult struct {
 }
 
 var (
-	localOSCDoneRe       = regexp.MustCompile(`\x1b\](?:133|633);D(?:;(\d+))?(?:\x07|\x1b\\)`)
-	localCSICursorPosRe  = regexp.MustCompile(`\x1b\[\d*(?:;\d*)?[Hf]`)
-	localCSICursorRight  = regexp.MustCompile(`\x1b\[(\d*)C`)
-	localCharsetDesigRe  = regexp.MustCompile(`\x1b[\(\)\*\+\-\.\/][0-9A-Za-z]`)
-	localWinPromptRe     = regexp.MustCompile(`^(?:\([^)]+\)\s*)?(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*$`)
-	localInteractiveAsk  = regexp.MustCompile(`(?i)(?:password|passphrase|pin|otp|verification code|enter .+):\s*$|\[\s*[yn]\s*/\s*[yn]\s*\]\s*[:?]?\s*$|\(yes/no(?:[^\)]*)\)\s*[:?]?\s*$|\?\s*$`)
+	localCSICursorPosRe = regexp.MustCompile(`\x1b\[\d*(?:;\d*)?[Hf]`)
+	localWinPromptRe    = regexp.MustCompile(`^(?:\([^)]+\)\s*)?(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*$`)
 )
 
 func cleanConPTYText(raw []byte) string {
-	for len(raw) > 0 && !utf8.RuneStart(raw[0]) {
-		raw = raw[1:]
-	}
+	raw = termbuf.TrimLeadingIncompleteUTF8(raw)
 	if len(raw) == 0 {
 		return ""
 	}
 	s := string(raw)
 	s = strings.ReplaceAll(s, "\r\n", "\n")
-	// ConPTY often positions rows via CSI row;colH instead of raw LF.
-	s = localCSICursorPosRe.ReplaceAllString(s, "\n")
-	s = localCSICursorRight.ReplaceAllStringFunc(s, func(m string) string {
-		sub := localCSICursorRight.FindStringSubmatch(m)
-		n := 1
-		if len(sub) > 1 && sub[1] != "" {
-			if parsed, err := strconv.Atoi(sub[1]); err == nil && parsed > 0 {
-				n = parsed
-			}
-		}
-		if n > 8 {
-			n = 1
-		}
-		return strings.Repeat(" ", n)
-	})
-	s = localCharsetDesigRe.ReplaceAllString(s, "")
-	s = localAnsiEscapeRe.ReplaceAllString(s, "")
+	if strings.IndexByte(s, 0x1b) >= 0 {
+		// ConPTY often positions rows via CSI row;colH instead of raw LF.
+		s = localCSICursorPosRe.ReplaceAllString(s, "\n")
+		s = termbuf.ExpandCSICursorRight(s)
+		s = termbuf.CharsetDesignateRe.ReplaceAllString(s, "")
+		s = termbuf.StripANSI(s)
+	}
 
 	rawLines := strings.Split(s, "\n")
 	outLines := make([]string, 0, len(rawLines))
@@ -69,15 +53,7 @@ func cleanConPTYText(raw []byte) string {
 		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
 			line = line[idx+1:]
 		}
-		line = strings.Map(func(r rune) rune {
-			if r == '\t' {
-				return r
-			}
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, line)
+		line = termbuf.StripControlExceptTab(line)
 		line = strings.TrimRight(line, " \t")
 		if line == "" {
 			blankRun++
@@ -92,31 +68,6 @@ func cleanConPTYText(raw []byte) string {
 	return strings.TrimRight(strings.Join(outLines, "\n"), "\n")
 }
 
-func extractLastNonEmptyLine(cleaned string) string {
-	lines := strings.Split(cleaned, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(lines[i]) != "" {
-			return lines[i]
-		}
-	}
-	return ""
-}
-
-func detectLocalOSCDone(raw []byte) (bool, int) {
-	matches := localOSCDoneRe.FindAllSubmatch(raw, -1)
-	if len(matches) == 0 {
-		return false, 0
-	}
-	last := matches[len(matches)-1]
-	code := 0
-	if len(last) > 1 && len(last[1]) > 0 {
-		if n, err := strconv.Atoi(string(last[1])); err == nil {
-			code = n
-		}
-	}
-	return true, code
-}
-
 func looksLikeLocalPromptLine(lastLine, promptBefore string) bool {
 	if lastLine == "" {
 		return false
@@ -129,7 +80,7 @@ func looksLikeLocalPromptLine(lastLine, promptBefore string) bool {
 	case ">", ">>", "...", "dquote>", "quote>", "heredoc>":
 		return false
 	}
-	if localInteractiveAsk.MatchString(lastLine) {
+	if termbuf.InteractiveAskRe.MatchString(lastLine) {
 		return false
 	}
 	if localWinPromptRe.MatchString(trimmed) {
@@ -149,29 +100,10 @@ func looksLikeLocalPromptLine(lastLine, promptBefore string) bool {
 	return false
 }
 
-const localPTYDetectTailLimit = 8 << 10
-
-type localSlidingTail struct {
-	buf []byte
-	max int
-}
-
-func (t *localSlidingTail) write(p []byte) {
-	if len(p) == 0 || t.max <= 0 {
-		return
-	}
-	if len(p) >= t.max {
-		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
-		return
-	}
-	if len(t.buf)+len(p) <= t.max {
-		t.buf = append(t.buf, p...)
-		return
-	}
-	drop := len(t.buf) + len(p) - t.max
-	copy(t.buf, t.buf[drop:])
-	t.buf = append(t.buf[:len(t.buf)-drop], p...)
-}
+const (
+	localPTYDetectTailLimit = 8 << 10
+	localPromptTailWindow   = 4 << 10
+)
 
 func stripLocalEchoLines(lines []string, command, lastPrompt string) []string {
 	cmdLines := strings.Split(strings.TrimSpace(strings.ReplaceAll(command, "\r\n", "\n")), "\n")
@@ -252,26 +184,21 @@ func (s *Session) IsPromptIdle() bool {
 		return false
 	}
 
-	s.ringMu.Lock()
-	inAlt := s.inAltScreen
-	raw := s.snapshotRingLocked()
-	s.ringMu.Unlock()
+	raw, inAlt := s.ring.TailAndAltScreen(localPromptTailWindow)
 	if inAlt || len(raw) == 0 {
 		return false
 	}
 
-	lastLine := extractLastNonEmptyLine(cleanConPTYText(raw))
+	lastLine := termbuf.ExtractLastNonEmptyLine(cleanConPTYText(raw))
 	return looksLikeLocalPromptLine(lastLine, "")
 }
 
 func (s *Session) lastPromptLine() string {
-	s.ringMu.Lock()
-	raw := s.snapshotRingLocked()
-	s.ringMu.Unlock()
+	raw := s.ring.Tail(localPromptTailWindow)
 	if len(raw) == 0 {
 		return ""
 	}
-	return extractLastNonEmptyLine(cleanConPTYText(raw))
+	return termbuf.ExtractLastNonEmptyLine(cleanConPTYText(raw))
 }
 
 // ExecInPTY runs a command inside the live ConPTY terminal so the user watches real-time
@@ -335,7 +262,7 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 	cmdNewlines := strings.Count(cmd, "\n")
 	var rawBuf []byte
 	truncated := false
-	tail := localSlidingTail{max: localPTYDetectTailLimit}
+	tail := termbuf.NewSlidingTail(localPTYDetectTailLimit)
 	seenLines := 0
 	sawOSC := false
 	oscExit := 0
@@ -375,7 +302,15 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 		} else {
 			truncated = true
 		}
-		tail.write(chunk)
+		tail.Write(chunk)
+	}
+
+	countChunkLines := func(chunk []byte) int {
+		n := bytes.Count(chunk, []byte{'\n'})
+		if bytes.IndexByte(chunk, 0x1b) >= 0 {
+			n += len(localCSICursorPosRe.FindAllIndex(chunk, -1))
+		}
+		return n
 	}
 
 	buildOutput := func() string {
@@ -397,15 +332,28 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 				continue
 			}
 			appendRaw(chunk)
-			seenLines += bytes.Count(chunk, []byte{'\n'}) + len(localCSICursorPosRe.FindAllIndex(chunk, -1))
+			seenLines += countChunkLines(chunk)
+			// Coalesce any already-buffered burst chunks before re-running ANSI cleaning.
+		drain:
+			for {
+				select {
+				case more := <-ch:
+					if len(more) > 0 {
+						appendRaw(more)
+						seenLines += countChunkLines(more)
+					}
+				default:
+					break drain
+				}
+			}
 
-			if done, code := detectLocalOSCDone(tail.buf); done {
+			if done, code := termbuf.DetectOSCDone(tail.Bytes()); done {
 				sawOSC = true
 				oscExit = code
 			}
 
-			cleanedTail := cleanConPTYText(tail.buf)
-			lastLine := extractLastNonEmptyLine(cleanedTail)
+			cleanedTail := cleanConPTYText(tail.Bytes())
+			lastLine := termbuf.ExtractLastNonEmptyLine(cleanedTail)
 
 			if onChunk != nil && time.Since(lastPreviewAt) >= 250*time.Millisecond {
 				lastPreviewAt = time.Now()
@@ -426,8 +374,8 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 			}
 
 		case <-settleC:
-			cleanedTail := cleanConPTYText(tail.buf)
-			lastLine := extractLastNonEmptyLine(cleanedTail)
+			cleanedTail := cleanConPTYText(tail.Bytes())
+			lastLine := termbuf.ExtractLastNonEmptyLine(cleanedTail)
 			if sawOSC || (!s.isInAltScreen() && looksLikeLocalPromptLine(lastLine, promptBefore)) {
 				exitCode := 0
 				if sawOSC {

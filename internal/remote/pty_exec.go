@@ -5,11 +5,10 @@ import (
 	"context"
 	"errors"
 	"net"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/haoch1/Shell/internal/termbuf"
 )
 
 // ErrPTYBusy indicates the interactive PTY is currently running another foreground command
@@ -25,38 +24,19 @@ type PTYExecResult struct {
 	StillRunning bool   `json:"stillRunning,omitempty"`
 }
 
-var (
-	oscCmdDoneRe       = regexp.MustCompile(`\x1b\](?:133|633);D(?:;(\d+))?(?:\x07|\x1b\\)`)
-	csiCursorRightRe   = regexp.MustCompile(`\x1b\[(\d*)C`)
-	charsetDesignateRe = regexp.MustCompile(`\x1b[\(\)\*\+\-\.\/][0-9A-Za-z]`)
-	interactiveAskRe   = regexp.MustCompile(`(?i)(?:password|passphrase|pin|otp|verification code|enter .+):\s*$|\[\s*[yn]\s*/\s*[yn]\s*\]\s*[:?]?\s*$|\(yes/no(?:[^\)]*)\)\s*[:?]?\s*$|\?\s*$`)
-)
-
 func cleanPTYText(raw []byte) string {
-	for len(raw) > 0 && !utf8.RuneStart(raw[0]) {
-		raw = raw[1:]
-	}
+	raw = termbuf.TrimLeadingIncompleteUTF8(raw)
 	if len(raw) == 0 {
 		return ""
 	}
 	s := string(raw)
 	s = strings.ReplaceAll(s, "\r\n", "\n")
-	// Convert CSI cursor-forward N spaces (common in zsh/fish/readline redraws) to spaces.
-	s = csiCursorRightRe.ReplaceAllStringFunc(s, func(m string) string {
-		sub := csiCursorRightRe.FindStringSubmatch(m)
-		n := 1
-		if len(sub) > 1 && sub[1] != "" {
-			if parsed, err := strconv.Atoi(sub[1]); err == nil && parsed > 0 {
-				n = parsed
-			}
-		}
-		if n > 8 {
-			n = 1
-		}
-		return strings.Repeat(" ", n)
-	})
-	s = charsetDesignateRe.ReplaceAllString(s, "")
-	s = ansiEscapeRe.ReplaceAllString(s, "")
+	if strings.IndexByte(s, 0x1b) >= 0 {
+		// Convert CSI cursor-forward N spaces (common in zsh/fish/readline redraws) to spaces.
+		s = termbuf.ExpandCSICursorRight(s)
+		s = termbuf.CharsetDesignateRe.ReplaceAllString(s, "")
+		s = termbuf.StripANSI(s)
+	}
 
 	// Collapse single-line carriage-return overwrites (e.g. apt/curl progress bars & spinners).
 	rawLines := strings.Split(s, "\n")
@@ -65,43 +45,18 @@ func cleanPTYText(raw []byte) string {
 		if idx := strings.LastIndexByte(line, '\r'); idx >= 0 {
 			line = line[idx+1:]
 		}
-		line = strings.Map(func(r rune) rune {
-			if r == '\t' {
-				return r
-			}
-			if r < 0x20 || r == 0x7f {
-				return -1
-			}
-			return r
-		}, line)
+		line = termbuf.StripControlExceptTab(line)
 		outLines = append(outLines, line)
 	}
 	return strings.Join(outLines, "\n")
 }
 
 func extractLastNonEmptyLine(cleaned string) string {
-	lines := strings.Split(cleaned, "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(lines[i]) != "" {
-			return lines[i]
-		}
-	}
-	return ""
+	return termbuf.ExtractLastNonEmptyLine(cleaned)
 }
 
 func detectOSCDone(raw []byte) (bool, int) {
-	matches := oscCmdDoneRe.FindAllSubmatch(raw, -1)
-	if len(matches) == 0 {
-		return false, 0
-	}
-	last := matches[len(matches)-1]
-	code := 0
-	if len(last) > 1 && len(last[1]) > 0 {
-		if n, err := strconv.Atoi(string(last[1])); err == nil {
-			code = n
-		}
-	}
-	return true, code
+	return termbuf.DetectOSCDone(raw)
 }
 
 func promptIdentityPrefix(prompt string) string {
@@ -125,7 +80,7 @@ func looksLikeInteractivePromptLine(lastLine, promptBefore string) bool {
 	case ">", ">>", "...", "dquote>", "quote>", "heredoc>", "pipe>", "bquote>", "cmdsubst>", "braceparam>":
 		return false
 	}
-	if interactiveAskRe.MatchString(lastLine) {
+	if termbuf.InteractiveAskRe.MatchString(lastLine) {
 		return false
 	}
 	for _, suffix := range []string{"# ", "$ ", "% ", "❯ ", "➜ ", "» ", "λ "} {
@@ -156,30 +111,6 @@ func looksLikeInteractivePromptLine(lastLine, promptBefore string) bool {
 }
 
 const ptyDetectTailLimit = 8 << 10
-
-// slidingTail retains the newest `max` raw PTY bytes so prompt and OSC 133/633;D detection
-// stays O(1) per chunk and never blinds itself once captured output exceeds maxBytes.
-type slidingTail struct {
-	buf []byte
-	max int
-}
-
-func (t *slidingTail) write(p []byte) {
-	if len(p) == 0 || t.max <= 0 {
-		return
-	}
-	if len(p) >= t.max {
-		t.buf = append(t.buf[:0], p[len(p)-t.max:]...)
-		return
-	}
-	if len(t.buf)+len(p) <= t.max {
-		t.buf = append(t.buf, p...)
-		return
-	}
-	drop := len(t.buf) + len(p) - t.max
-	copy(t.buf, t.buf[drop:])
-	t.buf = append(t.buf[:len(t.buf)-drop], p...)
-}
 
 func stripEchoLines(lines []string, command string) []string {
 	cmdLines := strings.Split(strings.TrimSpace(strings.ReplaceAll(command, "\r\n", "\n")), "\n")
@@ -309,7 +240,7 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 	cmdNewlines := strings.Count(cmd, "\n")
 	var rawAccum limitedBuffer
 	rawAccum.limit = maxBytes
-	tail := slidingTail{max: ptyDetectTailLimit}
+	tail := termbuf.NewSlidingTail(ptyDetectTailLimit)
 	seenNewlines := 0
 
 	sawOSC := false
@@ -357,15 +288,29 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 				continue
 			}
 			_, _ = rawAccum.Write(chunk)
-			tail.write(chunk)
+			tail.Write(chunk)
 			seenNewlines += bytes.Count(chunk, []byte{'\n'})
+			// Coalesce any already-buffered burst chunks before re-running ANSI cleaning.
+		drain:
+			for {
+				select {
+				case more := <-ch:
+					if len(more) > 0 {
+						_, _ = rawAccum.Write(more)
+						tail.Write(more)
+						seenNewlines += bytes.Count(more, []byte{'\n'})
+					}
+				default:
+					break drain
+				}
+			}
 
-			if done, code := detectOSCDone(tail.buf); done {
+			if done, code := detectOSCDone(tail.Bytes()); done {
 				sawOSC = true
 				oscExit = code
 			}
 
-			cleanedTail := cleanPTYText(tail.buf)
+			cleanedTail := cleanPTYText(tail.Bytes())
 			lastLine := extractLastNonEmptyLine(cleanedTail)
 
 			if onChunk != nil && time.Since(lastPreviewAt) >= 250*time.Millisecond {
@@ -387,7 +332,7 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 			}
 
 		case <-settleC:
-			cleanedTail := cleanPTYText(tail.buf)
+			cleanedTail := cleanPTYText(tail.Bytes())
 			lastLine := extractLastNonEmptyLine(cleanedTail)
 			if sawOSC || (!s.isInAltScreen() && looksLikeInteractivePromptLine(lastLine, promptBefore)) {
 				exitCode := 0
@@ -409,7 +354,7 @@ func (s *Session) ExecInPTY(ctx context.Context, command string, maxBytes int64,
 				case chunk := <-ch:
 					if len(chunk) > 0 {
 						_, _ = rawAccum.Write(chunk)
-						tail.write(chunk)
+						tail.Write(chunk)
 					}
 				default:
 					return PTYExecResult{

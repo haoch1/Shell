@@ -25,6 +25,7 @@ var (
 	procGetMessageW              = modUser32.NewProc("GetMessageW")
 	procTranslateMessage         = modUser32.NewProc("TranslateMessage")
 	procDispatchMessageW         = modUser32.NewProc("DispatchMessageW")
+	procSendMessageW             = modUser32.NewProc("SendMessageW")
 	procPostMessageW             = modUser32.NewProc("PostMessageW")
 	procPostQuitMessage          = modUser32.NewProc("PostQuitMessage")
 	procLoadImageW               = modUser32.NewProc("LoadImageW")
@@ -80,11 +81,15 @@ const (
 	wmDestroy        = 0x0002
 	wmClose          = 0x0010
 	wmContextMenu    = 0x007B
+	wmSetIcon        = 0x0080
 	wmLButtonUp      = 0x0202
 	wmLButtonDblClk  = 0x0203
 	wmRButtonUp      = 0x0205
 	wmApp            = 0x8000
 	wmTrayIcon       = wmApp + 1
+
+	iconSmall = 0
+	iconBig   = 1
 
 	nimAdd    = 0x00000000
 	nimDelete = 0x00000002
@@ -95,6 +100,9 @@ const (
 
 	imageIcon      = 1
 	lrDefaultColor = 0x00000000
+	lrShared       = 0x00008000
+	smCxIcon       = 11
+	smCyIcon       = 12
 	smCxSmIcon     = 49
 	smCySmIcon     = 50
 	idiApplication = 32512
@@ -328,6 +336,50 @@ func loadTrayIcon(hInst uintptr) (uintptr, bool) {
 	}
 	fallback, _, _ := procLoadIconW.Call(0, idiApplication)
 	return fallback, false
+}
+
+// applyMainWindowIcons assigns native DPI-matched small (16px/24px) and big (32px/48px)
+// icons via WM_SETICON so taskbar thumbnail preview headers and Alt+Tab render crisp icons.
+func applyMainWindowIcons(hwnd uintptr) {
+	if hwnd == 0 || !isWindowValid(hwnd) {
+		return
+	}
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	if hInst == 0 {
+		return
+	}
+	smX, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+	smY, _, _ := procGetSystemMetrics.Call(smCySmIcon)
+	if smX == 0 {
+		smX = 16
+	}
+	if smY == 0 {
+		smY = 16
+	}
+	bigX, _, _ := procGetSystemMetrics.Call(smCxIcon)
+	bigY, _, _ := procGetSystemMetrics.Call(smCyIcon)
+	if bigX == 0 {
+		bigX = 32
+	}
+	if bigY == 0 {
+		bigY = 32
+	}
+	if hSm, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, smX, smY, lrDefaultColor|lrShared); hSm != 0 {
+		_, _, _ = procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, hSm)
+	}
+	if hBig, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, bigX, bigY, lrDefaultColor|lrShared); hBig != 0 {
+		_, _, _ = procSendMessageW.Call(hwnd, wmSetIcon, iconBig, hBig)
+	}
+}
+
+func ensureMainWindowIcons(excludeHWND uintptr) {
+	for i := 0; i < 20; i++ {
+		if hwnd := findOwnMainWindow(excludeHWND, "Shell"); hwnd != 0 {
+			applyMainWindowIcons(hwnd)
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
 }
 
 func (t *systemTray) addIcon(tip string) {

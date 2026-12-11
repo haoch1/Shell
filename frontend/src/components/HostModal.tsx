@@ -294,11 +294,35 @@ export const HostModal: React.FC<HostModalProps> = ({
             <>
               <div className="field-row">
                 <div className="field-group grow">
+                  <label className="field-label" htmlFor="alias">显示名称</label>
+                  <input
+                    id="alias"
+                    className="input"
+                    autoFocus={!profile?.host}
+                    placeholder="例如：东京生产节点（可选）"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                </div>
+                <div className="field-group" style={{ width: 168 }}>
+                  <label className="field-label" htmlFor="hostGroup">分组</label>
+                  <ComboBox
+                    id="hostGroup"
+                    value={group}
+                    onChange={setGroup}
+                    options={existingGroups}
+                    placeholder="选择或输入分组"
+                    emptyOptionLabel="不分组"
+                  />
+                </div>
+              </div>
+
+              <div className="field-row">
+                <div className="field-group grow">
                   <label className="field-label" htmlFor="address">主机地址</label>
                   <input
                     id="address"
                     className="input mono"
-                    autoFocus={!profile?.host}
                     placeholder="prod.example.com 或 10.0.0.8"
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
@@ -458,30 +482,6 @@ export const HostModal: React.FC<HostModalProps> = ({
                   <span>记住凭据</span>
                 </label>
               )}
-
-              <div className="field-row">
-                <div className="field-group grow">
-                  <label className="field-label" htmlFor="alias">显示名称</label>
-                  <input
-                    id="alias"
-                    className="input"
-                    placeholder="例如：东京生产节点（可选）"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                  />
-                </div>
-                <div className="field-group" style={{ width: 168 }}>
-                  <label className="field-label" htmlFor="hostGroup">分组</label>
-                  <ComboBox
-                    id="hostGroup"
-                    value={group}
-                    onChange={setGroup}
-                    options={existingGroups}
-                    placeholder="选择或输入分组"
-                    emptyOptionLabel="不分组"
-                  />
-                </div>
-              </div>
 
               <div className="field-group">
                 <span className="field-label">系统图标</span>

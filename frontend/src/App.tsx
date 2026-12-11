@@ -349,9 +349,19 @@ export const App: React.FC = () => {
     () => (settings.theme === 'system' ? { ...settings } : settings),
     [settings, effectiveDark],
   );
-  useEffect(() => {
-    document.documentElement.dataset.theme = effectiveDark ? 'dark' : 'light';
-    document.documentElement.dataset.palette = activePalette.id;
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    const nextTheme = effectiveDark ? 'dark' : 'light';
+    const changed = root.dataset.theme !== nextTheme || root.dataset.palette !== activePalette.id;
+    if (changed) {
+      root.classList.add('theme-switching');
+    }
+    root.dataset.theme = nextTheme;
+    root.dataset.palette = activePalette.id;
+    if (changed) {
+      void root.offsetWidth;
+      root.classList.remove('theme-switching');
+    }
   }, [effectiveDark, activePalette.id]);
 
   // Initial load from Go backend

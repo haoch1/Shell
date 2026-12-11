@@ -134,7 +134,14 @@ async function verifyNativeBinary() {
       await sleep(100);
     }
     assert.ok(restored, 'Expected duplicate launch to restore minimized primary Shell.exe window');
-    console.log('[Stage 1] Verified single-instance guard blocked second Shell.exe and restored existing window.');
+    const { stdout: iconOut } = await execFileAsync('powershell.exe', [
+      '-NoProfile',
+      '-Command',
+      `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class WinIcon { [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll", EntryPoint="GetClassLongPtrW")] public static extern IntPtr GetClassLongPtr(IntPtr h, int idx); }'; $p = Get-Process -Id ${client.pid} -ErrorAction SilentlyContinue; $h = $p.MainWindowHandle; $sm = [WinIcon]::SendMessageW($h, 0x007F, [IntPtr]0, [IntPtr]::Zero); if ($sm -eq [IntPtr]::Zero) { $sm = [WinIcon]::GetClassLongPtr($h, -34) }; $big = [WinIcon]::SendMessageW($h, 0x007F, [IntPtr]1, [IntPtr]::Zero); if ($big -eq [IntPtr]::Zero) { $big = [WinIcon]::GetClassLongPtr($h, -14) }; "$($sm.ToInt64()),$($big.ToInt64())"`,
+    ]);
+    const [smIcon, bigIcon] = iconOut.trim().split(',').map((v) => Number(v));
+    assert.ok(smIcon !== 0 && bigIcon !== 0, 'Expected non-null Win32 small & big window icons on Shell.exe HWND (taskbar thumbnail + Alt+Tab), got ' + iconOut.trim());
+    console.log('[Stage 1] Verified single-instance guard blocked second Shell.exe, restored existing window, and set non-null Win32 window icons.');
 
     // Send WM_CLOSE cleanly via MainWindow and verify exit code 0
     await execFileAsync('powershell.exe', [
@@ -842,6 +849,8 @@ async function verifyFrontendUI() {
     assert.ok(
       hiddenPrivacy.hideBtnColor !== 'rgb(9, 105, 218)' &&
         hiddenPrivacy.hideBtnColor !== 'rgb(47, 129, 247)' &&
+        hiddenPrivacy.hideBtnColor !== 'rgb(37, 110, 232)' &&
+        hiddenPrivacy.hideBtnColor !== 'rgb(49, 120, 242)' &&
         hiddenPrivacy.hideBtnColor !== 'rgb(43, 96, 180)' &&
         hiddenPrivacy.hideBtnColor !== 'rgb(58, 107, 194)' &&
         hiddenPrivacy.hideBtnColor !== 'rgb(0, 113, 227)' &&
@@ -988,7 +997,7 @@ async function verifyFrontendUI() {
         btnCenter: r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null,
       };
     })()`);
-    assert.equal(newHostStyle.splitBg, 'rgb(43, 96, 180)', 'Expected refined Light accent #2B60B4 .sidebar-new-split in light mode, got ' + JSON.stringify(newHostStyle));
+    assert.equal(newHostStyle.splitBg, 'rgb(37, 110, 232)', 'Expected crisp Light accent #256EE8 .sidebar-new-split in light mode, got ' + JSON.stringify(newHostStyle));
     assert.equal(newHostStyle.btnBg, 'rgba(0, 0, 0, 0)', 'Expected transparent #addHost background inside unified .sidebar-new-split, got ' + JSON.stringify(newHostStyle));
     assert.equal(newHostStyle.btnColor, 'rgb(255, 255, 255)', 'Expected pure white text on #addHost, got ' + JSON.stringify(newHostStyle));
     assert.equal(newHostStyle.hasCaret, true, 'Expected #addHostMenuBtn dropdown caret inside split button');
@@ -1006,7 +1015,7 @@ async function verifyFrontendUI() {
         caretBg: caret ? getComputedStyle(caret).backgroundColor : '',
       };
     })()`);
-    assert.equal(newHostHover.splitHoverBg, 'rgb(34, 79, 150)', 'Expected .sidebar-new-split to lift uniformly to --accent-hover (#224F96) when hovering #addHost, got ' + JSON.stringify(newHostHover));
+    assert.equal(newHostHover.splitHoverBg, 'rgb(27, 95, 212)', 'Expected .sidebar-new-split to lift uniformly to --accent-hover (#1B5FD4) when hovering #addHost, got ' + JSON.stringify(newHostHover));
     assert.equal(newHostHover.btnHoverBg, 'rgba(0, 0, 0, 0)', 'Expected #addHost to keep transparent background on hover (zero split-in-half disconnect), got ' + JSON.stringify(newHostHover));
     assert.equal(newHostHover.caretBg, 'rgba(0, 0, 0, 0)', 'Expected #addHostMenuBtn to remain transparent when hovering #addHost, got ' + JSON.stringify(newHostHover));
     await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
@@ -1023,6 +1032,9 @@ async function verifyFrontendUI() {
       const topSet = new Set(pickerButtons.map(b => Math.round(b.getBoundingClientRect().top)));
       const colorRow = document.querySelector('#connectDialog .color-picker-row')?.getBoundingClientRect();
       const pinCb = [...document.querySelectorAll('#connectDialog label')].find(el => el.textContent.trim() === '置顶显示')?.getBoundingClientRect();
+      const aliasTop = document.querySelector('#connectDialog #alias')?.getBoundingClientRect().top ?? 9999;
+      const groupTop = document.querySelector('#connectDialog #hostGroup')?.getBoundingClientRect().top ?? 9999;
+      const addrTop = document.querySelector('#connectDialog #address')?.getBoundingClientRect().top ?? 0;
       return {
         height: sheet.getBoundingClientRect().height,
         scrollHeight: body.scrollHeight,
@@ -1031,6 +1043,7 @@ async function verifyFrontendUI() {
         singleRow: topSet.size === 1,
         hasDatalist: Boolean(document.querySelector('#connectDialog datalist')),
         pinAlignDelta: colorRow && pinCb ? Math.abs((colorRow.top + colorRow.height / 2) - (pinCb.top + pinCb.height / 2)) : 999,
+        nameGroupAboveAddress: aliasTop < addrTop && groupTop < addrTop,
       };
     })()`);
     assert.ok(
@@ -1041,6 +1054,7 @@ async function verifyFrontendUI() {
     assert.equal(basicMetrics.singleRow, true, 'Expected all OS icon choices on a single clean row, got ' + JSON.stringify(basicMetrics));
     assert.equal(basicMetrics.hasDatalist, false, 'Expected native <datalist> removed in favor of custom ComboBox');
     assert.ok(basicMetrics.pinAlignDelta <= 2, 'Expected 置顶显示 aligned vertically with .color-picker-row, got ' + JSON.stringify(basicMetrics));
+    assert.equal(basicMetrics.nameGroupAboveAddress, true, 'Expected 显示名称 & 分组 row placed above 主机地址 in HostModal, got ' + JSON.stringify(basicMetrics));
     await shot('02-HostModal');
     // Verify custom frosted-glass Group ComboBox opens, lists existing groups, and closes cleanly on Escape without closing HostModal
     await click('#hostGroup');
@@ -2191,7 +2205,7 @@ async function verifyFrontendUI() {
     })()`);
     assert.equal(lightAnsiAudit.canvasBg, 'rgb(255, 255, 255)', 'Expected GitHub Light terminal canvas #FFFFFF, got ' + JSON.stringify(lightAnsiAudit));
     assert.equal(lightAnsiAudit.greenColor, 'rgb(17, 99, 41)', 'Expected high-contrast GitHub Light ANSI green #116329, got ' + JSON.stringify(lightAnsiAudit));
-    assert.equal(lightAnsiAudit.splitBg, 'rgb(43, 96, 180)', 'Expected refined Light accent #2B60B4 on .sidebar-new-split, got ' + JSON.stringify(lightAnsiAudit));
+    assert.equal(lightAnsiAudit.splitBg, 'rgb(37, 110, 232)', 'Expected crisp Light accent #256EE8 on .sidebar-new-split, got ' + JSON.stringify(lightAnsiAudit));
     await shot('37-Terminal-Light-ANSI');
 
     // 38: Warm Paper (warm-paper / Rosé Pine Dawn) terminal + pine-teal harmonized chrome
@@ -2564,7 +2578,7 @@ async function verifyFrontendUI() {
       el?.getAnimations?.().forEach(a => a.finish());
       return el ? getComputedStyle(el).backgroundColor : '';
     })()`);
-    assert.equal(darkNewHostBg, 'rgb(58, 107, 194)', 'Expected refined Dark accent #3A6BC2 .sidebar-new-split in dark mode, got ' + darkNewHostBg);
+    assert.equal(darkNewHostBg, 'rgb(49, 120, 242)', 'Expected crisp Dark accent #3178F2 .sidebar-new-split in dark mode, got ' + darkNewHostBg);
     await click('#addHostMenuBtn');
     await until(() => evaluate("!!document.querySelector('#addHostMenu #importSshBtn') && !!document.querySelector('#addHostMenu #exportHostsBtn') && !document.querySelector('#addHostMenu #sidebarLocalTermBtn')"), 'dark add-host split menu (import/export only)');
     await sleep(160);

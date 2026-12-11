@@ -128,6 +128,13 @@ func (a *App) startup(ctx context.Context) {
 		a.ws = ws
 	}
 	a.tray = startSystemTray(a)
+	go func() {
+		var trayHWND uintptr
+		if a.tray != nil {
+			trayHWND = a.tray.windowHandle()
+		}
+		ensureMainWindowIcons(trayHWND)
+	}()
 	if a.singleInstance != nil {
 		a.singleInstance.SetHandler(func() {
 			a.showMainWindow()

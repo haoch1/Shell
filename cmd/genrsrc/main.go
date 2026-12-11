@@ -63,7 +63,13 @@ func main() {
 		log.Fatalf("create winres icon: %v", err)
 	}
 	if err := rs.SetIcon(winres.ID(1), icon); err != nil {
-		log.Fatalf("set icon: %v", err)
+		log.Fatalf("set icon id 1: %v", err)
+	}
+	// Wails v2 registers its Windows class with MAKEINTRESOURCE(3) (IDI_ICON = 3).
+	// Embedding the same multi-size icon at ID 3 populates hIcon/hIconSm from frame 0
+	// so Windows taskbar thumbnail headers and Alt+Tab never fall back to the generic icon.
+	if err := rs.SetIcon(winres.ID(3), icon); err != nil {
+		log.Fatalf("set icon id 3: %v", err)
 	}
 
 	manifestBytes, err := os.ReadFile(*manifestPath)

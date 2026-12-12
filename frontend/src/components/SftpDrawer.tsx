@@ -306,14 +306,18 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
   const initialSessionDir = session.sftpDir || session.dir || '.';
   const [dir, setDir] = useState(initialSessionDir);
   const [pathInput, setPathInput] = useState(initialSessionDir);
-  const [entries, setEntries] = useState<RemoteEntry[]>([]);
+  const [{ entries, byPath }, setListing] = useState(() => ({
+    entries: [] as RemoteEntry[],
+    byPath: new Map<string, RemoteEntry>(),
+  }));
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
   const [filter, setFilter] = useState('');
   const [showHidden, setShowHidden] = useState(false);
   const [sortBy, setSortBy] = useState<SftpSortKey>('name');
   const [sortDir, setSortDir] = useState<SftpSortDir>('asc');
-  const deferredFilter = useDeferredValue(filter);
+  const deferredFilter = useDeferredValue(filter.trim().toLowerCase());
+  const filterInputRef = useRef<HTMLInputElement>(null);
   const [dropActive, setDropActive] = useState(false);
   const [followTermCwd, setFollowTermCwd] = useState<boolean>(() => {
     try {
@@ -466,7 +470,9 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
 
         const nextEntries = list || [];
         const dirChanged = canonical !== prevDir;
-        setEntries(nextEntries);
+        const nextByPath = new Map<string, RemoteEntry>();
+        for (const item of nextEntries) nextByPath.set(item.path, item);
+        setListing({ entries: nextEntries, byPath: nextByPath });
 
         if (dirChanged) {
           setSelectedPaths(new Set());
@@ -474,10 +480,9 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
         } else {
           setSelectedPaths((prev) => {
             if (prev.size === 0) return prev;
-            const validPaths = new Set(nextEntries.map((item) => item.path));
             const pruned = new Set<string>();
             prev.forEach((p) => {
-              if (validPaths.has(p)) pruned.add(p);
+              if (nextByPath.has(p)) pruned.add(p);
             });
             return pruned.size === prev.size ? prev : pruned;
           });
@@ -614,7 +619,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
   }, [loadDir]);
 
   const handleRefresh = useCallback(() => {
-    void loadDir(currentDirRef.current, { afterMutation: true, historyMode: 'none' });
+    void loadDir(currentDirRef.current, { historyMode: 'none' });
   }, [loadDir]);
 
   const persistBookmarks = (next: string[]) => {
@@ -678,51 +683,33 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     [entries, sortBy, sortDir],
   );
 
-  const visibleEntries = useMemo(() => {
-    const q = deferredFilter.trim().toLowerCase();
-    return sortedEntries.filter(
-      (e) => (showHidden || !e.name.startsWith('.')) && (!q || e.name.toLowerCase().includes(q)),
-    );
-  }, [sortedEntries, deferredFilter, showHidden]);
+  const matches = useCallback(
+    (entry: RemoteEntry) =>
+      (showHidden || !entry.name.startsWith('.')) &&
+      (!deferredFilter || entry.name.toLowerCase().includes(deferredFilter)),
+    [showHidden, deferredFilter],
+  );
+  const { visibleEntries, dirs } = useMemo(() => {
+    const visibleEntries = showHidden && !deferredFilter ? sortedEntries : sortedEntries.filter(matches);
+    // Directories always precede files for every sort key and direction.
+    const firstFile = visibleEntries.findIndex((entry) => !entry.isDir);
+    return { visibleEntries, dirs: firstFile < 0 ? visibleEntries.length : firstFile };
+  }, [sortedEntries, showHidden, deferredFilter, matches]);
+  const summary = `${dirs} 目录 · ${visibleEntries.length - dirs} 文件`;
 
   const resetScrollKey = `${dir}\0${deferredFilter}\0${sortBy}\0${sortDir}\0${showHidden ? '1' : '0'}`;
 
-  const visibleEntryByPath = useMemo(() => {
-    const map = new Map<string, RemoteEntry>();
-    for (const entry of visibleEntries) {
-      map.set(entry.path, entry);
+  const { selectedVisibleEntries, selectedBytes } = useMemo(() => {
+    const selectedVisibleEntries: RemoteEntry[] = [];
+    let selectedBytes = 0;
+    for (const path of selectedPaths) {
+      const entry = byPath.get(path);
+      if (!entry || !matches(entry)) continue;
+      selectedVisibleEntries.push(entry);
+      if (!entry.isDir && !entry.isSymlink) selectedBytes += entry.size;
     }
-    return map;
-  }, [visibleEntries]);
-
-  const selectedVisibleEntries = useMemo(() => {
-    if (selectedPaths.size === 0) return [];
-    const out: RemoteEntry[] = [];
-    selectedPaths.forEach((p) => {
-      const entry = visibleEntryByPath.get(p);
-      if (entry) out.push(entry);
-    });
-    return out;
-  }, [visibleEntryByPath, selectedPaths]);
-
-  const selectedBytes = useMemo(
-    () =>
-      selectedVisibleEntries.reduce(
-        (sum, entry) => (entry.isDir || entry.isSymlink ? sum : sum + entry.size),
-        0,
-      ),
-    [selectedVisibleEntries],
-  );
-
-  const visibleSummary = useMemo(() => {
-    let dirs = 0;
-    let files = 0;
-    for (const entry of visibleEntries) {
-      if (entry.isDir) dirs++;
-      else files++;
-    }
-    return { dirs, files };
-  }, [visibleEntries]);
+    return { selectedVisibleEntries, selectedBytes };
+  }, [byPath, selectedPaths, matches]);
 
   const handleUploadFiles = useCallback(async () => {
     const request = directoryRequest.current;
@@ -1036,7 +1023,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
 
   // Drawer-level navigation keyboard shortcuts (Alt+Left / Alt+Right / F5 / Ctrl+L)
   const handleDrawerKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
-    if (actionModal) return;
+    if (actionModal || e.nativeEvent.isComposing || e.defaultPrevented) return;
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       e.stopPropagation();
@@ -1105,9 +1092,9 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
       }}
     >
       <div className="sftp-header">
-        <div className="sftp-header-title">
+        <div className="sftp-header-title" title="远程文件 (SFTP)">
           <Folder size={15} strokeWidth={1.8} />
-          <span>远程文件 (SFTP)</span>
+          <span>远程文件</span>
         </div>
         <div className="sftp-header-actions">
           {canSyncTermCwd && (
@@ -1363,6 +1350,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
           <div className="sftp-search-box">
             <Search size={12} className="sftp-search-icon" />
             <input
+              ref={filterInputRef}
               className="input input-sm sftp-search-input"
               placeholder="筛选当前目录…"
               value={filter}
@@ -1386,7 +1374,10 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
                 className="sftp-search-clear"
                 title="清空筛选"
                 aria-label="清空筛选"
-                onClick={() => setFilter('')}
+                onClick={() => {
+                  setFilter('');
+                  filterInputRef.current?.focus();
+                }}
               >
                 <X size={11.5} />
               </button>
@@ -1441,7 +1432,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
       <SftpEntryList
         entries={visibleEntries}
         busy={loading && entries.length === 0}
-        filtered={Boolean(deferredFilter.trim())}
+        filtered={Boolean(deferredFilter)}
         resetScrollKey={resetScrollKey}
         selectedPaths={selectedPaths}
         selectedEntries={selectedVisibleEntries}
@@ -1458,22 +1449,17 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
         onRevealLocalPath={handleRevealLocalPath}
       />
 
-      <div className="sftp-footer">
-        <div className="sftp-footer-left">
-          <span className="tabular">
-            {visibleEntries.length} 项
-            {entries.length !== visibleEntries.length ? ` / 共 ${entries.length} 项` : ''}
-          </span>
-          {selectedVisibleEntries.length > 0 && (
-            <span className="sftp-footer-pill tabular">
-              已选 {selectedVisibleEntries.length} 项
-              {selectedBytes > 0 ? ` · ${formatBytes(selectedBytes)}` : ''}
-            </span>
-          )}
-        </div>
+      <div className="sftp-footer tabular" title={summary}>
         <span className="tabular">
-          {visibleSummary.dirs} 目录 · {visibleSummary.files} 文件
+          {visibleEntries.length} 项
+          {entries.length !== visibleEntries.length ? ` / 共 ${entries.length} 项` : ''}
         </span>
+        {selectedVisibleEntries.length ? (
+          <span className="sftp-footer-pill">
+            已选 {selectedVisibleEntries.length} 项
+            {selectedBytes > 0 ? ` · ${formatBytes(selectedBytes)}` : ''}
+          </span>
+        ) : <span>{summary}</span>}
       </div>
 
       {dropActive && (

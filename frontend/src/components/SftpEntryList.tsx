@@ -4,7 +4,6 @@ import React, {
   useEffect,
   useId,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -77,7 +76,7 @@ export interface SftpEntryListProps {
   filtered: boolean;
   resetScrollKey?: string;
   selectedPaths: ReadonlySet<string>;
-  selectedEntries?: RemoteEntry[];
+  selectedEntries: RemoteEntry[];
   onSelectedPathsChange: (next: Set<string>) => void;
   onRowAction: (action: SftpRowAction, entry: RemoteEntry) => void;
   onBatchAction: (action: SftpBatchAction, entries: RemoteEntry[]) => void;
@@ -141,7 +140,7 @@ export const SftpEntryList = memo(function SftpEntryList({
   filtered,
   resetScrollKey,
   selectedPaths,
-  selectedEntries: selectedEntriesProp,
+  selectedEntries,
   onSelectedPathsChange,
   onRowAction,
   onBatchAction,
@@ -156,11 +155,6 @@ export const SftpEntryList = memo(function SftpEntryList({
   const anchorIndexRef = useRef(-1);
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const menuPos = useClampedMenuPos(contextMenu, menuRef);
-
-  const selectedEntries = useMemo(
-    () => selectedEntriesProp ?? entries.filter((entry) => selectedPaths.has(entry.path)),
-    [selectedEntriesProp, entries, selectedPaths],
-  );
 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
@@ -269,12 +263,12 @@ export const SftpEntryList = memo(function SftpEntryList({
     if (!entry) return;
 
     const curSelected = selectedPathsRef.current;
-    if (curSelected.has(entry.path) && curSelected.size > 1) {
+    if (curSelected.has(entry.path) && selectedEntriesRef.current.length > 1) {
       setContextMenu({ kind: 'multi', x: e.clientX, y: e.clientY, entries: selectedEntriesRef.current });
       return;
     }
 
-    if (!curSelected.has(entry.path) || curSelected.size !== 1) {
+    if (!curSelected.has(entry.path)) {
       onSelectedPathsChangeRef.current(new Set([entry.path]));
       anchorIndexRef.current = index;
       setActiveIndex(index);
@@ -315,7 +309,8 @@ export const SftpEntryList = memo(function SftpEntryList({
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const tag = (event.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (event.nativeEvent.isComposing || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (tag === 'BUTTON' && (event.key === 'Enter' || event.key === ' ')) return;
 
     const isMod = event.ctrlKey || event.metaKey;
 
@@ -340,12 +335,6 @@ export const SftpEntryList = memo(function SftpEntryList({
         setActiveIndex(-1);
         anchorIndexRef.current = -1;
       }
-      return;
-    }
-
-    if (event.key === 'F5') {
-      event.preventDefault();
-      onEmptyAction('refresh');
       return;
     }
 
@@ -501,7 +490,7 @@ export const SftpEntryList = memo(function SftpEntryList({
       )}
 
       <div
-        className={`drawer-body sftp-grid ${selectedPaths.size > 1 ? 'has-multi' : ''}`}
+        className={`drawer-body sftp-grid ${selectedEntries.length > 1 ? 'has-multi' : ''}`}
         ref={viewportRef}
         role="grid"
         aria-label="远程文件列表"

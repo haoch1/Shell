@@ -29,7 +29,9 @@ export async function verifyLargeDirectory(evaluate, until, { baseline = false, 
     });
     marker.observe(document.querySelector('#filesPane'), { childList: true, subtree: true });
     window.sftpFixture.start = performance.now();
-    document.querySelector('#filesPane button[aria-label="刷新"]').click();
+    document.querySelector('#filesPane .sftp-grid').dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'F5', bubbles: true, cancelable: true }),
+    );
   })()`);
   await until(() => evaluate("Number.isFinite(window.sftpFixture.elapsed)"), 'large SFTP directory', 45000);
   const metrics = await evaluate(`(() => {
@@ -51,17 +53,18 @@ export async function verifyLargeDirectory(evaluate, until, { baseline = false, 
     })()`);
     await until(() => evaluate(`document.querySelector('.sftp-row[aria-selected="true"] .sftp-row-name')?.title === 'item-04999'
       && document.querySelector('.sftp-grid').scrollTop > 0`), 'keyboard navigation to final virtual file');
+    await evaluate(`document.querySelector('.sftp-grid').dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowUp', shiftKey: true, bubbles: true }))`);
+    await until(() => evaluate("!!document.querySelector('.sftp-grid.has-multi')"), 'selected two adjacent files');
     await evaluate(`(() => {
       const input = document.querySelector('#filesPane input[aria-label="筛选当前目录"]');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'item-04999');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
     await until(() => evaluate("document.querySelector('.sftp-grid')?.getAttribute('aria-rowcount') === '1' && document.querySelector('.sftp-row-name')?.title === 'item-04999'"), 'filtering all underlying entries');
-    await evaluate(`(() => {
-      const input = document.querySelector('#filesPane input[aria-label="筛选当前目录"]');
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
+    assert.equal(await evaluate("!!document.querySelector('.sftp-grid.has-multi, .sftp-batch-bar')"), false);
+    await evaluate(`document.querySelector('#filesPane button[aria-label="清空筛选"]').click()`);
+    await until(() => evaluate("document.activeElement.matches('.sftp-search-input') && !!document.querySelector('.sftp-grid.has-multi')"), 'filter focus and selection restored');
     async function checkOrder(first, sortLabel, label) {
       await until(async () => {
         const state = await evaluate(`(() => {

@@ -327,6 +327,11 @@
   cursor: pointer;
 }
 
+.sftp-search-clear:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: -2px;
+}
+
 .sftp-search-clear:hover {
   background: var(--bg-hover);
   color: var(--ink-primary);
@@ -905,15 +910,7 @@
   color: var(--ink-tertiary);
 }
 
-.sftp-footer-left {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.sftp-footer-left > span {
+.sftp-footer > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -928,9 +925,6 @@
   font-weight: 500;
 }
 
-.sftp-footer > span {
-  flex-shrink: 0;
-}
 
 /* Pro Modals inside SFTP Drawer */
 .sftp-modal-sheet {
@@ -1151,7 +1145,16 @@
   padding-top: 2px;
 }
 
-@media (max-width: 1040px) {
+@media (max-width: 1280px) {
+  .sftp-header {
+    gap: 4px;
+    padding-inline: 10px 6px;
+  }
+
+  .sftp-header-actions {
+    gap: 0;
+  }
+
   .sftp-tool-btn {
     width: 26px;
     height: 26px;

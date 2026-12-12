@@ -1457,6 +1457,7 @@ async function verifyFrontendUI() {
     })()`);
     await until(() => evaluate("(document.querySelector('.snippets-empty')?.textContent || '').includes('未找到匹配的命令片段')"), 'snippets empty search state');
     await click('.right-drawer button[aria-label="清空搜索"]');
+    assert.equal(await evaluate("document.activeElement?.getAttribute('aria-label')"), '搜索命令片段');
     await until(() => evaluate("!document.querySelector('.snippets-empty') && document.querySelectorAll('.right-drawer .soft-card').length >= 1"), 'cleared snippets search');
     await click('.right-drawer button[aria-label="新建片段"]');
     await until(() => evaluate("!!document.querySelector('#snippetEditDialog')"), 'opened snippet edit modal');

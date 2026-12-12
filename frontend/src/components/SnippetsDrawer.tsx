@@ -26,7 +26,8 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
   onToast,
 }) => {
   const [query, setQuery] = useState('');
-  const [cat, setCat] = useState('全部');
+  const searchRef = useRef<HTMLInputElement>(null);
+  const [category, setCategory] = useState('全部');
   const [editing, setEditing] = useState<Snippet | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState('');
@@ -70,18 +71,26 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [editing, confirmDelete, saving, deleting]);
 
-  const categories = useMemo(() => {
-    const set = new Set<string>(['全部']);
-    for (const s of snippets) set.add(s.category || '通用');
-    return [...set];
+  const { categories, ordered } = useMemo(() => {
+    const names = new Set<string>(['全部']);
+    const pinned: Snippet[] = [];
+    const rest: Snippet[] = [];
+    for (const snippet of snippets) {
+      names.add(snippet.category || '通用');
+      (snippet.pinned ? pinned : rest).push(snippet);
+    }
+    return { categories: [...names], ordered: pinned.concat(rest) };
   }, [snippets]);
 
+  const cat = categories.includes(category) ? category : '全部';
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return snippets
-      .filter((s) => (cat === '全部' || (s.category || '通用') === cat) && (!q || `${s.name} ${s.command} ${s.description ?? ''}`.toLowerCase().includes(q)))
-      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
-  }, [snippets, cat, query]);
+    if (!q && cat === '全部') return ordered;
+    return ordered.filter((s) =>
+      (cat === '全部' || (s.category || '通用') === cat) &&
+      (!q || `${s.name} ${s.command} ${s.description ?? ''}`.toLowerCase().includes(q)),
+    );
+  }, [ordered, cat, query]);
 
   const triggerSnippet = (s: Snippet, execute: boolean) => {
     const vars = extractSnippetVarSpecs(s.command);
@@ -176,12 +185,13 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
           <Search size={12} />
           <input
             className="input input-sm"
+            ref={searchRef}
             placeholder="搜索命令片段…"
             aria-label="搜索命令片段"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && query) {
+              if (!e.nativeEvent.isComposing && e.key === 'Escape' && query) {
                 e.preventDefault();
                 e.stopPropagation();
                 setQuery('');
@@ -194,19 +204,24 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
               className="search-clear-btn"
               title="清空搜索"
               aria-label="清空搜索"
-              onClick={() => setQuery('')}
+              onClick={() => {
+                setQuery('');
+                searchRef.current?.focus();
+              }}
             >
               <X size={11.5} />
             </button>
           )}
         </div>
-        <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+        <div className="snippet-categories">
           {categories.map((c) => (
             <button
               key={c}
               type="button"
               className={`snippet-cat-pill ${cat === c ? 'active' : ''}`}
-              onClick={() => setCat(c)}
+              aria-pressed={cat === c}
+              title={c}
+              onClick={() => setCategory(c)}
             >
               {c}
             </button>
@@ -245,7 +260,8 @@ export const SnippetsDrawer: React.FC<SnippetsDrawerProps> = ({
                     style={{ marginTop: 4 }}
                     onClick={() => {
                       setQuery('');
-                      setCat('全部');
+                      setCategory('全部');
+                      searchRef.current?.focus();
                     }}
                   >
                     清空筛选

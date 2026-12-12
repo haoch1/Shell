@@ -3781,9 +3781,21 @@ html, body, #root {
 .pill-badge.neutral { background: var(--bg-input); color: var(--ink-secondary); }
 .pill-badge.accent { background: var(--bg-accent-soft); color: var(--accent-text); }
 
+.snippet-categories {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: min(20vh, 112px);
+  overflow-y: auto;
+  padding: 2px;
+  margin: -2px;
+}
+
 .snippet-cat-pill {
-  display: inline-flex;
-  align-items: center;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   padding: 3px 9px;
   border-radius: var(--radius-full);
   border: 1px solid var(--border-hairline);

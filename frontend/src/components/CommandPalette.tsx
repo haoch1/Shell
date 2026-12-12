@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ClosedTabSnapshot, LocalShellProfile, Profile, Snippet, WorkspaceTab } from '../types/shell';
-import { collectLeaves, formatHostDisplay, formatRelativeTime, parseQuickConnect, resolveHostDisplayName } from '../lib/utils';
+import { collectLeaves, formatHostDisplay, formatRelativeTime, parseQuickConnect, profileSearchText, resolveHostDisplayName } from '../lib/utils';
 import { sameSessionTarget } from '../lib/sessionAttempt';
 import { HostIcon } from './HostIcon';
 import '../styles/modals.css';
@@ -117,7 +117,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   useEffect(() => {
     inputRef.current?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (!e.isComposing && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         dismissWithFocusRestore();
@@ -140,6 +140,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const items = useMemo<PaletteAction[]>(() => {
     const q = query.trim().toLowerCase();
     const out: PaletteAction[] = [];
+    const limit = splitSource ? 28 : MAX_PALETTE_ITEMS;
 
     const parsedQuick = query.trim() ? parseQuickConnect(query) : null;
     if (parsedQuick && (query.includes('@') || query.includes('.') || query.includes(':'))) {
@@ -155,11 +156,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     if (!splitSource && tabs.length > 0 && onSelectTab) {
       for (const tab of tabs) {
-        const leaves = collectLeaves(tab.root);
-        const isSplit = leaves.length > 1;
-        const isActive = tab.id === activeTabId;
-        const hay = `${tab.title} 已打开标签 标签 会话 tab`.toLowerCase();
-        if (!q || hay.includes(q)) {
+        if (out.length >= limit) return out;
+        if (!q || `${tab.title} 已打开标签 标签 会话 tab`.toLowerCase().includes(q)) {
+          const leaves = collectLeaves(tab.root);
+          const isSplit = leaves.length > 1;
+          const isActive = tab.id === activeTabId;
           out.push({
             id: `tab-${tab.id}`,
             label: tab.title,
@@ -218,9 +219,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     let serverCount = 0;
     for (const p of sortedProfiles) {
+      if (out.length >= limit) return out;
       if (splitSource && !splitSourceLocalShell && sameSessionTarget(splitSource, p)) continue;
-      const hay = `${p.name} ${p.host} ${p.user} ${p.group ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
-      if (!q || hay.includes(q)) {
+      if (!q || profileSearchText(p).includes(q)) {
         if (!splitSource && !q && serverCount >= DEFAULT_VISIBLE_SERVERS) break;
         const displayName = resolveHostDisplayName(p, hideHostIp);
         out.push({
@@ -247,6 +248,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           ? defaultLocalShellId
           : localShells.find((s) => s.isDefault)?.id) ?? localShells[0]?.id;
       for (const sh of localShells) {
+        if (out.length >= limit) return out;
         if (splitSourceLocalShell && sh.id === splitSourceLocalShell.id) continue;
         const extraKeywords = [
           sh.id === 'cmd' ? 'cmd 命令提示符' : '',
@@ -273,7 +275,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       }
     }
 
-    if (splitSource) return out.slice(0, 28);
+    if (splitSource) return out;
 
     if (closedTabs.length > 0 && onReopenClosedTab) {
       for (const snap of closedTabs) {
@@ -337,6 +339,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
       if (onRunSnippet) {
         for (const s of snippets) {
+          if (out.length >= limit) break;
           if (!q || `${s.name} ${s.command} ${s.category}`.toLowerCase().includes(q)) {
             out.push({
               id: `snip-${s.id}`,
@@ -433,6 +436,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
               if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();

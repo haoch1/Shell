@@ -2200,8 +2200,9 @@ export const App: React.FC = () => {
   // Global keyboard shortcuts (Ctrl/Alt+1..9, Ctrl+Tab, split-pane ergonomics & directional focus)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (document.querySelector('.modal-backdrop, dialog[open]')) return;
       const mod = e.ctrlKey || e.metaKey;
+      if ((!mod && !e.altKey) || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector('.modal-backdrop, dialog[open]')) return;
       const key = e.key.toLowerCase();
 
       if (e.altKey && !mod && !e.shiftKey) {

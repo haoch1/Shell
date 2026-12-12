@@ -35,7 +35,7 @@ export function useDismissibleLayer(
     const offWindowDismiss = closeOnWindowBlur ? subscribeWindowDismiss(dismiss) : undefined;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (!e.isComposing && e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         dismiss();

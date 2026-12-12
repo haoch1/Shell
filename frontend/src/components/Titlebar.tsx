@@ -786,7 +786,7 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
                   value={tabFilter}
                   onChange={(e) => setTabFilter(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && filteredTabs.length > 0) {
+                    if (!e.nativeEvent.isComposing && e.key === 'Enter' && filteredTabs.length > 0) {
                       e.preventDefault();
                       onSelectTab(filteredTabs[0].id);
                       setAllTabsMenu(null);

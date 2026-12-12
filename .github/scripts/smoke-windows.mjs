@@ -975,13 +975,22 @@ async function verifyFrontendUI() {
     // Verify sidebar search box has zero shortcut badge & interactive clear × button before opening HostModal
     const hasSidebarSearchKbd = await evaluate("Boolean(document.querySelector('.sidebar .search-box .kbd-hint'))");
     assert.equal(hasSidebarSearchKbd, false, 'Expected zero .kbd-hint shortcut badge inside .sidebar .search-box');
+    const pinnedHeader = '.sidebar [data-group-key="__pinned__"] .group-header';
+    await click(pinnedHeader);
+    await until(() => evaluate("!document.querySelector('.sidebar [data-profile-id=\"p1\"]')"), 'collapsed pinned hosts');
     await evaluate(`(() => {
       const inp = document.querySelector('.sidebar .search-box .input');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inp, 'Tokyo');
       inp.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
     await until(() => evaluate("Boolean(document.querySelector('.sidebar .search-box.has-clear .search-clear-btn')) && document.querySelectorAll('.host-row').length === 1"), 'sidebar search clear button and filtered host');
+    assert.equal(await evaluate("document.querySelector('.sidebar .host-row')?.dataset.profileId"), 'p1');
+    await evaluate(`document.querySelector('.sidebar .search-box .input').dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }))`);
     await click('.sidebar .search-box .search-clear-btn');
+    assert.equal(await evaluate("document.querySelectorAll('.tab-item').length"), 0, 'IME confirmation must not connect');
+    assert.equal(await evaluate(`document.querySelector('${pinnedHeader}').getAttribute('aria-expanded')`), 'false');
+    await click(pinnedHeader);
     await until(() => evaluate("!document.querySelector('.sidebar .search-box .search-clear-btn') && document.querySelectorAll('.host-row').length === 3 && document.querySelector('.sidebar .search-box .input')?.value === ''"), 'sidebar search cleared via clear button');
 
     const newHostStyle = await evaluate(`(() => {

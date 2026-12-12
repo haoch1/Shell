@@ -6,6 +6,10 @@ export function randomId(): string {
   return Array.from(bytes, (n) => n.toString(16).padStart(8, '0')).join('');
 }
 
+export function profileSearchText(p: Profile): string {
+  return `${p.name} ${p.host} ${p.user} ${p.group ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;

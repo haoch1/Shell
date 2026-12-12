@@ -31,7 +31,7 @@ import type { connectedProfilePanes, PaneSource } from '../lib/paneLayout';
 import { useClampedMenuPos } from '../lib/menuPosition';
 import { copyToClipboard } from '../lib/bridge';
 import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
-import { formatHostDisplay, formatSSHCommand, parseQuickConnect, resolveHostDisplayName } from '../lib/utils';
+import { formatHostDisplay, formatSSHCommand, parseQuickConnect, profileSearchText, resolveHostDisplayName } from '../lib/utils';
 import { HostIcon } from './HostIcon';
 import { Checkbox } from './ui/Checkbox';
 import { Tooltip } from './ui/Tooltip';
@@ -140,6 +140,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onToast,
 }) => {
   const [query, setQuery] = useState('');
+  const [collapsedMatches, setCollapsedMatches] = useState<Record<string, boolean>>({});
+  const changeQuery = (value: string) => {
+    setQuery(value);
+    setCollapsedMatches({});
+  };
   const [sortMode, setSortMode] = useState<HostSortMode>(loadSortMode);
   const [sortMenuPos, setSortMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [addMenuPos, setAddMenuPos] = useState<{ left: number; top: number; width: number } | null>(null);
@@ -178,7 +183,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   useEffect(() => {
     if (!addMenuPos && !sortMenuPos && !groupMenuPos && !ctxMenu && !selectMode) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
       if (document.querySelector('.modal-backdrop, .spotlight-backdrop, dialog[open]')) return;
       if (ctxMenu) {
         e.preventDefault();
@@ -245,90 +250,85 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     }
   };
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return profiles;
-    return profiles.filter((p) => {
-      const hay = `${p.name} ${p.host} ${p.user} ${p.group ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
-      return hay.includes(q);
-    });
-  }, [profiles, query]);
-
-  const groupOrderIndex = useMemo(() => {
-    const map = new Map<string, number>();
-    groupOrder.forEach((name, idx) => {
-      const trimmed = name.trim();
-      if (trimmed && !map.has(trimmed)) map.set(trimmed, idx);
-    });
-    return map;
+  const compareGroups = useMemo(() => {
+    const order = new Map<string, number>();
+    for (const name of groupOrder) {
+      const key = name.trim();
+      if (key && !order.has(key)) order.set(key, order.size);
+    }
+    return (a: string, b: string) =>
+      (order.get(a) ?? order.size) - (order.get(b) ?? order.size) || ZH_COLLATOR.compare(a, b);
   }, [groupOrder]);
 
-  const sortCustomGroupNames = (names: string[]) =>
-    [...names].sort((a, b) => {
-      const ia = groupOrderIndex.get(a);
-      const ib = groupOrderIndex.get(b);
-      if (ia !== undefined && ib !== undefined) return ia - ib;
-      if (ia !== undefined) return -1;
-      if (ib !== undefined) return 1;
-      return ZH_COLLATOR.compare(a, b);
-    });
+  // Build and sort groups only when the saved profiles or sort order change.
+  const { allSections, existingGroups } = useMemo(() => {
+    const pinned: Profile[] = [];
+    const groups = new Map<string, Profile[]>();
+    const names = new Set<string>();
+    for (const profile of profiles) {
+      const group = profile.group?.trim();
+      if (group) names.add(group);
+      if (profile.pinned) {
+        pinned.push(profile);
+        continue;
+      }
+      const label = group || '全部主机';
+      const items = groups.get(label);
+      if (items) items.push(profile);
+      else groups.set(label, [profile]);
+    }
+    const existingGroups = [...names].sort(compareGroups);
+    const allSections = [];
+    if (pinned.length) allSections.push({ key: '__pinned__', label: '置顶', items: pinned });
+    for (const label of existingGroups) {
+      const items = groups.get(label);
+      if (items && label !== '全部主机') allSections.push({ key: label, label, items });
+    }
+    const ungrouped = groups.get('全部主机');
+    if (ungrouped) allSections.push({ key: '全部主机', label: '全部主机', items: ungrouped });
+    if (sortMode !== 'default') {
+      for (const section of allSections) {
+        section.items.sort((a, b) => {
+          if (sortMode === 'host') return HOST_COLLATOR.compare(a.host, b.host);
+          if (sortMode === 'name-desc') return ZH_COLLATOR.compare(b.name, a.name);
+          const recent = sortMode === 'recent' ? (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0) : 0;
+          return recent || ZH_COLLATOR.compare(a.name, b.name);
+        });
+      }
+    }
+    return { allSections, existingGroups };
+  }, [profiles, sortMode, compareGroups]);
 
-  const sections = useMemo(() => {
-    const sortList = (items: Profile[]) => {
-      if (sortMode === 'default') return items;
-      const copy = [...items];
-      copy.sort((a, b) => {
-        switch (sortMode) {
-          case 'name-asc':
-            return ZH_COLLATOR.compare(a.name, b.name);
-          case 'name-desc':
-            return ZH_COLLATOR.compare(b.name, a.name);
-          case 'recent':
-            return (b.lastUsedAt ?? 0) - (a.lastUsedAt ?? 0) || ZH_COLLATOR.compare(a.name, b.name);
-          case 'host':
-            return HOST_COLLATOR.compare(a.host, b.host);
-          default:
-            return 0;
-        }
-      });
-      return copy;
-    };
-
-    const pinned = sortList(filtered.filter((p) => p.pinned));
-    const groupMap = new Map<string, Profile[]>();
-    for (const p of filtered) {
-      if (p.pinned) continue;
-      const g = p.group?.trim() || '全部主机';
-      const arr = groupMap.get(g) ?? [];
-      arr.push(p);
-      groupMap.set(g, arr);
+  const search = query.trim().toLowerCase();
+  const searching = Boolean(search);
+  const searchIndex = useMemo(
+    () => searching ? allSections.map((section) => section.items.map(profileSearchText)) : [],
+    [allSections, searching],
+  );
+  const { sections, filtered } = useMemo(() => {
+    if (!search) return { sections: allSections, filtered: profiles };
+    const sections = [];
+    const filtered: Profile[] = [];
+    for (const [index, section] of allSections.entries()) {
+      const keys = searchIndex[index];
+      const items = section.items.filter((_, i) => keys[i].includes(search));
+      if (!items.length) continue;
+      sections.push({ ...section, items });
+      for (const item of items) filtered.push(item);
     }
-    const list: { key: string; label: string; items: Profile[] }[] = [];
-    if (pinned.length > 0) {
-      list.push({ key: '__pinned__', label: '置顶', items: pinned });
-    }
-    const sortedGroups = [...groupMap.entries()].sort((a, b) => {
-      if (a[0] === '全部主机') return 1;
-      if (b[0] === '全部主机') return -1;
-      const ia = groupOrderIndex.get(a[0]);
-      const ib = groupOrderIndex.get(b[0]);
-      if (ia !== undefined && ib !== undefined) return ia - ib;
-      if (ia !== undefined) return -1;
-      if (ib !== undefined) return 1;
-      return ZH_COLLATOR.compare(a[0], b[0]);
-    });
-    for (const [label, items] of sortedGroups) {
-      list.push({ key: label, label, items: sortList(items) });
-    }
-    return list;
-  }, [filtered, sortMode, groupOrderIndex]);
+    return { sections, filtered };
+  }, [allSections, profiles, search, searchIndex]);
 
   const quickTarget = useMemo(() => {
-    if (!query.trim() || filtered.length > 0) return null;
+    if (selectMode || !query.trim() || filtered.length > 0) return null;
     return parseQuickConnect(query);
-  }, [query, filtered.length]);
+  }, [query, filtered.length, selectMode]);
 
-  const toggleGroup = (key: string) =>
+  const toggleGroup = (key: string) => {
+    if (searching) {
+      setCollapsedMatches((prev) => ({ ...prev, [key]: !prev[key] }));
+      return;
+    }
     setCollapsedGroups((prev) => {
       const next = { ...prev, [key]: !prev[key] };
       try {
@@ -338,26 +338,20 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       }
       return next;
     });
+  };
 
   const chosenIds = useMemo(
-    () => filtered.filter((p) => selectedIds[p.id]).map((p) => p.id),
-    [filtered, selectedIds],
+    () => selectMode ? filtered.filter((p) => selectedIds[p.id]).map((p) => p.id) : [],
+    [selectMode, filtered, selectedIds],
   );
   const allSelected = filtered.length > 0 && chosenIds.length === filtered.length;
   const someSelected = chosenIds.length > 0 && chosenIds.length < filtered.length;
-  const existingGroups = useMemo(
-    () => sortCustomGroupNames([...new Set(profiles.map((p) => p.group?.trim()).filter((g): g is string => Boolean(g)))]),
-    [profiles, groupOrderIndex],
-  );
-
   const isGroupDrag = (e: React.DragEvent) =>
     Boolean(draggingGroupRef.current) && e.dataTransfer.types.includes(GROUP_DRAG_MIME);
 
   const commitGroupReorder = (draggedKey: string, targetKey: string, pos: 'before' | 'after') => {
     if (!onReorderGroups || draggedKey === targetKey) return;
-    const base = existingGroups.length > 0
-      ? existingGroups
-      : sections.filter((s) => s.key !== '__pinned__' && s.key !== '全部主机').map((s) => s.key);
+    const base = existingGroups;
     if (!base.includes(draggedKey) || !base.includes(targetKey)) return;
     const withoutDragged = base.filter((g) => g !== draggedKey);
     const targetIdx = withoutDragged.indexOf(targetKey);
@@ -429,21 +423,23 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             ref={searchInputRef}
             className="input"
             placeholder="搜索主机…"
+            aria-label="搜索主机"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => changeQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Enter' && !selectMode) {
                 if (filtered.length === 1) {
                   onConnect(filtered[0]);
                 } else if (quickTarget) {
                   onQuickConnect(quickTarget);
-                  setQuery('');
+                  changeQuery('');
                 }
               }
               if (e.key === 'Escape') {
                 if (query) {
                   e.stopPropagation();
-                  setQuery('');
+                  changeQuery('');
                 } else if (groupMenuPos) {
                   e.stopPropagation();
                   setGroupMenuPos(null);
@@ -461,7 +457,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               title="清空搜索"
               aria-label="清空搜索"
               onClick={() => {
-                setQuery('');
+                changeQuery('');
                 searchInputRef.current?.focus();
               }}
             >
@@ -589,7 +585,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             className="host-row active"
             onClick={() => {
               onQuickConnect(quickTarget);
-              setQuery('');
+              changeQuery('');
             }}
           >
             <span className="host-quick-badge" aria-hidden="true">
@@ -619,7 +615,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         )}
 
         {sections.map((sec) => {
-          const collapsed = Boolean(collapsedGroups[sec.key]);
+          const collapsed = (searching ? collapsedMatches : collapsedGroups)[sec.key] === true;
           const isCustomGroup = sec.key !== '__pinned__' && sec.key !== '全部主机';
           const canDragGroup = isCustomGroup && !selectMode && Boolean(onReorderGroups);
           const isDragging = draggingGroup === sec.key;
@@ -672,6 +668,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               <button
                 type="button"
                 className={`group-header ${canDragGroup ? 'draggable' : ''}`.trim()}
+                aria-expanded={!collapsed}
                 draggable={canDragGroup}
                 title={canDragGroup ? '点击折叠，拖拽调整分组顺序' : undefined}
                 onDragStart={(e) => {

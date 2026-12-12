@@ -2172,7 +2172,7 @@ func (a *App) CallTool(ctx context.Context, source, clientName, toolName string,
 		if eval.Decision == security.DecisionDeny {
 			return finish(agentbridge.ToolCallOutcome{Text: eval.Reason, IsError: true, Risk: eval.Risk, Decision: "policy-deny"})
 		}
-		items, err := entry.session.List(canonicalDir)
+		items, err := entry.session.ListCanonical(ctx, canonicalDir)
 		if err != nil {
 			return finish(agentbridge.ToolCallOutcome{Text: err.Error(), IsError: true})
 		}

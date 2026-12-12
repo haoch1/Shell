@@ -124,28 +124,34 @@ func (s *Session) RealPath(dir string) (string, error) {
 	return resolved, nil
 }
 
+type directoryMode uint8
+
+const (
+	browseDirectory directoryMode = iota
+	listDirectory
+	listCanonicalDirectory
+)
+
 func (s *Session) List(dir string) ([]Entry, error) {
-	listing, err := s.readDirectory(context.Background(), dir, true)
-	if err != nil {
-		return nil, err
+	listing, err := s.readDirectory(context.Background(), dir, listDirectory)
+	return listing.Entries, err
+}
+
+// ListCanonical lists an absolute path already resolved and checked by the caller.
+func (s *Session) ListCanonical(ctx context.Context, dir string) ([]Entry, error) {
+	if !path.IsAbs(dir) {
+		return nil, errors.New("远端目录必须是绝对路径")
 	}
-	result := listing.Entries
-	sort.SliceStable(result, func(i, j int) bool {
-		a, b := result[i], result[j]
-		if a.IsDir != b.IsDir {
-			return a.IsDir
-		}
-		return strings.ToLower(a.Name) < strings.ToLower(b.Name)
-	})
-	return result, nil
+	listing, err := s.readDirectory(ctx, dir, listCanonicalDirectory)
+	return listing.Entries, err
 }
 
 // BrowseDirectory returns READDIR attributes. The GUI sorts them and resolves a link only when opened.
 func (s *Session) BrowseDirectory(ctx context.Context, dir string) (DirectoryListing, error) {
-	return s.readDirectory(ctx, dir, false)
+	return s.readDirectory(ctx, dir, browseDirectory)
 }
 
-func (s *Session) readDirectory(ctx context.Context, dir string, followLinks bool) (DirectoryListing, error) {
+func (s *Session) readDirectory(ctx context.Context, dir string, mode directoryMode) (DirectoryListing, error) {
 	if err := ctx.Err(); err != nil {
 		return DirectoryListing{}, err
 	}
@@ -157,8 +163,10 @@ func (s *Session) readDirectory(ctx context.Context, dir string, followLinks boo
 		dir = "."
 	}
 	base := dir
-	if resolved, err := c.RealPath(dir); err == nil && resolved != "" {
-		base = resolved
+	if mode != listCanonicalDirectory {
+		if resolved, err := c.RealPath(dir); err == nil && resolved != "" {
+			base = resolved
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return DirectoryListing{}, err
@@ -179,56 +187,43 @@ func (s *Session) readDirectory(ctx context.Context, dir string, followLinks boo
 		}
 		fullPath := path.Join(base, name)
 		entry := directoryEntry(fullPath, item)
-		if followLinks && entry.IsSymlink {
+		if mode != browseDirectory && entry.IsSymlink {
 			linkIdxs = append(linkIdxs, len(result))
 		}
 		result = append(result, entry)
 	}
-	if len(linkIdxs) == 1 {
-		idx := linkIdxs[0]
-		if targetInfo, err := c.Stat(result[idx].Path); err == nil {
-			result[idx].IsDir = targetInfo.IsDir()
-			result[idx].Size = targetInfo.Size()
+	if mode != browseDirectory {
+		if err := runLeafOps(ctx, linkIdxs, func(idx int) error {
+			entry := &result[idx]
+			if target, err := c.Stat(entry.Path); err == nil {
+				entry.IsDir = target.IsDir()
+				entry.Size = target.Size()
+			}
+			return nil // Keep broken links in the listing.
+		}); err != nil {
+			return DirectoryListing{}, err
 		}
-	} else if len(linkIdxs) > 1 {
-		const maxStatWorkers = 8
-		var next atomic.Int64
-		var wg sync.WaitGroup
-		workers := min(maxStatWorkers, len(linkIdxs))
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				for {
-					if ctx.Err() != nil {
-						return
-					}
-					pos := int(next.Add(1) - 1)
-					if pos >= len(linkIdxs) {
-						return
-					}
-					idx := linkIdxs[pos]
-					if targetInfo, err := c.Stat(result[idx].Path); err == nil {
-						result[idx].IsDir = targetInfo.IsDir()
-						result[idx].Size = targetInfo.Size()
-					}
-				}
-			}()
-		}
-		wg.Wait()
+		sort.SliceStable(result, func(i, j int) bool {
+			a, b := result[i], result[j]
+			if a.IsDir != b.IsDir {
+				return a.IsDir
+			}
+			return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+		})
 	}
 	return DirectoryListing{Path: base, Entries: result}, nil
 }
 
 func directoryEntry(fullPath string, item os.FileInfo) Entry {
+	mode := item.Mode()
 	return Entry{
 		Name:      path.Base(fullPath),
 		Path:      fullPath,
 		IsDir:     item.IsDir(),
-		IsSymlink: item.Mode()&os.ModeSymlink != 0,
+		IsSymlink: mode&os.ModeSymlink != 0,
 		Size:      item.Size(),
-		Mode:      uint32(item.Mode().Perm()),
-		Perm:      item.Mode().String(),
+		Mode:      uint32(mode.Perm()),
+		Perm:      mode.String(),
 		ModTime:   item.ModTime().Unix(),
 	}
 }
@@ -692,22 +687,22 @@ func (s *Session) DeleteContext(ctx context.Context, remotePath string) (err err
 
 const sftpLeafOpWorkers = 8
 
-func runLeafOps(ctx context.Context, paths []string, op func(string) error) error {
-	if len(paths) == 0 {
+func runLeafOps[T any](ctx context.Context, items []T, op func(T) error) error {
+	if len(items) == 0 {
 		return nil
 	}
-	if len(paths) == 1 {
+	if len(items) == 1 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return op(paths[0])
+		return op(items[0])
 	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var next atomic.Int64
 	var errOnce sync.Once
 	var firstErr error
-	workers := min(sftpLeafOpWorkers, len(paths))
+	workers := min(sftpLeafOpWorkers, len(items))
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
@@ -718,10 +713,10 @@ func runLeafOps(ctx context.Context, paths []string, op func(string) error) erro
 					return
 				}
 				idx := int(next.Add(1) - 1)
-				if idx >= len(paths) {
+				if idx >= len(items) {
 					return
 				}
-				if err := op(paths[idx]); err != nil {
+				if err := op(items[idx]); err != nil {
 					errOnce.Do(func() {
 						firstErr = err
 						cancel()

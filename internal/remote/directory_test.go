@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -105,6 +106,21 @@ func TestDirectoryBrowseRoundTrips(t *testing.T) {
 	if err != nil || len(legacy) != links || !legacy[0].IsDir || p[fxpRealpath] != 2 || p[fxpStat] != links {
 		t.Fatalf("legacy listing: %v, requests %v", err, p)
 	}
+	clear(p)
+	if _, err := s.ListCanonical(ctx, canonical); !errors.Is(err, context.Canceled) || len(p) != 0 {
+		t.Fatalf("canceled listing: %v, requests %v", err, p)
+	}
+	if _, err := s.ListCanonical(t.Context(), "listing"); err == nil || len(p) != 0 {
+		t.Fatalf("expected relative path rejection, requests %v", p)
+	}
+	canonical, err = s.RealPath("listing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.ListCanonical(t.Context(), canonical)
+	if err != nil || !slices.Equal(items, legacy) || p[fxpRealpath] != 1 || p[fxpStat] != links {
+		t.Fatalf("canonical listing: %v, requests %v", err, p)
+	}
 }
 
 func TestBatchDownloadClassifiesAndListsDirectoryOnce(t *testing.T) {
@@ -127,18 +143,23 @@ func TestBatchDownloadClassifiesAndListsDirectoryOnce(t *testing.T) {
 }
 
 func BenchmarkSFTPDirectoryBrowse(b *testing.B) {
-	for _, mode := range []string{"legacy", "browse"} {
+	for _, mode := range []string{"legacy", "canonical", "browse"} {
 		b.Run(mode, func(b *testing.B) {
 			s, probe := linkDirectory(b, 24)
 			probe.delay = 5 * time.Millisecond
 			b.ResetTimer()
 			for range b.N {
-				if mode == "legacy" {
+				if mode != "browse" {
 					canonical, err := s.RealPath("listing")
 					if err != nil {
 						b.Fatal(err)
 					}
-					if _, err = s.List(canonical); err != nil {
+					if mode == "canonical" {
+						_, err = s.ListCanonical(b.Context(), canonical)
+					} else {
+						_, err = s.List(canonical)
+					}
+					if err != nil {
 						b.Fatal(err)
 					}
 				} else if _, err := s.BrowseDirectory(b.Context(), "listing"); err != nil {

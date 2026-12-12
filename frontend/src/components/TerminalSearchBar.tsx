@@ -6,7 +6,7 @@ import { terminalBus } from '../lib/terminalBus';
 interface TerminalSearchBarProps {
   sessionId: string;
   focusNonce?: number;
-  themeIsDark?: boolean;
+  themeIsDark: boolean;
   onClose: () => void;
 }
 
@@ -30,22 +30,6 @@ const LIGHT_DECORATIONS: SearchDecorationOptions = {
   activeMatchColorOverviewRuler: '#B07219',
 };
 
-function isHexDark(hex?: string): boolean | null {
-  if (!hex) return null;
-  const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
-  if (!m) return null;
-  const n = parseInt(m[1], 16);
-  const r = (n >> 16) & 0xff;
-  const g = (n >> 8) & 0xff;
-  const b = n & 0xff;
-  return 0.299 * r + 0.587 * g + 0.114 * b < 128;
-}
-
-function readDomDark(): boolean {
-  if (typeof document === 'undefined') return true;
-  return document.documentElement.dataset.theme === 'dark';
-}
-
 export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = React.memo(({
   sessionId,
   focusNonce = 0,
@@ -56,33 +40,12 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = React.memo(({
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [wholeWord, setWholeWord] = useState(false);
   const [regex, setRegex] = useState(false);
-  const [domDark, setDomDark] = useState<boolean>(readDomDark);
   const [results, setResults] = useState<{ resultIndex: number; resultCount: number } | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const termRef = useRef(term);
   termRef.current = term;
 
-  useEffect(() => {
-    if (themeIsDark !== undefined || typeof document === 'undefined') return;
-    const root = document.documentElement;
-    const sync = () => setDomDark(root.dataset.theme === 'dark');
-    sync();
-    const observer = new MutationObserver(sync);
-    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
-    return () => observer.disconnect();
-  }, [themeIsDark]);
-
-  const effectiveDark = useMemo(() => {
-    if (themeIsDark !== undefined) return themeIsDark;
-    const termBg = terminalBus.get(sessionId)?.term.options.theme?.background;
-    const bgDark = isHexDark(termBg);
-    return bgDark !== null ? bgDark : domDark;
-  }, [themeIsDark, sessionId, domDark]);
-
-  const decorations = useMemo<SearchDecorationOptions>(
-    () => (effectiveDark ? DARK_DECORATIONS : LIGHT_DECORATIONS),
-    [effectiveDark],
-  );
+  const decorations = themeIsDark ? DARK_DECORATIONS : LIGHT_DECORATIONS;
   const searchOptions = useMemo<ISearchOptions>(
     () => ({ caseSensitive, wholeWord, regex, decorations }),
     [caseSensitive, wholeWord, regex, decorations],
@@ -171,118 +134,113 @@ export const TerminalSearchBar: React.FC<TerminalSearchBarProps> = React.memo(({
   }, [term, regexInvalid, sessionId, searchOptions]);
 
   const countDisplay = useMemo<{ text: string; isEmpty: boolean } | null>(() => {
-    if (!term || regexInvalid || results === null) return null;
+    if (regexInvalid) return { text: '正则无效', isEmpty: true };
+    if (!term || results === null) return null;
     const { resultIndex, resultCount } = results;
     if (resultCount === 0) {
       return { text: '无匹配', isEmpty: true };
     }
-    if (resultCount === -1 || resultCount >= 1000) {
-      return {
-        text: resultIndex >= 0 ? `${resultIndex + 1} / 999+` : '999+',
-        isEmpty: false,
-      };
-    }
-    return {
-      text: resultIndex >= 0 ? `${resultIndex + 1} / ${resultCount}` : `${resultCount}`,
-      isEmpty: false,
-    };
+    const total = resultCount === -1 || resultCount >= 1000 ? '999+' : String(resultCount);
+    return { text: resultIndex >= 0 ? `${resultIndex + 1} / ${total}` : total, isEmpty: false };
   }, [term, regexInvalid, results]);
 
   return (
     <div
       className={`term-search-pill ${regexInvalid ? 'is-invalid' : ''}`.trim()}
       onKeyDown={(e) => {
-        if (e.key === 'Escape') {
+        if (!e.nativeEvent.isComposing && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           handleClose();
         }
       }}
     >
-      <input
-        ref={inputRef}
-        aria-label="在终端中搜索"
-        placeholder="在终端中搜索…"
-        value={term}
-        onChange={(e) => setTerm(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            runSearch(e.shiftKey ? 'prev' : 'next');
-          }
-        }}
-      />
-      {countDisplay && (
-        <span
-          className={`term-search-count ${countDisplay.isEmpty ? 'is-empty' : ''}`.trim()}
-          aria-live="polite"
+      <div className="term-search-field">
+        <input
+          ref={inputRef}
+          aria-label="在终端中搜索"
+          aria-invalid={regexInvalid}
+          placeholder="在终端中搜索…"
+          value={term}
+          onChange={(e) => setTerm(e.target.value)}
+          onKeyDown={(e) => {
+            if (!e.nativeEvent.isComposing && e.key === 'Enter') {
+              e.preventDefault();
+              runSearch(e.shiftKey ? 'prev' : 'next');
+            }
+          }}
+        />
+        {countDisplay && (
+          <span
+            className={`term-search-count ${countDisplay.isEmpty ? 'is-empty' : ''}`.trim()}
+            aria-live="polite"
+          >
+            {countDisplay.text}
+          </span>
+        )}
+      </div>
+      <div className="term-search-actions">
+        <button
+          type="button"
+          className={`icon-btn term-search-opt ${caseSensitive ? 'active' : ''}`}
+          title="区分大小写"
+          aria-label="区分大小写"
+          aria-pressed={caseSensitive}
+          onClick={() => setCaseSensitive((v) => !v)}
         >
-          {countDisplay.text}
-        </span>
-      )}
-      <button
-        type="button"
-        className={`icon-btn term-search-opt ${caseSensitive ? 'active' : ''}`}
-        title="区分大小写"
-        aria-label="区分大小写"
-        aria-pressed={caseSensitive}
-        onClick={() => setCaseSensitive((v) => !v)}
-      >
-        Aa
-      </button>
-      <button
-        type="button"
-        className={`icon-btn term-search-opt ${wholeWord ? 'active' : ''}`}
-        title="全词匹配"
-        aria-label="全词匹配"
-        aria-pressed={wholeWord}
-        onClick={() => setWholeWord((v) => !v)}
-      >
-        Ab
-      </button>
-      <button
-        type="button"
-        className={`icon-btn term-search-opt ${regex ? 'active' : ''}`}
-        title="正则表达式"
-        aria-label="正则表达式"
-        aria-pressed={regex}
-        onClick={() => setRegex((v) => !v)}
-      >
-        .*
-      </button>
-      <span className="term-search-sep" aria-hidden="true" />
-      <button
-        type="button"
-        className="icon-btn"
-        style={{ height: 24, minWidth: 24 }}
-        title="上一个 (Shift+Enter)"
-        aria-label="上一个匹配"
-        disabled={!term || regexInvalid}
-        onClick={() => runSearch('prev')}
-      >
-        <ChevronUp size={14} />
-      </button>
-      <button
-        type="button"
-        className="icon-btn"
-        style={{ height: 24, minWidth: 24 }}
-        title="下一个 (Enter)"
-        aria-label="下一个匹配"
-        disabled={!term || regexInvalid}
-        onClick={() => runSearch('next')}
-      >
-        <ChevronDown size={14} />
-      </button>
-      <button
-        type="button"
-        className="icon-btn"
-        style={{ height: 24, minWidth: 24 }}
-        title="关闭 (Esc)"
-        aria-label="关闭搜索"
-        onClick={handleClose}
-      >
-        <X size={13} />
-      </button>
+          Aa
+        </button>
+        <button
+          type="button"
+          className={`icon-btn term-search-opt ${wholeWord ? 'active' : ''}`}
+          title="全词匹配"
+          aria-label="全词匹配"
+          aria-pressed={wholeWord}
+          onClick={() => setWholeWord((v) => !v)}
+        >
+          Ab
+        </button>
+        <button
+          type="button"
+          className={`icon-btn term-search-opt ${regex ? 'active' : ''}`}
+          title="正则表达式"
+          aria-label="正则表达式"
+          aria-pressed={regex}
+          onClick={() => setRegex((v) => !v)}
+        >
+          .*
+        </button>
+        <span className="term-search-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="icon-btn"
+          title="上一个 (Shift+Enter)"
+          aria-label="上一个匹配"
+          disabled={!term || regexInvalid}
+          onClick={() => runSearch('prev')}
+        >
+          <ChevronUp size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          title="下一个 (Enter)"
+          aria-label="下一个匹配"
+          disabled={!term || regexInvalid}
+          onClick={() => runSearch('next')}
+        >
+          <ChevronDown size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          title="关闭 (Esc)"
+          aria-label="关闭搜索"
+          onClick={handleClose}
+        >
+          <X size={13} />
+        </button>
+      </div>
     </div>
   );
 });

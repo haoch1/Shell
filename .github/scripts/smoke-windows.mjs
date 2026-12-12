@@ -1430,6 +1430,20 @@ async function verifyFrontendUI() {
             const drawer = document.querySelector('.right-drawer-shell').getBoundingClientRect();
             return pill && pill.left >= terminal.left && pill.right <= drawer.left && pill.right <= terminal.right;
           })()`), 'terminal search visible beside the narrow panel');
+          await click('.term-search-pill button[aria-label="正则表达式"]');
+          await evaluate(`(() => {
+            const input = document.querySelector('.term-search-pill input');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '[');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          })()`);
+          await until(() => evaluate(`(() => {
+            const field = document.querySelector('.term-search-field input[aria-invalid="true"]');
+            const pill = document.querySelector('.term-search-pill').getBoundingClientRect();
+            const close = document.querySelector('.term-search-actions button:last-child').getBoundingClientRect();
+            return field?.clientWidth >= 120 && close.right <= pill.right &&
+              document.querySelector('.term-search-count')?.textContent === '正则无效';
+          })()`), 'narrow search field, regex error and actions fit together');
+          await shot('04-Terminal-Search-Narrow');
           await click('.term-search-pill button[title="关闭 (Esc)"]');
           await until(() => evaluate("!document.querySelector('.term-search-pill')"), 'closed narrow terminal search');
         }

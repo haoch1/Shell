@@ -1,7 +1,7 @@
 {
   "name": "shell-frontend",
   "private": true,
-  "version": "1.6.19",
+  "version": "1.6.20",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -16,8 +16,6 @@
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
     "@lezer/highlight": "^1.2.5",
-    "@radix-ui/react-select": "^2.4.1",
-    "@radix-ui/react-tooltip": "^1.4.1",
     "@tanstack/react-virtual": "3.14.28",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",

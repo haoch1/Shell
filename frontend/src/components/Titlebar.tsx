@@ -23,11 +23,11 @@ import {
 import type { DrawerMode, Profile, SessionRecord, TabProgressState, WorkspaceTab } from '../types/shell';
 import { collectLeaves, formatHostDisplay, resolveHostDisplayName } from '../lib/utils';
 import { getRuntime } from '../lib/bridge';
-import { useClampedMenuPos } from '../lib/menuPosition';
 import { profileColorHex } from '../lib/themes';
-import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
 import { HostIcon } from './HostIcon';
 import { Tooltip } from './ui/Tooltip';
+import { ContextMenu, type ContextMenuItem } from './ui/ContextMenu';
+import { AllTabsPopover, type TabSummary } from './titlebar/AllTabsPopover';
 import type { usePaneDrag } from '../lib/usePaneDrag';
 
 export interface TabVisualMeta {
@@ -89,17 +89,11 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
   onOpenPalette,
 }) => {
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; tabId: string } | null>(null);
-  const tabMenuRef = useRef<HTMLDivElement | null>(null);
-  const tabMenuPos = useClampedMenuPos(tabMenu, tabMenuRef);
   const [allTabsMenu, setAllTabsMenu] = useState<{ x: number; y: number } | null>(null);
-  const allTabsMenuRef = useRef<HTMLDivElement | null>(null);
-  const allTabsMenuPos = useClampedMenuPos(allTabsMenu, allTabsMenuRef);
-  const [tabFilter, setTabFilter] = useState('');
   const [maximised, setMaximised] = useState(false);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
   const stripRef = useRef<HTMLDivElement>(null);
-  const tabFilterRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (tabs.length === 0 && allTabsMenu) {
@@ -116,25 +110,6 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
   const dismissAllTabsMenu = useCallback(() => setAllTabsMenu(null), []);
   const dismissTabMenu = useCallback(() => setTabMenu(null), []);
 
-  useDismissibleLayer(Boolean(allTabsMenu), dismissAllTabsMenu, {
-    closeOnOutsideClick: false,
-    capture: false,
-  });
-
-  useDismissibleLayer(Boolean(tabMenu), dismissTabMenu, {
-    closeOnOutsideClick: false,
-    capture: true,
-  });
-
-  useEffect(() => {
-    if (!allTabsMenu) {
-      setTabFilter('');
-      return;
-    }
-    const frame = requestAnimationFrame(() => tabFilterRef.current?.focus());
-    return () => cancelAnimationFrame(frame);
-  }, [allTabsMenu]);
-
   const profileById = useMemo(() => {
     const map = new Map<string, Profile>();
     for (const p of profiles) map.set(p.id, p);
@@ -145,26 +120,22 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
     (sessionId: string): Profile | undefined => {
       const sess = sessions[sessionId];
       if (!sess) return undefined;
-      // Prefer latest profile from profiles state so auto-detected OS icons reflect immediately.
       return (sess.profile.id ? profileById.get(sess.profile.id) : undefined) ?? sess.profile;
     },
     [sessions, profileById],
   );
 
+  const resolveLeafTitle = useCallback(
+    (sessionId: string): string => {
+      const sess = sessions[sessionId];
+      if (sess?.kind === 'local') return sess.localShell?.name || sess.profile.name || '本地终端';
+      return resolveHostDisplayName(sessionProfile(sessionId), hideHostIp, '终端') || '终端';
+    },
+    [hideHostIp, sessionProfile, sessions],
+  );
+
   const tabSummaries = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        leaves: { paneId: string; sessionId: string }[];
-        activeLeaf: { paneId: string; sessionId: string } | undefined;
-        activeSess: SessionRecord | undefined;
-        prof: Profile | undefined;
-        isLocal: boolean;
-        isSplit: boolean;
-        title: string;
-        state: 'connected' | 'connecting' | 'closed';
-      }
-    >();
+    const map = new Map<string, TabSummary>();
     for (const tab of tabs) {
       const leaves = collectLeaves(tab.root);
       const activeLeafForTab = leaves.find((l) => l.paneId === tab.activePaneId) ?? leaves[0];
@@ -188,13 +159,7 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
           ? 'connecting'
           : 'closed';
       const title = isSplit
-        ? leaves
-            .map((l) => {
-              const s = sessions[l.sessionId];
-              if (s?.kind === 'local') return s.localShell?.name || s.profile.name || '本地终端';
-              return resolveHostDisplayName(sessionProfile(l.sessionId), hideHostIp, '终端') || '终端';
-            })
-            .join(' / ')
+        ? leaves.map((l) => resolveLeafTitle(l.sessionId)).join(' / ')
         : isLocal
           ? activeSessForTab?.localShell?.name || activeSessForTab?.profile.name || tab.title
           : prof
@@ -214,7 +179,7 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
       });
     }
     return map;
-  }, [tabs, sessions, sessionProfile, hideHostIp]);
+  }, [tabs, sessions, sessionProfile, resolveLeafTitle, hideHostIp]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? null;
   const activeSummary = activeTab ? tabSummaries.get(activeTab.id) : undefined;
@@ -245,7 +210,6 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
     return () => ro.disconnect();
   }, [tabs.length, updateScrollState]);
 
-  // Smoothly scroll the active tab into view whenever switching or opening a new tab.
   useEffect(() => {
     if (!activeTabId) return;
     const el = stripRef.current;
@@ -322,6 +286,115 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
     }, 180);
   };
 
+  const tabMenuItems = useMemo<ContextMenuItem[]>(() => {
+    if (!tabMenu) return [];
+    const menuSummary = tabSummaries.get(tabMenu.tabId);
+    const menuLeaves = menuSummary?.leaves ?? [];
+    const menuActiveSession = menuSummary?.activeSess;
+    const isMenuSSH = Boolean(menuActiveSession && menuActiveSession.kind !== 'local');
+    const isMenuSSHConnected = isMenuSSH && menuActiveSession?.state === 'connected';
+    const items: ContextMenuItem[] = [
+      {
+        kind: 'item',
+        id: 'clone',
+        label: '复制新会话标签',
+        icon: <CopyPlus size={13} />,
+        onSelect: () => onCloneTab(tabMenu.tabId),
+      },
+    ];
+    if (isMenuSSH && onReconnectTab) {
+      items.push({
+        kind: 'item',
+        id: 'reconnect',
+        label: '重新连接',
+        icon: <RotateCw size={13} />,
+        onSelect: () => onReconnectTab(tabMenu.tabId),
+      });
+    }
+    if (isMenuSSH && onProbeTab) {
+      items.push({
+        kind: 'item',
+        id: 'probe',
+        label: '探测连接',
+        icon: <Activity size={13} />,
+        disabled: !isMenuSSHConnected,
+        onSelect: () => onProbeTab(tabMenu.tabId),
+      });
+    }
+    items.push(
+      {
+        kind: 'item',
+        id: 'split-h',
+        label: '向右分屏',
+        icon: <SplitSquareHorizontal size={13} />,
+        onSelect: () => onSplit('horizontal', tabMenu.tabId),
+      },
+      {
+        kind: 'item',
+        id: 'split-v',
+        label: '向下分屏',
+        icon: <SplitSquareVertical size={13} />,
+        onSelect: () => onSplit('vertical', tabMenu.tabId),
+      },
+    );
+    if (menuLeaves.length > 1) {
+      items.push({ kind: 'sep', id: 'sep-detach' });
+      for (const leaf of menuLeaves) {
+        const name = resolveLeafTitle(leaf.sessionId);
+        items.push({
+          kind: 'item',
+          id: `detach-${leaf.paneId}`,
+          label: `移出 ${name}`,
+          icon: <ArrowUpRight size={13} />,
+          onSelect: () => onDetachPane(tabMenu.tabId, leaf.paneId),
+        });
+      }
+    }
+    items.push(
+      { kind: 'sep', id: 'sep-close' },
+      {
+        kind: 'item',
+        id: 'close-tab',
+        label: '关闭此标签',
+        icon: <X size={13} />,
+        onSelect: () => onCloseTab(tabMenu.tabId),
+      },
+    );
+    if (tabs.length > 1) {
+      items.push(
+        {
+          kind: 'item',
+          id: 'close-others',
+          label: '关闭其他标签',
+          icon: <X size={13} />,
+          onSelect: () => onCloseOtherTabs(tabMenu.tabId),
+        },
+        {
+          kind: 'item',
+          id: 'close-all',
+          label: '关闭所有标签',
+          danger: true,
+          icon: <X size={13} />,
+          onSelect: onCloseAllTabs,
+        },
+      );
+    }
+    return items;
+  }, [
+    onCloneTab,
+    onCloseAllTabs,
+    onCloseOtherTabs,
+    onCloseTab,
+    onDetachPane,
+    onProbeTab,
+    onReconnectTab,
+    onSplit,
+    resolveLeafTitle,
+    tabMenu,
+    tabSummaries,
+    tabs.length,
+  ]);
+
   const hasOverflow = canScrollLeft || canScrollRight;
 
   return (
@@ -386,18 +459,9 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
             const { leaves, activeSess: activeSessForTab, prof, isLocal, isSplit, title, state: st } = summary;
             const active = tab.id === (paneDrag.hoverTab ?? activeTabId);
             const meta = tabMetaById?.[tab.id];
-            const progress =
-              meta?.progress !== undefined
-                ? meta.progress
-                : leaves.map((l) => sessions[l.sessionId]?.tabProgress).find((p) => p && p.state !== 0) ?? null;
-            const hasBell =
-              meta?.hasBell !== undefined
-                ? meta.hasBell
-                : leaves.some((l) => Boolean(sessions[l.sessionId]?.hasBell));
-            const hasPartialClosed =
-              meta?.hasPartialClosed !== undefined
-                ? meta.hasPartialClosed
-                : isSplit && st === 'connected' && leaves.some((l) => (sessions[l.sessionId]?.state ?? 'closed') === 'closed');
+            const progress = meta?.progress ?? null;
+            const hasBell = Boolean(meta?.hasBell);
+            const hasPartialClosed = Boolean(meta?.hasPartialClosed);
             const dynamicTitle = meta?.dynamicTitle ?? activeSessForTab?.dynamicTitle;
             const localDynSuffix =
               isLocal && dynamicTitle && dynamicTitle.trim() && dynamicTitle.trim() !== title
@@ -434,10 +498,10 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
                 key={tab.id}
                 data-tab-id={tab.id}
                 draggable
-                onDragStart={(e) => paneDrag.start(e, {tabId: tab.id, paneId: tab.activePaneId})}
+                onDragStart={(e) => paneDrag.start(e, { tabId: tab.id, paneId: tab.activePaneId })}
                 onDragEnd={paneDrag.end}
                 onDragOver={(e) => paneDrag.overTab(e, tab.id)}
-                onDragLeave={e => paneDrag.leaveTab(e, tab.id)}
+                onDragLeave={(e) => paneDrag.leaveTab(e, tab.id)}
                 role="tab"
                 aria-selected={active}
                 className={`tab-item state-${st} ${active ? 'active' : ''} ${isSplit ? 'split-tab' : ''} ${hasColor ? 'has-color' : ''}`.trim()}
@@ -717,308 +781,26 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
         </button>
       </div>
 
-      {allTabsMenu && (() => {
-        const q = tabFilter.trim().toLowerCase();
-        const filteredTabs = tabs.filter((tab) => {
-          if (!q) return true;
-          const summary = tabSummaries.get(tab.id);
-          if (!summary) return false;
-          const hay = `${summary.title} ${summary.prof?.host ?? ''} ${summary.prof?.group ?? ''}`.toLowerCase();
-          return hay.includes(q);
-        });
-        return (
-        <>
-          <div
-            style={{ position: 'fixed', inset: 0, zIndex: 139 }}
-            onClick={() => setAllTabsMenu(null)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setAllTabsMenu(null);
-            }}
-          />
-          <div
-            ref={allTabsMenuRef}
-            className="context-menu tabs-switcher-popover"
-            style={{
-              left: allTabsMenuPos?.left ?? allTabsMenu.x,
-              top: allTabsMenuPos?.top ?? allTabsMenu.y,
-              width: 276,
-              maxHeight: 'calc(100vh - 56px)',
-              visibility: allTabsMenuPos ? 'visible' : 'hidden',
-            }}
-          >
-            <div className="tabs-switcher-header">
-              <span className="tabs-switcher-title tabular">已打开会话 ({tabs.length})</span>
-              {tabs.length > 1 && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                  {activeTabId && (
-                    <button
-                      type="button"
-                      className="tabs-switcher-action"
-                      onClick={() => {
-                        onCloseOtherTabs(activeTabId);
-                        setAllTabsMenu(null);
-                      }}
-                    >
-                      关闭其他
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="tabs-switcher-action danger"
-                    onClick={() => {
-                      onCloseAllTabs();
-                      setAllTabsMenu(null);
-                    }}
-                  >
-                    关闭全部
-                  </button>
-                </div>
-              )}
-            </div>
-            {tabs.length >= 4 && (
-              <div className="tabs-switcher-search">
-                <Search size={12.5} strokeWidth={1.8} />
-                <input
-                  ref={tabFilterRef}
-                  className="input"
-                  placeholder="筛选已打开会话…"
-                  value={tabFilter}
-                  onChange={(e) => setTabFilter(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (!e.nativeEvent.isComposing && e.key === 'Enter' && filteredTabs.length > 0) {
-                      e.preventDefault();
-                      onSelectTab(filteredTabs[0].id);
-                      setAllTabsMenu(null);
-                    }
-                  }}
-                />
-              </div>
-            )}
-            <div className="tabs-switcher-list">
-              {filteredTabs.length === 0 ? (
-                <div className="tabs-switcher-empty">未找到匹配会话</div>
-              ) : (
-                filteredTabs.map((tab) => {
-                  const summary = tabSummaries.get(tab.id)!;
-                  const { leaves, prof, isLocal, isSplit, title, state: st } = summary;
-                  const active = tab.id === activeTabId;
-                  return (
-                    <div
-                      key={tab.id}
-                      className={`tabs-switcher-row ${active ? 'active' : ''}`}
-                      title={
-                        isSplit
-                          ? `${title} (${leaves.length} 个分屏)`
-                          : isLocal
-                            ? `${title} · 本地终端`
-                            : prof && !hideHostIp
-                              ? `${title} (${prof.user}@${formatHostDisplay(prof.host, prof.port)})`
-                              : title
-                      }
-                      onClick={() => {
-                        onSelectTab(tab.id);
-                        setAllTabsMenu(null);
-                      }}
-                    >
-                      <div className="tabs-switcher-main" style={{ opacity: st === 'closed' ? 0.55 : 1 }}>
-                        {isSplit ? (
-                          <Columns2 size={13} strokeWidth={1.8} className="tab-split-icon" aria-hidden="true" />
-                        ) : (
-                          <HostIcon profile={prof} size="xs" />
-                        )}
-                        <span className="tabs-switcher-name">{title}</span>
-                        {isSplit && <span className="tab-split-count tabular">{leaves.length}</span>}
-                        {st === 'connecting' && <span className="tab-connecting-dot" aria-hidden="true" />}
-                        {st === 'connected' && <span className="tabs-switcher-live-dot" aria-hidden="true" />}
-                      </div>
-                      <button
-                        type="button"
-                        className="tabs-switcher-close"
-                        title={`关闭 ${title}`}
-                        aria-label={`关闭 ${title}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onCloseTab(tab.id);
-                        }}
-                      >
-                        <X size={14} strokeWidth={2} />
-                      </button>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </>
-        );
-      })()}
+      <AllTabsPopover
+        anchor={allTabsMenu}
+        tabs={tabs}
+        activeTabId={activeTabId}
+        tabSummaries={tabSummaries}
+        hideHostIp={hideHostIp}
+        onClose={dismissAllTabsMenu}
+        onSelectTab={onSelectTab}
+        onCloseTab={onCloseTab}
+        onCloseOtherTabs={onCloseOtherTabs}
+        onCloseAllTabs={onCloseAllTabs}
+      />
 
-      {tabMenu && (() => {
-        const menuSummary = tabSummaries.get(tabMenu.tabId);
-        const menuLeaves = menuSummary?.leaves ?? [];
-        const menuActiveSession = menuSummary?.activeSess;
-        const isMenuSSH = Boolean(menuActiveSession && menuActiveSession.kind !== 'local');
-        const isMenuSSHConnected = isMenuSSH && menuActiveSession?.state === 'connected';
-        return (
-        <>
-          <div
-            style={{ position: 'fixed', inset: 0, zIndex: 139 }}
-            onClick={() => setTabMenu(null)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setTabMenu(null);
-            }}
-          />
-          <div
-            ref={tabMenuRef}
-            className="context-menu"
-            role="menu"
-            style={{
-              left: tabMenuPos?.left ?? tabMenu.x,
-              top: tabMenuPos?.top ?? tabMenu.y,
-              visibility: tabMenuPos ? 'visible' : 'hidden',
-            }}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              className="context-menu-item"
-              onClick={() => {
-                onCloneTab(tabMenu.tabId);
-                setTabMenu(null);
-              }}
-            >
-              <CopyPlus size={13} />
-              复制新会话标签
-            </button>
-            {isMenuSSH && onReconnectTab && (
-              <button
-                type="button"
-                role="menuitem"
-                className="context-menu-item"
-                onClick={() => {
-                  onReconnectTab(tabMenu.tabId);
-                  setTabMenu(null);
-                }}
-              >
-                <RotateCw size={13} />
-                重新连接
-              </button>
-            )}
-            {isMenuSSH && onProbeTab && (
-              <button
-                type="button"
-                role="menuitem"
-                className="context-menu-item"
-                disabled={!isMenuSSHConnected}
-                onClick={() => {
-                  onProbeTab(tabMenu.tabId);
-                  setTabMenu(null);
-                }}
-              >
-                <Activity size={13} />
-                探测连接
-              </button>
-            )}
-            <button
-              type="button"
-              role="menuitem"
-              className="context-menu-item"
-              onClick={() => {
-                onSplit('horizontal', tabMenu.tabId);
-                setTabMenu(null);
-              }}
-            >
-              <SplitSquareHorizontal size={13} />
-              向右分屏
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="context-menu-item"
-              onClick={() => {
-                onSplit('vertical', tabMenu.tabId);
-                setTabMenu(null);
-              }}
-            >
-              <SplitSquareVertical size={13} />
-              向下分屏
-            </button>
-            {menuLeaves.length > 1 && (
-              <>
-                <div className="context-menu-sep" />
-                {menuLeaves.map((leaf) => {
-                  const leafSess = sessions[leaf.sessionId];
-                  const name =
-                    leafSess?.kind === 'local'
-                      ? leafSess.localShell?.name || leafSess.profile.name || '本地终端'
-                      : resolveHostDisplayName(sessionProfile(leaf.sessionId), hideHostIp, '终端') || '终端';
-                  return (
-                    <button
-                      key={leaf.paneId}
-                      type="button"
-                      role="menuitem"
-                      className="context-menu-item"
-                      onClick={() => {
-                        onDetachPane(tabMenu.tabId, leaf.paneId);
-                        setTabMenu(null);
-                      }}
-                    >
-                      <ArrowUpRight size={13} />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        移出 {name}
-                      </span>
-                    </button>
-                  );
-                })}
-              </>
-            )}
-            <div className="context-menu-sep" />
-            <button
-              type="button"
-              role="menuitem"
-              className="context-menu-item"
-              onClick={() => {
-                onCloseTab(tabMenu.tabId);
-                setTabMenu(null);
-              }}
-            >
-              <X size={13} />
-              关闭此标签
-            </button>
-            {tabs.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item"
-                  onClick={() => {
-                    onCloseOtherTabs(tabMenu.tabId);
-                    setTabMenu(null);
-                  }}
-                >
-                  <X size={13} />
-                  关闭其他标签
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="context-menu-item danger"
-                  onClick={() => {
-                    onCloseAllTabs();
-                    setTabMenu(null);
-                  }}
-                >
-                  <X size={13} />
-                  关闭所有标签
-                </button>
-              </>
-            )}
-          </div>
-        </>
-        );
-      })()}
+      <ContextMenu
+        open={Boolean(tabMenu)}
+        x={tabMenu?.x ?? 0}
+        y={tabMenu?.y ?? 0}
+        items={tabMenuItems}
+        onClose={dismissTabMenu}
+      />
     </header>
   );
 });

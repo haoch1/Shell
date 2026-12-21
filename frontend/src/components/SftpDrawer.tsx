@@ -1,54 +1,39 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
-  ArrowDown,
   ArrowDownWideNarrow,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
   ArrowUpNarrowWide,
-  Bookmark,
-  BookmarkCheck,
-  ChevronDown,
   ChevronRight,
-  ChevronUp,
-  Copy,
   Eye,
   EyeOff,
   FilePlus,
   FileUp,
   Folder,
   FolderPlus,
-  FolderSearch,
   FolderSync,
   FolderUp,
   Home,
   Link2,
-  Loader2,
   RefreshCw,
   Search,
   Terminal,
   Upload,
   X,
 } from 'lucide-react';
-import type { RemoteEntry, RemoteEntryDetail, SessionRecord } from '../types/shell';
+import type { RemoteEntry, SessionRecord } from '../types/shell';
 import { copyToClipboard, errorMessage, getApi, onDesktopEvent } from '../lib/bridge';
 import { useDismissibleLayer } from '../hooks/useDismissibleLayer';
-import { transferStore, useTransfers } from '../lib/runtimeStores';
+import { useLatestRef } from '../hooks/useLatestRef';
 import { formatBytes } from '../lib/utils';
 import {
   basenameRemotePath,
   bitsToMode,
-  CHMOD_PRESETS,
-  classifyFileKind,
-  DEFAULT_SFTP_BOOKMARKS,
-  formatFullTimestamp,
   getBookmarkStorageKey,
-  getFileKindLabel,
   joinRemotePath,
   modeToBits,
   modeToOctal,
-  modeToSymbolic,
   normalizeRemotePath,
   octalToMode,
   parentRemotePath,
@@ -64,14 +49,15 @@ import {
   type SftpSortKey,
 } from '../lib/sftpUtils';
 import { Select } from './ui/Select';
-import { Checkbox } from './ui/Checkbox';
 import {
-  EntryKindIcon,
   SftpEntryList,
   type SftpBatchAction,
   type SftpEmptyAction,
   type SftpRowAction,
 } from './SftpEntryList';
+import { SftpTransferDock } from './sftp/SftpTransferDock';
+import { SftpBookmarksPopover } from './sftp/SftpBookmarksPopover';
+import { SftpActionModal, type ActionModalState } from './sftp/SftpActionModal';
 import '../styles/sftp.css';
 
 export interface SftpDrawerProps {
@@ -88,22 +74,6 @@ export interface SftpDrawerProps {
 
 const FOLLOW_TERM_CWD_KEY = 'shell:sftp:followTermCwd';
 
-type ActionModalState =
-  | null
-  | { kind: 'mkdir'; value: string }
-  | { kind: 'newfile'; value: string; openAfterCreate: boolean }
-  | { kind: 'rename'; entry: RemoteEntry; value: string }
-  | { kind: 'copy'; entry: RemoteEntry; value: string }
-  | { kind: 'chmod'; entries: RemoteEntry[]; octal: string; mode: number; recursive: boolean }
-  | { kind: 'delete'; entries: RemoteEntry[] }
-  | {
-      kind: 'properties';
-      entry: RemoteEntry;
-      loading: boolean;
-      detail: RemoteEntryDetail | null;
-      error: string;
-    };
-
 const SORT_OPTIONS = [
   { value: 'name', label: '按名称' },
   { value: 'size', label: '按大小' },
@@ -111,186 +81,13 @@ const SORT_OPTIONS = [
   { value: 'type', label: '按类型' },
 ];
 
-const CHMOD_WHO: readonly { key: keyof ChmodBits; label: string }[] = [
-  { key: 'owner', label: '所有者 (Owner)' },
-  { key: 'group', label: '用户组 (Group)' },
-  { key: 'other', label: '其他用户 (Other)' },
-];
-
-function selectFilenameStem(input: HTMLInputElement, isDir: boolean): void {
-  const val = input.value;
-  if (!isDir && !val.includes('/')) {
-    const dot = val.lastIndexOf('.');
-    if (dot > 0) {
-      input.setSelectionRange(0, dot);
-      return;
-    }
+function dataTransferHasFiles(types: readonly string[] | DOMStringList | undefined): boolean {
+  if (!types) return false;
+  for (let i = 0; i < types.length; i++) {
+    if (types[i] === 'Files') return true;
   }
-  input.select();
+  return false;
 }
-
-const SftpTransferDock = React.memo(function SftpTransferDock({
-  sessionId,
-  onRevealLocalPath,
-}: {
-  sessionId: string;
-  onRevealLocalPath: (localPath: string) => void;
-}) {
-  const transfers = useTransfers();
-  const [transferCollapsed, setTransferCollapsed] = useState(false);
-
-  const visibleTransfers = useMemo(
-    () => transfers.filter((t) => t.sessionId === sessionId),
-    [transfers, sessionId],
-  );
-  const runningTransferCount = useMemo(
-    () => visibleTransfers.filter((t) => t.status === 'running').length,
-    [visibleTransfers],
-  );
-  const finishedTransferCount = visibleTransfers.length - runningTransferCount;
-
-  if (visibleTransfers.length === 0) return null;
-
-  const clearFinishedTransfers = () => {
-    for (const tr of visibleTransfers) {
-      if (tr.status !== 'running') {
-        transferStore.remove(tr.transferId);
-      }
-    }
-  };
-
-  return (
-    <div className={`sftp-transfer-dock ${transferCollapsed ? '' : 'is-expanded'}`}>
-      <div className="sftp-transfer-header">
-        <button
-          type="button"
-          className="sftp-transfer-toggle"
-          aria-expanded={!transferCollapsed}
-          onClick={() => setTransferCollapsed((c) => !c)}
-        >
-          {transferCollapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-          <span className="tabular">
-            传输队列 (进行中 {runningTransferCount} / 共 {visibleTransfers.length})
-          </span>
-        </button>
-        <button
-          type="button"
-          className="sftp-transfer-clear"
-          disabled={finishedTransferCount === 0}
-          onClick={clearFinishedTransfers}
-        >
-          清空已完成
-        </button>
-      </div>
-
-      {!transferCollapsed && (
-        <div className="sftp-transfer-list">
-          {[...visibleTransfers].reverse().map((tr) => {
-            const isIndeterminate = tr.status === 'running' && tr.total === 0;
-            const pct =
-              tr.total > 0
-                ? Math.min(100, Math.round((tr.transferred / tr.total) * 100))
-                : tr.status === 'done'
-                  ? 100
-                  : 0;
-            const statusLabel =
-              tr.status === 'done'
-                ? '完成'
-                : tr.status === 'error'
-                  ? '失败'
-                  : tr.status === 'canceled'
-                    ? '已取消'
-                    : tr.total === 0 && tr.transferred === 0
-                      ? '准备中…'
-                      : tr.total === 0
-                        ? formatBytes(tr.transferred)
-                        : `${pct}%`;
-
-            return (
-              <div key={tr.transferId} className="sftp-transfer-card">
-                <div className="sftp-transfer-top">
-                  <div className="sftp-transfer-name" title={tr.remotePath || tr.name}>
-                    {tr.direction === 'upload' ? (
-                      <ArrowUp size={12.5} className="sftp-transfer-dir-up" />
-                    ) : (
-                      <ArrowDown size={12.5} className="sftp-transfer-dir-down" />
-                    )}
-                    <span className="sftp-transfer-name-text">{tr.name}</span>
-                  </div>
-
-                  <div className="sftp-transfer-actions">
-                    <span className={`mono sftp-transfer-status ${tr.status}`}>{statusLabel}</span>
-                    {tr.status === 'running' && (
-                      <button
-                        type="button"
-                        className="sftp-row-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="取消传输"
-                        aria-label="取消传输"
-                        onClick={() => void getApi().CancelTransfer(tr.transferId).catch(() => {})}
-                      >
-                        <X size={11.5} />
-                      </button>
-                    )}
-                    {tr.status === 'done' && tr.direction === 'download' && tr.localPath && (
-                      <button
-                        type="button"
-                        className="sftp-row-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="在文件夹中显示"
-                        aria-label="在文件夹中显示"
-                        onClick={() => onRevealLocalPath(tr.localPath!)}
-                      >
-                        <FolderSearch size={12} />
-                      </button>
-                    )}
-                    {tr.status !== 'running' && (
-                      <button
-                        type="button"
-                        className="sftp-row-btn"
-                        style={{ width: 20, height: 20 }}
-                        title="移除此记录"
-                        aria-label="移除传输记录"
-                        onClick={() => transferStore.remove(tr.transferId)}
-                      >
-                        <X size={11.5} />
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="sftp-transfer-sub">
-                  <span className="sftp-transfer-current mono" title={tr.currentItem || ''}>
-                    {tr.currentItem || ''}
-                  </span>
-                  <span className="sftp-transfer-stats mono">
-                    <span>
-                      {formatBytes(tr.transferred)} / {tr.total > 0 ? formatBytes(tr.total) : '—'}
-                    </span>
-                    {tr.status === 'running' && tr.speedBps && tr.speedBps > 0 ? (
-                      <span>· {formatBytes(tr.speedBps)}/s</span>
-                    ) : null}
-                  </span>
-                </div>
-
-                <div className="metric-bar-track">
-                  <div
-                    className={`sftp-transfer-bar-fill ${tr.status}${isIndeterminate ? ' is-indeterminate' : ''}`}
-                    style={isIndeterminate ? undefined : { transform: `scaleX(${pct / 100})` }}
-                  />
-                </div>
-
-                {tr.status === 'error' && tr.error && (
-                  <div className="sftp-transfer-error">{tr.error}</div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-});
 
 export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
   session,
@@ -327,7 +124,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     }
   });
 
-  // Navigation history stack
   const [navHistory, setNavHistory] = useState<SftpNavHistory>({ stack: [], index: -1 });
   const currentDirRef = useRef(dir);
   const paneRef = useRef<HTMLElement>(null);
@@ -337,14 +133,11 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     const raw = (termCwd ?? session.termCwd ?? '').trim();
     return raw ? normalizeRemotePath(raw) : '';
   }, [termCwd, session.termCwd]);
-  const followTermCwdRef = useRef(followTermCwd);
-  followTermCwdRef.current = followTermCwd;
-  const normalizedTermCwdRef = useRef(normalizedTermCwd);
-  normalizedTermCwdRef.current = normalizedTermCwd;
+  const followTermCwdRef = useLatestRef(followTermCwd);
+  const normalizedTermCwdRef = useLatestRef(normalizedTermCwd);
   const lastFollowedCwdRef = useRef('');
   const prevRefreshTokenRef = useRef(refreshToken);
 
-  // Quick bookmarks per host
   const bookmarkStorageKey = useMemo(
     () => getBookmarkStorageKey(session.profile.id || session.profile.host),
     [session.profile.id, session.profile.host],
@@ -357,13 +150,10 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
       return [];
     }
   });
-  const bookmarkAnchorRef = useRef<HTMLDivElement>(null);
   const breadcrumbsRef = useRef<HTMLDivElement>(null);
 
-  // Selection state (shared across entry list, batch bar, modals, footer)
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
 
-  // Modals & mutation busy state
   const [actionModal, setActionModal] = useState<ActionModalState>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalErr, setModalErr] = useState('');
@@ -378,18 +168,12 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     setActionModal(null);
   }, []);
 
-  const updateActionModal = useCallback((next: ActionModalState) => {
-    setModalErr('');
-    setActionModal(next);
-  }, []);
-
   const directoryRequest = useRef(0);
   const silentDirectoryRequest = useRef(0);
   const pendingDirectory = useRef('');
   const activationRequest = useRef(0);
   const statRequest = useRef(0);
 
-  // Reload pinned bookmarks when session/host changes
   useEffect(() => {
     try {
       setPinnedBookmarks(parseStoredBookmarks(window.localStorage.getItem(bookmarkStorageKey)));
@@ -398,14 +182,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     }
   }, [bookmarkStorageKey]);
 
-  // Close bookmarks popover on outside click / Escape / window blur or resize
-  const closeBookmarks = useCallback(() => setBookmarksOpen(false), []);
-  useDismissibleLayer(bookmarksOpen, closeBookmarks, {
-    containerRef: bookmarkAnchorRef,
-    capture: true,
-  });
-
-  // Close active modal on Escape
   useDismissibleLayer(Boolean(actionModal && !modalBusy), closeActionModal, {
     closeOnResize: false,
     closeOnOutsideClick: false,
@@ -413,7 +189,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     capture: true,
   });
 
-  // Keep deepest breadcrumb scrolled into view
   useEffect(() => {
     const el = breadcrumbsRef.current;
     if (el) {
@@ -512,7 +287,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     };
   }, [session.id]);
 
-  // Follow terminal CWD changes when follow mode is enabled
   useEffect(() => {
     if (!followTermCwd) {
       lastFollowedCwdRef.current = '';
@@ -526,14 +300,12 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     }
   }, [followTermCwd, normalizedTermCwd, loadDir]);
 
-  // Silently refresh current directory when refreshToken increments (e.g. after RemoteEditorModal save)
   useEffect(() => {
     if (refreshToken === undefined || refreshToken === prevRefreshTokenRef.current) return;
     prevRefreshTokenRef.current = refreshToken;
     void loadDir(currentDirRef.current, { afterMutation: true, historyMode: 'none', silent: true });
   }, [refreshToken, loadDir]);
 
-  // Clear drag-over state if drag is canceled or window loses focus
   useEffect(() => {
     if (!dropActive) return;
     const clear = () => setDropActive(false);
@@ -545,13 +317,11 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     };
   }, [dropActive]);
 
-  // Listen to native Windows file & folder drops from Wails OnFileDrop
   useEffect(() => {
     const off = onDesktopEvent<[{ x?: number; y?: number; paths: string[] }]>(
       'shell:filedrop',
       async (payload) => {
         if (!payload?.paths?.length) return;
-        // Security guard: ignore drops whenever a modal or native <dialog> is occluding the workspace
         if (document.querySelector('.modal-backdrop, dialog[open]')) {
           setDropActive(false);
           return;
@@ -691,7 +461,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
   );
   const { visibleEntries, dirs } = useMemo(() => {
     const visibleEntries = showHidden && !deferredFilter ? sortedEntries : sortedEntries.filter(matches);
-    // Directories always precede files for every sort key and direction.
     const firstFile = visibleEntries.findIndex((entry) => !entry.isDir);
     return { visibleEntries, dirs: firstFile < 0 ? visibleEntries.length : firstFile };
   }, [sortedEntries, showHidden, deferredFilter, matches]);
@@ -790,8 +559,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     [openActionModal],
   );
 
-  const rowActionRef = useRef<(action: SftpRowAction, entry: RemoteEntry) => void>(() => {});
-  rowActionRef.current = async (action, entry) => {
+  const rowActionRef = useLatestRef(async (action: SftpRowAction, entry: RemoteEntry) => {
     setErr('');
     try {
       switch (action) {
@@ -856,15 +624,16 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     } catch (e) {
       setErr(errorMessage(e));
     }
-  };
+  });
 
   const handleRowAction = useCallback(
-    (action: SftpRowAction, entry: RemoteEntry) => rowActionRef.current(action, entry),
-    [],
+    (action: SftpRowAction, entry: RemoteEntry) => {
+      void rowActionRef.current(action, entry);
+    },
+    [rowActionRef],
   );
 
-  const batchActionRef = useRef<(action: SftpBatchAction, items: RemoteEntry[]) => void>(() => {});
-  batchActionRef.current = async (action, items) => {
+  const batchActionRef = useLatestRef(async (action: SftpBatchAction, items: RemoteEntry[]) => {
     if (!items.length) return;
     setErr('');
     try {
@@ -894,11 +663,13 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     } catch (e) {
       setErr(errorMessage(e));
     }
-  };
+  });
 
   const handleBatchAction = useCallback(
-    (action: SftpBatchAction, items: RemoteEntry[]) => batchActionRef.current(action, items),
-    [],
+    (action: SftpBatchAction, items: RemoteEntry[]) => {
+      void batchActionRef.current(action, items);
+    },
+    [batchActionRef],
   );
 
   const handleEmptyAction = useCallback(
@@ -984,12 +755,21 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
           setModalErr('请输入有效的 3~4 位八进制权限，例如 755 或 644');
           return;
         }
-        for (const item of actionModal.entries) {
-          if (actionModal.recursive && item.isDir) {
-            await api.ChmodRemoteRecursive(session.id, item.path, parsed, true);
-          } else {
-            await api.ChmodRemote(session.id, item.path, parsed);
+        let succeededCount = 0;
+        try {
+          for (const item of actionModal.entries) {
+            if (actionModal.recursive && item.isDir) {
+              await api.ChmodRemoteRecursive(session.id, item.path, parsed, true);
+            } else {
+              await api.ChmodRemote(session.id, item.path, parsed);
+            }
+            succeededCount++;
           }
+        } catch (chmodErr) {
+          if (succeededCount > 0 && request === directoryRequest.current) {
+            void loadDir(targetDir, { afterMutation: true, historyMode: 'none' });
+          }
+          throw chmodErr;
         }
         onToast(
           actionModal.entries.length > 1
@@ -1021,7 +801,6 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
     }
   };
 
-  // Drawer-level navigation keyboard shortcuts (Alt+Left / Alt+Right / F5 / Ctrl+L)
   const handleDrawerKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
     if (actionModal || e.nativeEvent.isComposing || e.defaultPrevented) return;
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l') {
@@ -1075,9 +854,7 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
       aria-label="SFTP 远程文件"
       onKeyDown={handleDrawerKeyDown}
       onDragOver={(e) => {
-        const types = e.dataTransfer?.types;
-        const hasFiles = Boolean(types && Array.from(types).includes('Files'));
-        if (!hasFiles) return;
+        if (!dataTransferHasFiles(e.dataTransfer?.types)) return;
         e.preventDefault();
         if (!dropActive) setDropActive(true);
       }}
@@ -1224,84 +1001,16 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
             >
               <Home size={13} />
             </button>
-            <div className="sftp-bookmark-anchor" ref={bookmarkAnchorRef}>
-              <button
-                type="button"
-                className={`sftp-nav-btn ${bookmarksOpen || isCurrentPinned ? 'active' : ''}`}
-                title="目录书签"
-                aria-label="目录书签"
-                aria-expanded={bookmarksOpen}
-                onClick={() => setBookmarksOpen((v) => !v)}
-              >
-                {isCurrentPinned ? <BookmarkCheck size={13} /> : <Bookmark size={13} />}
-              </button>
-              {bookmarksOpen && (
-                <div className="sftp-bookmark-popover" role="menu" aria-label="快捷目录书签">
-                  <button
-                    type="button"
-                    className="sftp-bookmark-item pin-action"
-                    onClick={togglePinCurrentDir}
-                  >
-                    {isCurrentPinned ? <BookmarkCheck size={13} /> : <Bookmark size={13} />}
-                    <span className="sftp-bookmark-path">
-                      {isCurrentPinned ? '取消收藏当前目录' : '收藏当前目录'}
-                    </span>
-                  </button>
-
-                  {pinnedBookmarks.length > 0 && (
-                    <>
-                      <div className="context-menu-sep" />
-                      <div className="sftp-bookmark-section">已收藏</div>
-                      {pinnedBookmarks.map((bmPath) => (
-                        <div key={bmPath} className="sftp-bookmark-row">
-                          <button
-                            type="button"
-                            className={`sftp-bookmark-item mono ${normalizedDir === bmPath ? 'active' : ''}`}
-                            title={bmPath}
-                            onClick={() => {
-                              setBookmarksOpen(false);
-                              void loadDir(bmPath);
-                            }}
-                          >
-                            <Folder size={12.5} />
-                            <span className="sftp-bookmark-path">{bmPath}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="sftp-bookmark-remove"
-                            title="移除书签"
-                            aria-label={`移除书签 ${bmPath}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              removeBookmark(bmPath);
-                            }}
-                          >
-                            <X size={11.5} />
-                          </button>
-                        </div>
-                      ))}
-                    </>
-                  )}
-
-                  <div className="context-menu-sep" />
-                  <div className="sftp-bookmark-section">常用目录</div>
-                  {DEFAULT_SFTP_BOOKMARKS.map((item) => (
-                    <button
-                      key={item.path}
-                      type="button"
-                      className={`sftp-bookmark-item mono ${normalizedDir === item.path ? 'active' : ''}`}
-                      onClick={() => {
-                        setBookmarksOpen(false);
-                        void loadDir(item.path);
-                      }}
-                    >
-                      <Folder size={12.5} />
-                      <span className="sftp-bookmark-path">{item.label}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <SftpBookmarksPopover
+              open={bookmarksOpen}
+              onOpenChange={setBookmarksOpen}
+              normalizedDir={normalizedDir}
+              isCurrentPinned={isCurrentPinned}
+              pinnedBookmarks={pinnedBookmarks}
+              onTogglePinCurrent={togglePinCurrentDir}
+              onRemoveBookmark={removeBookmark}
+              onNavigate={(target) => void loadDir(target)}
+            />
           </div>
 
           <input
@@ -1469,491 +1178,19 @@ export const SftpDrawer: React.FC<SftpDrawerProps> = React.memo(({
         </div>
       )}
 
-      {actionModal && createPortal(
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            if (!modalBusy) closeActionModal();
-          }}
-        >
-          {actionModal.kind === 'properties' ? (
-            <div
-              className="modal-sheet sftp-modal-sheet"
-              onClick={(e) => e.stopPropagation()}
-              role="dialog"
-              aria-modal="true"
-              aria-label="属性详情"
-            >
-              <div className="modal-header">
-                <h2>属性详情</h2>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label="关闭"
-                  onClick={closeActionModal}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-              <div className="modal-body">
-                {actionModal.loading ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '18px 4px', color: 'var(--ink-secondary)' }}>
-                    <Loader2 size={15} className="spin" />
-                    <span>正在读取远端文件属性…</span>
-                  </div>
-                ) : actionModal.error ? (
-                  <div className="sftp-err-banner">
-                    <span>{actionModal.error}</span>
-                  </div>
-                ) : (
-                  (() => {
-                    const detail = actionModal.detail;
-                    const item = detail ?? actionModal.entry;
-                    const kind = classifyFileKind(item.name, item.isDir, item.isSymlink);
-                    const octalStr = detail?.octal || modeToOctal(item.mode);
-                    const symStr = item.perm || modeToSymbolic(item.mode);
-                    const typeText = item.isSymlink
-                      ? `符号链接 (${item.isDir ? '目录' : getFileKindLabel(kind)})`
-                      : item.isDir
-                        ? '目录'
-                        : `${getFileKindLabel(kind)}文件`;
-
-                    return (
-                      <>
-                        <div className="sftp-prop-hero">
-                          <EntryKindIcon
-                            name={item.name}
-                            isDir={item.isDir}
-                            isSymlink={item.isSymlink}
-                            size={22}
-                          />
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div className="sftp-prop-name">{item.name}</div>
-                            <div className="sftp-prop-type">{typeText}</div>
-                          </div>
-                        </div>
-
-                        <div className="sftp-prop-grid">
-                          <span className="sftp-prop-label">完整路径</span>
-                          <div className="sftp-prop-val mono">
-                            <span style={{ flex: 1, minWidth: 0 }}>{item.path}</span>
-                            <button
-                              type="button"
-                              className="sftp-row-btn"
-                              title="复制路径"
-                              aria-label="复制路径"
-                              onClick={() => {
-                                void copyToClipboard(item.path);
-                                onToast('已复制远端路径');
-                              }}
-                            >
-                              <Copy size={12.5} />
-                            </button>
-                          </div>
-
-                          {detail?.linkTarget && (
-                            <>
-                              <span className="sftp-prop-label">链接目标</span>
-                              <div className="sftp-prop-val mono">{detail.linkTarget}</div>
-                            </>
-                          )}
-
-                          <span className="sftp-prop-label">大小</span>
-                          <div className="sftp-prop-val mono">
-                            {formatBytes(item.size)} ({item.size.toLocaleString()} 字节)
-                          </div>
-
-                          {detail && detail.isDir && !detail.isSymlink && (
-                            <>
-                              <span className="sftp-prop-label">直接子项</span>
-                              <div className="sftp-prop-val tabular">{detail.itemCount ?? 0} 项</div>
-                            </>
-                          )}
-
-                          <span className="sftp-prop-label">权限</span>
-                          <div className="sftp-prop-val mono">
-                            {octalStr} · {symStr}
-                          </div>
-
-                          {detail && (
-                            <>
-                              <span className="sftp-prop-label">UID / GID</span>
-                              <div className="sftp-prop-val mono">
-                                {detail.uid} / {detail.gid}
-                              </div>
-                            </>
-                          )}
-
-                          <span className="sftp-prop-label">修改时间</span>
-                          <div className="sftp-prop-val mono">{formatFullTimestamp(item.modTime)}</div>
-
-                          {detail?.accessTime ? (
-                            <>
-                              <span className="sftp-prop-label">访问时间</span>
-                              <div className="sftp-prop-val mono">
-                                {formatFullTimestamp(detail.accessTime)}
-                              </div>
-                            </>
-                          ) : null}
-                        </div>
-                      </>
-                    );
-                  })()
-                )}
-              </div>
-              <div className="modal-footer">
-                {!actionModal.loading && !actionModal.error && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => openChmodModal([actionModal.entry])}
-                  >
-                    修改权限
-                  </button>
-                )}
-                {actionModal.error && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => openPropertiesModal(actionModal.entry)}
-                  >
-                    重试
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={closeActionModal}
-                >
-                  关闭
-                </button>
-              </div>
-            </div>
-          ) : (
-            <form
-              className="modal-sheet sftp-modal-sheet"
-              role="dialog"
-              aria-modal="true"
-              onClick={(e) => e.stopPropagation()}
-              onSubmit={submitAction}
-            >
-              <div className="modal-header">
-                <h2>
-                  {actionModal.kind === 'mkdir'
-                    ? '新建文件夹'
-                    : actionModal.kind === 'newfile'
-                      ? '新建文件'
-                      : actionModal.kind === 'rename'
-                        ? '移动 / 重命名'
-                        : actionModal.kind === 'copy'
-                          ? '创建副本'
-                          : actionModal.kind === 'chmod'
-                            ? actionModal.entries.length > 1
-                              ? `批量修改权限 (${actionModal.entries.length} 项)`
-                              : '修改文件权限'
-                            : actionModal.entries.length > 1
-                              ? `确认批量删除 (${actionModal.entries.length} 项)`
-                              : '确认删除'}
-                </h2>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  aria-label="关闭"
-                  disabled={modalBusy}
-                  onClick={closeActionModal}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-
-              <div className="modal-body">
-                {modalErr && (
-                  <div className="sftp-err-banner" role="alert">
-                    <span>{modalErr}</span>
-                    <button
-                      type="button"
-                      className="sftp-err-close"
-                      aria-label="关闭错误提示"
-                      onClick={() => setModalErr('')}
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                )}
-                {actionModal.kind === 'delete' && (
-                  <>
-                    {actionModal.entries.length === 1 ? (
-                      <p style={{ margin: 0, lineHeight: 1.5 }}>
-                        确定要永久删除远端
-                        {actionModal.entries[0].isDir ? '目录（含内部所有文件）' : '文件'}「
-                        <span className="mono">{actionModal.entries[0].name}</span>」？此操作不可撤销。
-                      </p>
-                    ) : (
-                      <>
-                        <p style={{ margin: 0, lineHeight: 1.5 }}>
-                          确定永久删除所选 <strong>{actionModal.entries.length}</strong> 项？此操作不可撤销。
-                        </p>
-                        <div className="sftp-delete-list">
-                          {actionModal.entries.slice(0, 4).map((item) => (
-                            <div key={item.path} className="sftp-delete-item">
-                              <EntryKindIcon
-                                name={item.name}
-                                isDir={item.isDir}
-                                isSymlink={item.isSymlink}
-                                size={13.5}
-                              />
-                              <span className="mono">{item.name}</span>
-                            </div>
-                          ))}
-                          {actionModal.entries.length > 4 && (
-                            <div className="sftp-delete-more">
-                              等共 {actionModal.entries.length} 项
-                            </div>
-                          )}
-                        </div>
-                      </>
-                    )}
-                  </>
-                )}
-
-                {actionModal.kind === 'mkdir' && (
-                  <div className="field-group">
-                    <label className="field-label">文件夹名称</label>
-                    <input
-                      className="input mono"
-                      autoFocus
-                      value={actionModal.value}
-                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
-                      placeholder="例如 logs 或 deploy/releases"
-                    />
-                  </div>
-                )}
-
-                {actionModal.kind === 'newfile' && (
-                  <div className="field-group">
-                    <label className="field-label">文件名称</label>
-                    <input
-                      className="input mono"
-                      autoFocus
-                      value={actionModal.value}
-                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
-                      placeholder="例如 docker-compose.yml"
-                    />
-                    <label className="sftp-checkbox-row">
-                      <Checkbox
-                        checked={actionModal.openAfterCreate}
-                        onChange={(e) =>
-                          updateActionModal({ ...actionModal, openAfterCreate: e.target.checked })
-                        }
-                      />
-                      <span>创建后立即打开编辑</span>
-                    </label>
-                  </div>
-                )}
-
-                {actionModal.kind === 'rename' && (
-                  <div className="field-group">
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-                      <label className="field-label" style={{ margin: 0 }}>
-                        新名称或完整目标路径
-                      </label>
-                      {!actionModal.value.startsWith('/') && (
-                        <button
-                          type="button"
-                          className="sftp-transfer-clear"
-                          onClick={() =>
-                            updateActionModal({ ...actionModal, value: actionModal.entry.path })
-                          }
-                        >
-                          编辑完整路径
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      className="input mono"
-                      autoFocus
-                      onFocus={(e) => selectFilenameStem(e.currentTarget, actionModal.entry.isDir)}
-                      value={actionModal.value}
-                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
-                    />
-                    <p className="sftp-modal-hint">
-                      直接输入名称原地重命名，或输入以 <span className="mono">/</span> 开头的完整路径移动位置。
-                    </p>
-                    {actionModal.value.trim() && (
-                      <div className="sftp-modal-preview mono">
-                        目标：{resolveDestinationPath(actionModal.entry.path, actionModal.value)}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {actionModal.kind === 'copy' && (
-                  <div className="field-group">
-                    <label className="field-label">副本名称或目标路径</label>
-                    <input
-                      className="input mono"
-                      autoFocus
-                      onFocus={(e) => selectFilenameStem(e.currentTarget, actionModal.entry.isDir)}
-                      value={actionModal.value}
-                      onChange={(e) => updateActionModal({ ...actionModal, value: e.target.value })}
-                    />
-                    {actionModal.value.trim() && (
-                      <div className="sftp-modal-preview mono">
-                        目标：{resolveDestinationPath(actionModal.entry.path, actionModal.value)}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {actionModal.kind === 'chmod' && (() => {
-                  const bits = modeToBits(actionModal.mode);
-                  const validOctal = octalToMode(actionModal.octal) !== null;
-                  const hasDir = actionModal.entries.some((item) => item.isDir);
-
-                  return (
-                    <div>
-                      <p className="sftp-chmod-target mono" title={actionModal.entries.map((e) => e.path).join('\n')}>
-                        {actionModal.entries.length === 1
-                          ? actionModal.entries[0].path
-                          : `已选 ${actionModal.entries.length} 项（${actionModal.entries
-                              .slice(0, 2)
-                              .map((e) => e.name)
-                              .join('、')}${actionModal.entries.length > 2 ? ' 等' : ''}）`}
-                      </p>
-
-                      <div className="sftp-chmod-matrix" role="group" aria-label="权限矩阵">
-                        <span />
-                        <span className="sftp-chmod-colhead">读取 (4)</span>
-                        <span className="sftp-chmod-colhead">写入 (2)</span>
-                        <span className="sftp-chmod-colhead">执行 (1)</span>
-
-                        {CHMOD_WHO.map(({ key, label }) => (
-                          <React.Fragment key={key}>
-                            <span className="sftp-chmod-rowlabel">{label}</span>
-                            <label className="sftp-chmod-cell">
-                              <Checkbox
-                                checked={bits[key].r}
-                                aria-label={`${label} 读取`}
-                                onChange={() => toggleChmodBit(key, 'r')}
-                              />
-                            </label>
-                            <label className="sftp-chmod-cell">
-                              <Checkbox
-                                checked={bits[key].w}
-                                aria-label={`${label} 写入`}
-                                onChange={() => toggleChmodBit(key, 'w')}
-                              />
-                            </label>
-                            <label className="sftp-chmod-cell">
-                              <Checkbox
-                                checked={bits[key].x}
-                                aria-label={`${label} 执行`}
-                                onChange={() => toggleChmodBit(key, 'x')}
-                              />
-                            </label>
-                          </React.Fragment>
-                        ))}
-                      </div>
-
-                      <div className="sftp-chmod-controls">
-                        <input
-                          className="input mono sftp-chmod-octal"
-                          value={actionModal.octal}
-                          aria-label="八进制权限"
-                          placeholder="755"
-                          onChange={(e) => {
-                            const raw = e.target.value;
-                            const parsed = octalToMode(raw);
-                            updateActionModal({
-                              ...actionModal,
-                              octal: raw,
-                              mode: parsed !== null ? parsed : actionModal.mode,
-                            });
-                          }}
-                        />
-                        <div className="sftp-chmod-symbolic mono" aria-label="符号权限">
-                          {modeToSymbolic(actionModal.mode)}
-                        </div>
-                      </div>
-
-                      {!validOctal && (
-                        <p className="error-text" style={{ margin: '0 0 8px' }}>
-                          请输入 3~4 位八进制权限（0–7），例如 644、755、0600
-                        </p>
-                      )}
-
-                      <div className="sftp-chmod-presets">
-                        {CHMOD_PRESETS.map((preset) => (
-                          <button
-                            key={preset.octal}
-                            type="button"
-                            className={`sftp-preset-pill ${modeToOctal(actionModal.mode) === preset.octal ? 'active' : ''}`}
-                            onClick={() =>
-                              updateActionModal({
-                                ...actionModal,
-                                octal: preset.octal,
-                                mode: parseInt(preset.octal, 8),
-                              })
-                            }
-                          >
-                            <span className="mono">{preset.octal}</span>
-                            <span>{preset.label}</span>
-                          </button>
-                        ))}
-                      </div>
-
-                      {hasDir && (
-                        <label className="sftp-checkbox-row">
-                          <Checkbox
-                            checked={actionModal.recursive}
-                            onChange={(e) =>
-                              updateActionModal({ ...actionModal, recursive: e.target.checked })
-                            }
-                          />
-                          <span>递归应用到子目录和文件</span>
-                        </label>
-                      )}
-                    </div>
-                  );
-                })()}
-              </div>
-
-              <div className="modal-footer">
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={modalBusy}
-                  onClick={closeActionModal}
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  className={`btn ${actionModal.kind === 'delete' ? 'btn-danger-solid' : 'btn-primary'}`}
-                  disabled={
-                    modalBusy ||
-                    (actionModal.kind === 'chmod' && octalToMode(actionModal.octal) === null) ||
-                    ((actionModal.kind === 'mkdir' ||
-                      actionModal.kind === 'newfile' ||
-                      actionModal.kind === 'rename' ||
-                      actionModal.kind === 'copy') &&
-                      !actionModal.value.trim())
-                  }
-                >
-                  {modalBusy
-                    ? '处理中…'
-                    : actionModal.kind === 'delete'
-                      ? '永久删除'
-                      : actionModal.kind === 'copy'
-                        ? '创建副本'
-                        : '确定'}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>,
-        document.body,
-      )}
+      <SftpActionModal
+        modal={actionModal}
+        busy={modalBusy}
+        error={modalErr}
+        onClearError={() => setModalErr('')}
+        onChange={openActionModal}
+        onToggleChmodBit={toggleChmodBit}
+        onOpenChmod={openChmodModal}
+        onRetryProperties={openPropertiesModal}
+        onClose={closeActionModal}
+        onSubmit={submitAction}
+        onToast={onToast}
+      />
     </section>
   );
 });

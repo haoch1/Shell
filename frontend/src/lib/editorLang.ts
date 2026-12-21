@@ -9,9 +9,7 @@ import { properties } from '@codemirror/legacy-modes/mode/properties';
 import { javascript, json, typescript } from '@codemirror/legacy-modes/mode/javascript';
 import { python } from '@codemirror/legacy-modes/mode/python';
 import { go } from '@codemirror/legacy-modes/mode/go';
-import { standardSQL } from '@codemirror/legacy-modes/mode/sql';
 import { html, xml } from '@codemirror/legacy-modes/mode/xml';
-import { css } from '@codemirror/legacy-modes/mode/css';
 import { diff } from '@codemirror/legacy-modes/mode/diff';
 
 export type EditorLanguageId =
@@ -161,6 +159,174 @@ const EXT_TO_LANG: Readonly<Record<string, EditorLanguageId>> = {
   patch: 'diff',
 };
 
+const SQL_KEYWORDS = new Set(
+  (
+    'add all alter analyze and any as asc begin between by call cascade case cast check coalesce ' +
+    'collate column commit conflict constraint create cross current database default delete desc ' +
+    'distinct do drop else end except exists explain fetch for foreign from full function grant ' +
+    'group having if ilike in index inner insert into is join key left like limit merge natural ' +
+    'not nothing nullif offset on or order outer over partition primary procedure recursive ' +
+    'references rename replace returning revoke right rollback schema select set show some table ' +
+    'temp temporary then to transaction trigger truncate union unique update using values view ' +
+    'when where window with'
+  ).split(' '),
+);
+
+const SQL_TYPES = new Set(
+  (
+    'bigint bigserial bit blob bool boolean bytea char character clob date datetime decimal double ' +
+    'enum float int int2 int4 int8 integer interval json jsonb money nchar numeric nvarchar real ' +
+    'serial smallint text time timestamp timestamptz tinyint uuid varbinary varchar xml'
+  ).split(' '),
+);
+
+const SQL_ATOMS = new Set(['true', 'false', 'null', 'unknown']);
+
+/**
+ * Compact SQL stream parser (replaces heavy @codemirror/legacy-modes/mode/sql ~36 kB).
+ */
+const sqlStreamParser: StreamParser<{ inComment: boolean }> = {
+  startState: () => ({ inComment: false }),
+  token(stream, state) {
+    if (state.inComment) {
+      if (stream.match(/.*?\*\//)) {
+        state.inComment = false;
+      } else {
+        stream.skipToEnd();
+      }
+      return 'comment';
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match('--') || stream.match('#')) {
+      stream.skipToEnd();
+      return 'comment';
+    }
+    if (stream.match('/*')) {
+      if (!stream.match(/.*?\*\//)) {
+        state.inComment = true;
+        stream.skipToEnd();
+      }
+      return 'comment';
+    }
+    const ch = stream.peek();
+    if (ch === "'") {
+      stream.next();
+      while (!stream.eol()) {
+        const next = stream.next();
+        if (next === "'" && stream.peek() !== "'") break;
+        if (next === "'") stream.next();
+        else if (next === '\\') stream.next();
+      }
+      return 'string';
+    }
+    if (ch === '"' || ch === '`') {
+      const quote = stream.next();
+      while (!stream.eol()) {
+        const next = stream.next();
+        if (next === quote && stream.peek() !== quote) break;
+        if (next === quote) stream.next();
+      }
+      return 'variableName';
+    }
+    if (stream.match(/^(?:0x[0-9a-f]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i)) return 'number';
+    if (stream.match(/^(?:\$\d+|[:@][a-z_]\w*|\?)/i)) return 'atom';
+    if (stream.match(/^(?:<>|!=|<=|>=|\|\||::|->>|->|[=<>!+\-*/%&|^~])/)) return 'operator';
+    if (stream.match(/^[(),.;[\]]/)) return 'punctuation';
+    if (stream.match(/^[a-z_]\w*/i)) {
+      const word = stream.current().toLowerCase();
+      if (SQL_ATOMS.has(word)) return 'atom';
+      if (SQL_KEYWORDS.has(word)) return 'keyword';
+      if (SQL_TYPES.has(word)) return 'typeName';
+      if (stream.peek() === '(') return 'def';
+      return 'variableName';
+    }
+    stream.next();
+    return null;
+  },
+};
+
+const CSS_VALUE_KEYWORDS = new Set(
+  (
+    'auto block bold border-box both bottom center column contain content-box cover currentcolor ' +
+    'dashed default dotted ease ease-in ease-in-out ease-out fixed flex grid hidden inherit ' +
+    'initial inline inline-block inline-flex italic left linear middle none normal nowrap pointer ' +
+    'relative revert right row scroll solid space-between space-around space-evenly static sticky ' +
+    'stretch top transparent unset visible wrap'
+  ).split(' '),
+);
+
+/**
+ * Compact CSS / SCSS / Less stream parser (replaces heavy @codemirror/legacy-modes/mode/css ~26 kB).
+ */
+const cssStreamParser: StreamParser<{ inComment: boolean; depth: number }> = {
+  startState: () => ({ inComment: false, depth: 0 }),
+  token(stream, state) {
+    if (state.inComment) {
+      if (stream.match(/.*?\*\//)) {
+        state.inComment = false;
+      } else {
+        stream.skipToEnd();
+      }
+      return 'comment';
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match('/*')) {
+      if (!stream.match(/.*?\*\//)) {
+        state.inComment = true;
+        stream.skipToEnd();
+      }
+      return 'comment';
+    }
+    if (stream.match('//')) {
+      stream.skipToEnd();
+      return 'comment';
+    }
+    const ch = stream.peek();
+    if (ch === '"' || ch === "'") {
+      const quote = stream.next();
+      while (!stream.eol()) {
+        const next = stream.next();
+        if (next === '\\') stream.next();
+        else if (next === quote) break;
+      }
+      return 'string';
+    }
+    if (ch === '{') {
+      stream.next();
+      state.depth += 1;
+      return 'punctuation';
+    }
+    if (ch === '}') {
+      stream.next();
+      state.depth = Math.max(0, state.depth - 1);
+      return 'punctuation';
+    }
+    if (stream.match(/^@[a-z_-][\w-]*/i)) return 'keyword';
+    if (stream.match(/^!important\b/i)) return 'keyword';
+    if (stream.match(/^--[a-z0-9_-]+/i) || stream.match(/^\$[a-z_-][\w-]*/i)) return 'variableName';
+    if (stream.match(/^#[0-9a-f]{3,8}\b/i)) return state.depth > 0 ? 'atom' : 'labelName';
+    if (stream.match(/^[+-]?(?:\d+\.?\d*|\.\d+)(?:%|px|em|rem|vh|vw|vmin|vmax|ch|ex|fr|deg|rad|turn|ms|s|pt|cm|mm|in)?/i)) {
+      return 'number';
+    }
+    if (stream.match(/^::?[a-z_-][\w-]*/i)) return 'meta';
+    if (state.depth > 0) {
+      if (stream.match(/^[a-z_-][\w-]*(?=\s*:)/i)) return 'propertyName';
+      if (stream.match(/^[a-z_-][\w-]*(?=\()/i)) return 'atom';
+      if (stream.match(/^[a-z_-][\w-]*/i)) {
+        return CSS_VALUE_KEYWORDS.has(stream.current().toLowerCase()) ? 'atom' : 'variableName';
+      }
+    } else {
+      if (stream.match(/^\.[a-z_-][\w-]*/i)) return 'className';
+      if (stream.match(/^#[a-z_-][\w-]*/i)) return 'labelName';
+      if (stream.match(/^[a-z_-][\w-]*/i)) return 'tagName';
+    }
+    if (stream.match(/^[>+~*=|]/)) return 'operator';
+    if (stream.match(/^[:;,()[\]]/)) return 'punctuation';
+    stream.next();
+    return null;
+  },
+};
+
 /**
  * Lightweight Markdown stream parser (replaces heavy @codemirror/lang-markdown + @lezer/markdown).
  */
@@ -211,9 +377,9 @@ const STREAM_PARSERS: Readonly<Partial<Record<EditorLanguageId, StreamParser<unk
   typescript,
   python,
   go,
-  sql: standardSQL,
+  sql: sqlStreamParser,
   html,
-  css,
+  css: cssStreamParser,
   xml,
   markdown: markdownStreamParser,
   diff,

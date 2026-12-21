@@ -14,8 +14,10 @@ import {
 import type { Compartment, EditorState, Extension } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import { errorMessage, getApi } from '../lib/bridge';
-import type { EditorLanguageId, EditorLanguageOption, LineEnding } from '../lib/editorLang';
+import type { CodeMirrorRuntime } from '../lib/codemirrorRuntime';
+import type { EditorLanguageId, LineEnding } from '../lib/editorLang';
 import { formatBytes } from '../lib/utils';
+import { useLatestRef } from '../hooks/useLatestRef';
 import { Select } from './ui/Select';
 import '../styles/editor.css';
 
@@ -32,6 +34,28 @@ const MIN_FONT_SIZE = 12;
 const MAX_FONT_SIZE = 20;
 const DEFAULT_FONT_SIZE = 13;
 const BYTE_CALC_DEBOUNCE_MS = 250;
+
+let cmRuntimePromise: Promise<CodeMirrorRuntime> | null = null;
+
+function loadEditorRuntime(): Promise<CodeMirrorRuntime> {
+  if (!cmRuntimePromise) {
+    cmRuntimePromise = import('../lib/codemirrorRuntime')
+      .then((mod) => mod.loadCodeMirrorRuntime())
+      .catch((err) => {
+        cmRuntimePromise = null;
+        throw err;
+      });
+  }
+  return cmRuntimePromise;
+}
+
+function countLines(text: string): number {
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
+}
 
 function utf8StringBytes(s: string): number {
   let bytes = 0;
@@ -69,272 +93,7 @@ function computeDocUtf8Bytes(doc: EditorState['doc'], eol: LineEnding): number {
   return total;
 }
 
-interface CodeMirrorRuntime {
-  Compartment: typeof import('@codemirror/state').Compartment;
-  EditorState: typeof import('@codemirror/state').EditorState;
-  EditorView: typeof import('@codemirror/view').EditorView;
-  baseExtensions: Extension[];
-  defaultKeymap: typeof import('@codemirror/commands').defaultKeymap;
-  historyKeymap: typeof import('@codemirror/commands').historyKeymap;
-  indentWithTab: typeof import('@codemirror/commands').indentWithTab;
-  foldKeymap: typeof import('@codemirror/language').foldKeymap;
-  searchKeymap: typeof import('@codemirror/search').searchKeymap;
-  keymap: typeof import('@codemirror/view').keymap;
-  openSearchPanel: typeof import('@codemirror/search').openSearchPanel;
-  closeSearchPanel: typeof import('@codemirror/search').closeSearchPanel;
-  searchPanelOpen: typeof import('@codemirror/search').searchPanelOpen;
-  darkThemeExt: Extension;
-  lightThemeExt: Extension;
-  editorLanguages: readonly EditorLanguageOption[];
-  detectLanguageId: (remotePath: string) => EditorLanguageId;
-  loadLanguageExtension: (langId: EditorLanguageId) => Extension;
-  detectLineEnding: (text: string) => LineEnding;
-  normalizeToLF: (text: string) => string;
-  applyLineEnding: (text: string, eol: LineEnding) => string;
-}
-
-const AUTO_CLOSE_PAIRS: Readonly<Record<string, string>> = {
-  '(': ')',
-  '[': ']',
-  '{': '}',
-  '"': '"',
-  "'": "'",
-  '`': '`',
-};
-
-const AUTO_CLOSE_CLOSERS = new Set(Object.values(AUTO_CLOSE_PAIRS));
-
-let cmRuntimePromise: Promise<CodeMirrorRuntime> | null = null;
-
-function loadCodeMirrorRuntime(): Promise<CodeMirrorRuntime> {
-  if (!cmRuntimePromise) {
-    cmRuntimePromise = Promise.all([
-      import('@codemirror/state'),
-      import('@codemirror/view'),
-      import('@codemirror/commands'),
-      import('@codemirror/language'),
-      import('@codemirror/search'),
-      import('@lezer/highlight'),
-      import('../lib/editorLang'),
-    ]).then(([stateMod, viewMod, cmdMod, langMod, searchMod, hlMod, editorLang]) => {
-      const { EditorState } = stateMod;
-      const {
-        EditorView,
-        crosshairCursor,
-        drawSelection,
-        dropCursor,
-        highlightActiveLine,
-        highlightActiveLineGutter,
-        highlightSpecialChars,
-        keymap,
-        lineNumbers,
-        rectangularSelection,
-      } = viewMod;
-      const { defaultKeymap, history, historyKeymap, indentWithTab } = cmdMod;
-      const {
-        HighlightStyle,
-        bracketMatching,
-        foldGutter,
-        foldKeymap,
-        indentOnInput,
-        syntaxHighlighting,
-      } = langMod;
-      const {
-        closeSearchPanel,
-        highlightSelectionMatches,
-        openSearchPanel,
-        search,
-        searchKeymap,
-        searchPanelOpen,
-      } = searchMod;
-      const { tags } = hlMod;
-
-      // Lightweight bracket/quote auto-close replacing @codemirror/autocomplete (~37 KB min).
-      const lightweightCloseBrackets: Extension = [
-        EditorView.inputHandler.of((view, from, to, text) => {
-          if (from !== to || text.length !== 1 || view.state.selection.ranges.length !== 1) return false;
-          const next = view.state.doc.sliceString(to, to + 1);
-          if (AUTO_CLOSE_CLOSERS.has(text) && next === text && (text !== AUTO_CLOSE_PAIRS[text] || from > 0)) {
-            view.dispatch({ selection: { anchor: to + 1 }, scrollIntoView: true });
-            return true;
-          }
-          const closer = AUTO_CLOSE_PAIRS[text];
-          if (!closer || (next && !/[\s)\]},;:]/.test(next))) return false;
-          view.dispatch({
-            changes: { from, to, insert: text + closer },
-            selection: { anchor: from + 1 },
-            scrollIntoView: true,
-          });
-          return true;
-        }),
-        keymap.of([
-          {
-            key: 'Backspace',
-            run(view) {
-              const sel = view.state.selection.main;
-              if (!sel.empty || sel.from === 0 || view.state.selection.ranges.length !== 1) return false;
-              const prev = view.state.doc.sliceString(sel.from - 1, sel.from);
-              const next = view.state.doc.sliceString(sel.from, sel.from + 1);
-              if (AUTO_CLOSE_PAIRS[prev] === next) {
-                view.dispatch({ changes: { from: sel.from - 1, to: sel.from + 1 } });
-                return true;
-              }
-              return false;
-            },
-          },
-        ]),
-      ];
-
-      const zhPhrases = EditorState.phrases.of({
-        Find: '查找',
-        Replace: '替换',
-        next: '下一个',
-        previous: '上一个',
-        all: '全选',
-        'match case': '区分大小写',
-        regexp: '正则',
-        'by word': '全字匹配',
-        replace: '替换',
-        'replace all': '全部替换',
-        close: '关闭',
-        'Go to line': '跳转到行',
-        go: '跳转',
-      });
-
-      const createEditorChrome = (isDark: boolean) => {
-        const accentVar = isDark ? 'var(--accent-text)' : 'var(--accent)';
-        return EditorView.theme(
-          {
-            '&': {
-              color: 'var(--ink-primary)',
-              backgroundColor: 'var(--bg-app)',
-            },
-            '.cm-content': {
-              caretColor: accentVar,
-            },
-            '.cm-cursor, .cm-dropCursor': {
-              borderLeftColor: accentVar,
-              borderLeftWidth: '1.8px',
-            },
-            '&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection':
-              {
-                backgroundColor: `color-mix(in srgb, ${accentVar} ${isDark ? '22%' : '18%'}, transparent)`,
-              },
-            '.cm-activeLine': {
-              backgroundColor: `color-mix(in srgb, var(--ink-primary) ${isDark ? '4.2%' : '4%'}, transparent)`,
-            },
-            '.cm-gutters': {
-              backgroundColor: isDark ? 'var(--bg-titlebar)' : 'var(--bg-surface-subtle)',
-              color: 'var(--ink-tertiary)',
-              borderRight: '1px solid var(--border-hairline)',
-            },
-            '.cm-activeLineGutter': {
-              backgroundColor: 'var(--bg-hover)',
-              color: 'var(--ink-primary)',
-            },
-            '.cm-selectionMatch': {
-              backgroundColor: `color-mix(in srgb, ${accentVar} ${isDark ? '18%' : '13%'}, transparent)`,
-              borderRadius: '2px',
-            },
-            '.cm-searchMatch': {
-              backgroundColor: 'color-mix(in srgb, var(--orange) 24%, transparent)',
-              outline: `1px solid color-mix(in srgb, var(--orange) ${isDark ? '52%' : '50%'}, transparent)`,
-              borderRadius: '2px',
-            },
-            '.cm-searchMatch.cm-searchMatch-selected': {
-              backgroundColor: `color-mix(in srgb, var(--orange) ${isDark ? '44%' : '42%'}, transparent)`,
-              outline: '1px solid var(--orange)',
-            },
-            '&.cm-focused .cm-matchingBracket, &.cm-focused .cm-nonmatchingBracket': {
-              backgroundColor: `color-mix(in srgb, ${accentVar} ${isDark ? '18%' : '16%'}, transparent)`,
-              outline: `1px solid color-mix(in srgb, ${accentVar} ${isDark ? '46%' : '45%'}, transparent)`,
-              borderRadius: '2px',
-            },
-          },
-          { dark: isDark },
-        );
-      };
-
-      const darkEditorChrome = createEditorChrome(true);
-      const lightEditorChrome = createEditorChrome(false);
-
-      const paletteHighlightStyle = HighlightStyle.define([
-        { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: 'var(--syn-comment)', fontStyle: 'italic' },
-        { tag: [tags.keyword, tags.controlKeyword, tags.definitionKeyword, tags.moduleKeyword, tags.modifier], color: 'var(--syn-keyword)' },
-        { tag: [tags.operator, tags.operatorKeyword, tags.derefOperator], color: 'var(--syn-operator)' },
-        { tag: [tags.string, tags.docString, tags.character, tags.attributeValue], color: 'var(--syn-string)' },
-        { tag: [tags.regexp, tags.escape, tags.special(tags.string)], color: 'var(--syn-regexp)' },
-        { tag: [tags.number, tags.integer, tags.float, tags.bool, tags.null, tags.atom, tags.unit], color: 'var(--syn-number)' },
-        { tag: [tags.variableName, tags.self], color: 'var(--ink-primary)' },
-        { tag: [tags.definition(tags.variableName), tags.function(tags.variableName), tags.function(tags.propertyName)], color: 'var(--syn-func)' },
-        { tag: [tags.propertyName, tags.attributeName], color: 'var(--syn-prop)' },
-        { tag: [tags.typeName, tags.className, tags.namespace, tags.macroName], color: 'var(--syn-type)' },
-        { tag: [tags.tagName], color: 'var(--syn-tag)' },
-        { tag: [tags.labelName, tags.meta, tags.annotation, tags.processingInstruction], color: 'var(--syn-label)' },
-        { tag: [tags.punctuation, tags.separator, tags.bracket], color: 'var(--ink-secondary)' },
-        { tag: [tags.heading], color: 'var(--syn-func)', fontWeight: '600' },
-        { tag: [tags.strong], fontWeight: '600', color: 'var(--ink-primary)' },
-        { tag: [tags.emphasis], fontStyle: 'italic', color: 'var(--ink-primary)' },
-        { tag: [tags.link, tags.url], color: 'var(--accent-text)', textDecoration: 'underline' },
-        { tag: [tags.inserted], color: 'var(--syn-inserted)', backgroundColor: 'color-mix(in srgb, var(--syn-inserted) 14%, transparent)' },
-        { tag: [tags.deleted], color: 'var(--syn-deleted)', backgroundColor: 'color-mix(in srgb, var(--syn-deleted) 14%, transparent)' },
-        { tag: [tags.changed], color: 'var(--syn-changed)', backgroundColor: 'color-mix(in srgb, var(--syn-changed) 14%, transparent)' },
-        { tag: [tags.invalid], color: 'var(--syn-invalid)', textDecoration: 'underline wavy' },
-      ]);
-
-      const paletteSyntaxExt = syntaxHighlighting(paletteHighlightStyle);
-
-      return {
-        Compartment: stateMod.Compartment,
-        EditorState,
-        EditorView,
-        baseExtensions: [
-          zhPhrases,
-          lineNumbers(),
-          highlightActiveLineGutter(),
-          highlightSpecialChars(),
-          history(),
-          editorLang.indentFoldService,
-          foldGutter({
-            openText: '▾',
-            closedText: '▸',
-          }),
-          drawSelection(),
-          dropCursor(),
-          EditorState.allowMultipleSelections.of(true),
-          indentOnInput(),
-          bracketMatching(),
-          lightweightCloseBrackets,
-          rectangularSelection(),
-          crosshairCursor(),
-          highlightActiveLine(),
-          highlightSelectionMatches(),
-          search({ top: true }),
-        ],
-        defaultKeymap,
-        historyKeymap,
-        indentWithTab,
-        foldKeymap,
-        searchKeymap,
-        keymap,
-        openSearchPanel,
-        closeSearchPanel,
-        searchPanelOpen,
-        darkThemeExt: [darkEditorChrome, paletteSyntaxExt],
-        lightThemeExt: [lightEditorChrome, paletteSyntaxExt],
-        editorLanguages: editorLang.EDITOR_LANGUAGES,
-        detectLanguageId: editorLang.detectLanguageId,
-        loadLanguageExtension: editorLang.loadLanguageExtension,
-        detectLineEnding: editorLang.detectLineEnding,
-        normalizeToLF: editorLang.normalizeToLF,
-        applyLineEnding: editorLang.applyLineEnding,
-      };
-    });
-  }
-  return cmRuntimePromise;
-}
-
-function getFontSizeExtension(EditorViewClass: typeof import('@codemirror/view').EditorView, size: number): Extension {
+function getFontSizeExtension(EditorViewClass: CodeMirrorRuntime['EditorView'], size: number): Extension {
   return EditorViewClass.theme({
     '&': { fontSize: `${size}px` },
     '.cm-scroller': { fontFamily: 'var(--font-mono)' },
@@ -355,6 +114,13 @@ function openReplacePanel(rt: CodeMirrorRuntime, view: EditorView): boolean {
 
 function readIsDarkTheme(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark';
+}
+
+interface EditorCompartments {
+  language: Compartment;
+  theme: Compartment;
+  wrap: Compartment;
+  fontSize: Compartment;
 }
 
 export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
@@ -395,13 +161,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
   const byteCalcTimerRef = useRef<number | null>(null);
   const loadSeqRef = useRef(0);
   const savingRef = useRef(false);
-
-  const compartmentsRef = useRef<{
-    language: Compartment;
-    theme: Compartment;
-    wrap: Compartment;
-    fontSize: Compartment;
-  } | null>(null);
+  const compartmentsRef = useRef<EditorCompartments | null>(null);
 
   const dirty = loaded && (docDirty || lineEnding !== originalLineEnding);
 
@@ -422,14 +182,12 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
       if (!view) return;
       const doc = view.state.doc;
       const orig = originalRef.current;
-      const isDirty =
-        orig !== null && (doc.length !== orig.length || doc.toString() !== orig);
+      const isDirty = orig !== null && (doc.length !== orig.length || doc.toString() !== orig);
       setDocDirty(isDirty);
       setExactBytes(computeDocUtf8Bytes(doc, lineEndingRef.current));
     }, BYTE_CALC_DEBOUNCE_MS);
   }, [clearByteCalcTimer]);
 
-  // Sync live theme changes from document.documentElement[data-theme] when not explicitly controlled
   useEffect(() => {
     if (isDarkProp !== undefined) return;
     const root = document.documentElement;
@@ -440,7 +198,6 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     return () => observer.disconnect();
   }, [isDarkProp]);
 
-  // Automatically dismiss unsaved confirmation banner if changes are undone or saved
   useEffect(() => {
     if (!dirty && pendingAction !== null) {
       setPendingAction(null);
@@ -510,14 +267,10 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     [clearByteCalcTimer, loaded, loading, onClose, onSaved, onToast, originalLineEnding, reloading, remotePath, sessionId],
   );
 
-  const saveRef = useRef(save);
-  saveRef.current = save;
-
-  const adjustFontSizeRef = useRef(adjustFontSize);
-  adjustFontSizeRef.current = adjustFontSize;
-
-  const resetFontSizeRef = useRef(resetFontSize);
-  resetFontSizeRef.current = resetFontSize;
+  const saveRef = useLatestRef(save);
+  const adjustFontSizeRef = useLatestRef(adjustFontSize);
+  const resetFontSizeRef = useLatestRef(resetFontSize);
+  const prefsRef = useLatestRef({ langId, isDark, wordWrap, fontSize });
 
   const ensureCompartments = useCallback((rt: CodeMirrorRuntime) => {
     if (!compartmentsRef.current) {
@@ -530,6 +283,17 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     }
     return compartmentsRef.current;
   }, []);
+
+  const reconfigureCompartment = useCallback(
+    (key: keyof EditorCompartments, buildExtension: (rt: CodeMirrorRuntime) => Extension) => {
+      const view = viewRef.current;
+      const rt = runtimeRef.current;
+      const comps = compartmentsRef.current;
+      if (!view || !rt || !comps) return;
+      view.dispatch({ effects: comps[key].reconfigure(buildExtension(rt)) });
+    },
+    [],
+  );
 
   const buildEditorState = useCallback(
     (
@@ -615,12 +379,8 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         ],
       });
     },
-    [ensureCompartments, scheduleExactStats],
+    [adjustFontSizeRef, ensureCompartments, resetFontSizeRef, saveRef, scheduleExactStats],
   );
-
-  // Refs to read latest visual preferences when resetting state on load/reload without re-triggering fetch
-  const prefsRef = useRef({ langId, isDark, wordWrap, fontSize });
-  prefsRef.current = { langId, isDark, wordWrap, fontSize };
 
   const loadFile = useCallback(
     async (mode: 'initial' | 'reload') => {
@@ -640,7 +400,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
       setErr('');
       try {
         const [rt, raw] = await Promise.all([
-          loadCodeMirrorRuntime(),
+          loadEditorRuntime(),
           getApi().ReadRemoteText(sessionId, remotePath),
         ]);
         if (loadSeqRef.current !== seq) return;
@@ -661,7 +421,7 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         setDocDirty(false);
         setDocLength(normalized.length);
         setExactBytes(utf8StringBytes(raw));
-        setLineCount(normalized.split('\n').length);
+        setLineCount(countLines(normalized));
         setCursor({ line: 1, col: 1, selected: 0 });
         setPendingAction(null);
         setSearchOpen(false);
@@ -685,15 +445,13 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
         }
       }
     },
-    [buildEditorState, clearByteCalcTimer, onToast, remotePath, sessionId],
+    [buildEditorState, clearByteCalcTimer, onToast, prefsRef, remotePath, sessionId],
   );
 
-  // Initial load on sessionId / remotePath change
   useEffect(() => {
     void loadFile('initial');
   }, [loadFile]);
 
-  // Mount CodeMirror EditorView once runtime and file content are ready
   const editorReady = !loading && loaded && originalRef.current !== null && cmRuntime !== null;
   useEffect(() => {
     if (!editorReady || !editorHostRef.current || !cmRuntime || originalRef.current === null) return;
@@ -715,38 +473,21 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editorReady]);
 
-  // Live reconfigure compartments without recreating EditorView
   useEffect(() => {
-    const view = viewRef.current;
-    const rt = runtimeRef.current;
-    const comps = compartmentsRef.current;
-    if (!view || !rt || !comps) return;
-    view.dispatch({ effects: comps.language.reconfigure(rt.loadLanguageExtension(langId)) });
-  }, [langId]);
+    reconfigureCompartment('language', (rt) => rt.loadLanguageExtension(langId));
+  }, [langId, reconfigureCompartment]);
 
   useEffect(() => {
-    const view = viewRef.current;
-    const rt = runtimeRef.current;
-    const comps = compartmentsRef.current;
-    if (!view || !rt || !comps) return;
-    view.dispatch({ effects: comps.theme.reconfigure(isDark ? rt.darkThemeExt : rt.lightThemeExt) });
-  }, [isDark]);
+    reconfigureCompartment('theme', (rt) => (isDark ? rt.darkThemeExt : rt.lightThemeExt));
+  }, [isDark, reconfigureCompartment]);
 
   useEffect(() => {
-    const view = viewRef.current;
-    const rt = runtimeRef.current;
-    const comps = compartmentsRef.current;
-    if (!view || !rt || !comps) return;
-    view.dispatch({ effects: comps.wrap.reconfigure(wordWrap ? rt.EditorView.lineWrapping : []) });
-  }, [wordWrap]);
+    reconfigureCompartment('wrap', (rt) => (wordWrap ? rt.EditorView.lineWrapping : []));
+  }, [wordWrap, reconfigureCompartment]);
 
   useEffect(() => {
-    const view = viewRef.current;
-    const rt = runtimeRef.current;
-    const comps = compartmentsRef.current;
-    if (!view || !rt || !comps) return;
-    view.dispatch({ effects: comps.fontSize.reconfigure(getFontSizeExtension(rt.EditorView, fontSize)) });
-  }, [fontSize]);
+    reconfigureCompartment('fontSize', (rt) => getFontSizeExtension(rt.EditorView, fontSize));
+  }, [fontSize, reconfigureCompartment]);
 
   const requestClose = useCallback(() => {
     if (savingRef.current) return;
@@ -793,7 +534,6 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
     }
   }, [clearByteCalcTimer, loaded, loading, reloading]);
 
-  // Window-level keyboard fallback (Ctrl+S, Ctrl+F, Ctrl+H, Esc)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
@@ -826,9 +566,8 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
       }
 
       if (e.key === 'Escape') {
-        // Respect Radix Select popover or CodeMirror's own Escape handling (e.g. closing search)
         if (e.defaultPrevented) return;
-        if (document.querySelector('[data-radix-popper-content-wrapper]')) return;
+        if (document.querySelector('[data-radix-select-viewport]')) return;
 
         if (view && rt && rt.searchPanelOpen(view.state)) {
           e.preventDefault();
@@ -851,16 +590,17 @@ export const RemoteEditorModal: React.FC<RemoteEditorModalProps> = ({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pendingAction, requestClose]);
+  }, [pendingAction, requestClose, saveRef]);
 
   const fileName = remotePath.split('/').pop() || remotePath;
   const languageOptions = useMemo(
-    () => (cmRuntime ? cmRuntime.editorLanguages.map((l) => ({ value: l.id, label: l.label })) : [{ value: 'plain', label: 'Plain Text' }]),
+    () =>
+      cmRuntime
+        ? cmRuntime.editorLanguages.map((l) => ({ value: l.id, label: l.label }))
+        : [{ value: 'plain', label: 'Plain Text' }],
     [cmRuntime],
   );
-  const formattedBytes = useMemo(() => {
-    return formatBytes(exactBytes ?? docLength);
-  }, [exactBytes, docLength]);
+  const formattedBytes = useMemo(() => formatBytes(exactBytes ?? docLength), [exactBytes, docLength]);
 
   return (
     <div className="modal-backdrop remote-editor-backdrop" onClick={requestClose}>

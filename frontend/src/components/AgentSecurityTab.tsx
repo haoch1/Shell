@@ -1,9 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import {
-  ChevronRight,
-  Copy,
-  RefreshCw,
-} from 'lucide-react';
+import { ChevronRight, Copy, RefreshCw } from 'lucide-react';
 import type {
   AgentConfig,
   AgentStatusView,
@@ -13,6 +9,7 @@ import type {
   RedactResult,
 } from '../types/shell';
 import { copyToClipboard, errorMessage, getApi } from '../lib/bridge';
+import { PrefSwitchRow } from './settings/PrefControls';
 
 interface AgentSecurityTabProps {
   onStatusChanged: (st: AgentStatusView) => void;
@@ -30,6 +27,40 @@ const DECISION_LABEL: Record<string, string> = {
   'policy-deny': '策略拦截',
   'user-deny': '已拒绝',
 };
+
+const POLICY_MODE_HINTS: Record<PermissionMode, string> = {
+  readonly: '仅允许只读排查命令与文件读取，拒绝所有修改操作',
+  smart: '只读命令自动放行，修改与高危操作先弹窗确认',
+  ask_all: '所有命令执行与文件写入均需人工逐次确认',
+  trusted: '常规运维自动放行，仅高危破坏性命令需人工确认',
+  full_auto: '最高权限：无需任何人工确认，全部命令与文件操作全权交给外部 Agent 执行',
+};
+
+function sanitizeAgentPort(raw: number | undefined, fallback: number): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1024 && raw <= 65535) {
+    return raw;
+  }
+  return Number.isInteger(fallback) && fallback >= 1024 && fallback <= 65535 ? fallback : 17822;
+}
+
+/** Build a clean AgentConfig payload without leaking read-only AgentStatusView fields. */
+function toAgentConfig(status: AgentStatusView, patch?: Partial<AgentConfig>): AgentConfig {
+  const basePort = sanitizeAgentPort(status.port, 17822);
+  return {
+    enabled: patch?.enabled ?? status.enabled,
+    port: sanitizeAgentPort(patch?.port ?? basePort, basePort),
+    execMode: patch?.execMode ?? (status.execMode || 'silent'),
+    policy: patch?.policy ?? status.policy,
+    redaction: patch?.redaction ?? status.redaction,
+  };
+}
+
+function splitLines(s: string): string[] {
+  return s
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
 
 export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChanged, onToast }) => {
   const [sub, setSub] = useState<'mcp' | 'guard' | 'audit'>('mcp');
@@ -53,7 +84,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
   const [redactSample, setRedactSample] = useState(DEFAULT_SAMPLE);
   const [redactOut, setRedactOut] = useState<RedactResult | null>(null);
 
-  // Audit logs
+  // Audit logs (deferred until audit sub-tab opens)
   const [logs, setLogs] = useState<AuditEntry[]>([]);
 
   const load = async () => {
@@ -94,7 +125,6 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
 
   useEffect(() => {
     void load();
-    void loadAudit();
   }, []);
 
   const saveConfig = async (next: AgentConfig, notice?: string) => {
@@ -103,6 +133,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
     try {
       const updated = await getApi().SaveAgentConfig(next);
       setStatus(updated);
+      setPortInput(String(updated.port || 17822));
       onStatusChanged(updated);
       if (notice) onToast(notice);
     } catch (e) {
@@ -129,11 +160,11 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
     return <div style={{ color: 'var(--ink-tertiary)', padding: 20 }}>加载中…</div>;
   }
 
-  const splitLines = (s: string) =>
-    s
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
+  const parsedPortDraft = Number(portInput.trim());
+  const effectivePort = sanitizeAgentPort(
+    portInput.trim() ? parsedPortDraft : undefined,
+    status.port || 17822,
+  );
 
   const mcpHttpConfig = JSON.stringify(
     {
@@ -210,6 +241,19 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
     }
   };
 
+  const handleClearAuditLogs = async () => {
+    setErr('');
+    try {
+      await getApi().ClearAuditLogs();
+      setLogs([]);
+      onToast('已清空记录');
+    } catch (e) {
+      const msg = errorMessage(e);
+      setErr(msg);
+      onToast(msg);
+    }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div className="segmented" style={{ width: '100%' }}>
@@ -241,7 +285,14 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                 <span>允许外部 AI 工具连接 Shell</span>
                 {status.running && <span className="pill-badge safe mono">:{status.port}</span>}
                 {status.enabled && !status.running && (
-                  <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void saveConfig(status, 'MCP 服务已开启')}>重新启动</button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => void saveConfig(toAgentConfig(status), 'MCP 服务已开启')}
+                  >
+                    重新启动
+                  </button>
                 )}
               </div>
               <button
@@ -253,13 +304,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                 className="apple-switch accent"
                 onClick={() =>
                   void saveConfig(
-                    {
-                      enabled: !status.enabled,
-                      port: Number(portInput) || 17822,
-                      execMode: status.execMode || 'silent',
-                      policy: status.policy,
-                      redaction: status.redaction,
-                    },
+                    toAgentConfig(status, { enabled: !status.enabled, port: effectivePort }),
                     !status.enabled ? 'MCP 服务已开启' : 'MCP 服务已关闭',
                   )
                 }
@@ -288,13 +333,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                     className={(status.execMode || 'silent') === m.id ? 'active' : ''}
                     onClick={() =>
                       void saveConfig(
-                        {
-                          enabled: status.enabled,
-                          port: Number(portInput) || status.port || 17822,
-                          execMode: m.id,
-                          policy: status.policy,
-                          redaction: status.redaction,
-                        },
+                        toAgentConfig(status, { port: effectivePort, execMode: m.id }),
                         m.id === 'visible' ? '已切换为前台终端可视执行' : '已切换为后台静默执行',
                       )
                     }
@@ -334,7 +373,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                     }
                     setPortHint('');
                     if (p !== status.port) {
-                      void saveConfig({ ...status, port: p }, `端口已更新为 ${p}`);
+                      void saveConfig(toAgentConfig(status, { port: p }), `端口已更新为 ${p}`);
                     }
                   }}
                 />
@@ -457,7 +496,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                   className={status.policy.mode === m.id ? 'active' : ''}
                   onClick={() =>
                     void saveConfig(
-                      { ...status, policy: { ...status.policy, mode: m.id } },
+                      toAgentConfig(status, { policy: { ...status.policy, mode: m.id } }),
                       `已切换为${m.label}`,
                     )
                   }
@@ -474,11 +513,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                 color: status.policy.mode === 'full_auto' ? 'var(--orange)' : 'var(--ink-tertiary)',
               }}
             >
-              {status.policy.mode === 'readonly' && '仅允许只读排查命令与文件读取，拒绝所有修改操作'}
-              {status.policy.mode === 'smart' && '只读命令自动放行，修改与高危操作先弹窗确认'}
-              {status.policy.mode === 'ask_all' && '所有命令执行与文件写入均需人工逐次确认'}
-              {status.policy.mode === 'trusted' && '常规运维自动放行，仅高危破坏性命令需人工确认'}
-              {status.policy.mode === 'full_auto' && '最高权限：无需任何人工确认，全部命令与文件操作全权交给外部 Agent 执行'}
+              {POLICY_MODE_HINTS[status.policy.mode]}
             </div>
           </div>
 
@@ -491,29 +526,21 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
             ].map((item) => {
               const subDisabled = item.key !== 'enabled' && !status.redaction.enabled;
               return (
-                <div
+                <PrefSwitchRow
                   key={item.key}
-                  className="pref-row"
-                  style={subDisabled ? { opacity: 0.48 } : undefined}
-                >
-                  <span className="pref-row-label">{item.title}</span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={status.redaction[item.key]}
-                    disabled={busy || subDisabled}
-                    className="apple-switch accent"
-                    onClick={() =>
-                      void saveConfig(
-                        {
-                          ...status,
-                          redaction: { ...status.redaction, [item.key]: !status.redaction[item.key] },
-                        },
-                        '脱敏设置已保存',
-                      )
-                    }
-                  />
-                </div>
+                  label={item.title}
+                  checked={status.redaction[item.key]}
+                  disabled={busy || subDisabled}
+                  rowStyle={subDisabled ? { opacity: 0.48 } : undefined}
+                  onToggle={() =>
+                    void saveConfig(
+                      toAgentConfig(status, {
+                        redaction: { ...status.redaction, [item.key]: !status.redaction[item.key] },
+                      }),
+                      '脱敏设置已保存',
+                    )
+                  }
+                />
               );
             })}
           </div>
@@ -592,8 +619,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                   disabled={busy}
                   onClick={() =>
                     void saveConfig(
-                      {
-                        ...status,
+                      toAgentConfig(status, {
                         policy: {
                           ...status.policy,
                           allowPatterns: splitLines(allowText),
@@ -605,7 +631,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
                           customPatterns: splitLines(customRegexText),
                           allowlist: splitLines(allowRegexText),
                         },
-                      },
+                      }),
                       '高级规则已保存',
                     )
                   }
@@ -687,11 +713,7 @@ export const AgentSecurityTab: React.FC<AgentSecurityTabProps> = ({ onStatusChan
               <button
                 type="button"
                 className="btn btn-sm btn-danger btn-key-action"
-                onClick={async () => {
-                  await getApi().ClearAuditLogs();
-                  setLogs([]);
-                  onToast('已清空记录');
-                }}
+                onClick={() => void handleClearAuditLogs()}
               >
                 清空
               </button>

@@ -74,7 +74,12 @@ function lucideDirectImport(): Plugin {
 
 function resolveManualChunk(id: string): string | undefined {
   const normalized = id.replace(/\\/g, '/');
-  if (normalized.endsWith('/src/lib/editorLang.ts')) return 'codemirror';
+  if (
+    normalized.endsWith('/src/lib/editorLang.ts') ||
+    normalized.endsWith('/src/lib/codemirrorRuntime.ts')
+  ) {
+    return 'codemirror';
+  }
   if (!normalized.includes('/node_modules/')) return undefined;
   if (normalized.includes('/@xterm/addon-webgl/')) return 'xterm-webgl';
   if (normalized.includes('/@xterm/')) return 'xterm';
@@ -89,25 +94,9 @@ function resolveManualChunk(id: string): string | undefined {
     return 'codemirror';
   }
   if (
-    normalized.includes('/@radix-ui/react-select/') ||
-    normalized.includes('/@radix-ui/react-collection/') ||
-    normalized.includes('/@radix-ui/react-focus-guards/') ||
-    normalized.includes('/react-remove-scroll') ||
-    normalized.includes('/use-callback-ref/') ||
-    normalized.includes('/use-sidecar/') ||
-    normalized.includes('/aria-hidden/') ||
-    normalized.includes('/detect-node-es/') ||
-    normalized.includes('/get-nonce/') ||
-    normalized.includes('/tslib/')
-  ) {
-    return 'radix-select';
-  }
-  if (
     normalized.includes('/react/') ||
     normalized.includes('/react-dom/') ||
     normalized.includes('/scheduler/') ||
-    normalized.includes('/@radix-ui/') ||
-    normalized.includes('/@floating-ui/') ||
     normalized.includes('/lucide-react/')
   ) {
     return 'vendor';
@@ -118,11 +107,16 @@ function resolveManualChunk(id: string): string | undefined {
 export default defineConfig({
   plugins: [react(), lucideDirectImport()],
   base: './',
+  esbuild: {
+    legalComments: 'none',
+    drop: ['debugger'],
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
-    target: 'es2022',
+    target: 'chrome110',
+    cssTarget: 'chrome110',
     rollupOptions: {
       output: {
         manualChunks: resolveManualChunk,

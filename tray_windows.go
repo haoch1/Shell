@@ -56,37 +56,34 @@ var (
 	procRegisterWindowMessageW   = modUser32.NewProc("RegisterWindowMessageW")
 	procShellNotifyIconW         = modShell32.NewProc("Shell_NotifyIconW")
 	procGetModuleHandleW         = modKernel32.NewProc("GetModuleHandleW")
-	procGetCurrentThreadId       = modKernel32.NewProc("GetCurrentThreadId")
 )
 
 const (
 	swShow        = 5
 	swRestore     = 9
 	gwOwner       = 4
-	gwlStyle      = ^uintptr(15) // -16
-	gwlExStyle    = ^uintptr(19) // -20
+	gwlStyle      = ^uintptr(15)
+	gwlExStyle    = ^uintptr(19)
 	wsChild       = 0x40000000
 	wsExToolWin   = 0x00000080
 	wsExTopMost   = 0x00000008
-	hwndTopMost   = ^uintptr(0) // HWND_TOPMOST (-1)
-	hwndNoTopMost = ^uintptr(1) // HWND_NOTOPMOST (-2)
+	hwndTopMost   = ^uintptr(0)
+	hwndNoTopMost = ^uintptr(1)
 	swpNoSize     = 0x0001
 	swpNoMove     = 0x0002
 	swpShowWindow = 0x0040
-	asfwAny       = ^uintptr(0) // ASFW_ANY (0xFFFFFFFF)
-)
+	asfwAny       = ^uintptr(0)
 
-const (
-	wmNull           = 0x0000
-	wmDestroy        = 0x0002
-	wmClose          = 0x0010
-	wmContextMenu    = 0x007B
-	wmSetIcon        = 0x0080
-	wmLButtonUp      = 0x0202
-	wmLButtonDblClk  = 0x0203
-	wmRButtonUp      = 0x0205
-	wmApp            = 0x8000
-	wmTrayIcon       = wmApp + 1
+	wmNull          = 0x0000
+	wmDestroy       = 0x0002
+	wmClose         = 0x0010
+	wmContextMenu   = 0x007B
+	wmSetIcon       = 0x0080
+	wmLButtonUp     = 0x0202
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
+	wmApp           = 0x8000
+	wmTrayIcon      = wmApp + 1
 
 	iconSmall = 0
 	iconBig   = 1
@@ -122,32 +119,22 @@ const (
 )
 
 type wndClassExW struct {
-	cbSize        uint32
-	style         uint32
-	lpfnWndProc   uintptr
-	cbClsExtra    int32
-	cbWndExtra    int32
-	hInstance     uintptr
-	hIcon         uintptr
-	hCursor       uintptr
-	hbrBackground uintptr
-	lpszMenuName  *uint16
-	lpszClassName *uint16
-	hIconSm       uintptr
+	cbSize, style                       uint32
+	lpfnWndProc                         uintptr
+	cbClsExtra, cbWndExtra              int32
+	hInstance, hIcon, hCursor, hbrBrush uintptr
+	lpszMenuName, lpszClassName         *uint16
+	hIconSm                             uintptr
 }
 
-type winPoint struct {
-	X int32
-	Y int32
-}
+type winPoint struct{ X, Y int32 }
 
 type winMsg struct {
-	HWnd    uintptr
-	Message uint32
-	WParam  uintptr
-	LParam  uintptr
-	Time    uint32
-	Pt      winPoint
+	HWnd           uintptr
+	Message        uint32
+	WParam, LParam uintptr
+	Time           uint32
+	Pt             winPoint
 }
 
 // notifyIconDataW matches the exact Win64 NOTIFYICONDATAW (V4) layout (976 bytes on amd64).
@@ -213,21 +200,15 @@ var (
 )
 
 func getTrayWndProcCallback() uintptr {
-	trayWndProcOnce.Do(func() {
-		trayWndProcPtr = syscall.NewCallback(trayWndProc)
-	})
+	trayWndProcOnce.Do(func() { trayWndProcPtr = syscall.NewCallback(trayWndProc) })
 	return trayWndProcPtr
 }
 
 func startSystemTray(app *App) *systemTray {
-	t := &systemTray{
-		app:  app,
-		done: make(chan struct{}),
-	}
+	t := &systemTray{app: app, done: make(chan struct{})}
 	activeTrayMu.Lock()
 	activeTray = t
 	activeTrayMu.Unlock()
-
 	go t.runLoop()
 	return t
 }
@@ -254,39 +235,27 @@ func (t *systemTray) Stop() {
 }
 
 func (t *systemTray) runLoop() {
-	// Win32 message loops require thread affinity.
 	defer close(t.done)
 	goruntime.LockOSThread()
 	defer goruntime.UnlockOSThread()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-
 	tbName, _ := windows.UTF16PtrFromString("TaskbarCreated")
 	msgID, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbName)))
 	t.taskbarMsg = uint32(msgID)
 
 	className, _ := windows.UTF16PtrFromString("ShellNativeTrayWindow")
-
 	wc := wndClassExW{
-		cbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
-		lpfnWndProc:   getTrayWndProcCallback(),
-		hInstance:     hInst,
-		lpszClassName: className,
+		cbSize: uint32(unsafe.Sizeof(wndClassExW{})), lpfnWndProc: getTrayWndProcCallback(),
+		hInstance: hInst, lpszClassName: className,
 	}
-	atom, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
-	if atom == 0 {
+	if atom, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); atom == 0 {
 		return
 	}
 	defer procUnregisterClassW.Call(uintptr(unsafe.Pointer(className)), hInst)
 
 	winTitle, _ := windows.UTF16PtrFromString("ShellTray")
-	hwnd, _, _ := procCreateWindowExW.Call(
-		0,
-		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(winTitle)),
-		0, 0, 0, 0, 0,
-		0, 0, hInst, 0,
-	)
+	hwnd, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(className)), uintptr(unsafe.Pointer(winTitle)), 0, 0, 0, 0, 0, 0, 0, hInst, 0)
 	if hwnd == 0 {
 		return
 	}
@@ -305,14 +274,12 @@ func (t *systemTray) runLoop() {
 			_, _, _ = procDestroyIcon.Call(t.hIcon)
 		}
 	}()
-
 	t.addIcon("Shell")
 	defer t.deleteIcon()
 
 	var m winMsg
 	for {
-		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(ret) <= 0 {
+		if ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(ret) <= 0 {
 			break
 		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
@@ -320,60 +287,47 @@ func (t *systemTray) runLoop() {
 	}
 }
 
+func sysMetric(index, fallback uintptr) uintptr {
+	if v, _, _ := procGetSystemMetrics.Call(index); v != 0 {
+		return v
+	}
+	return fallback
+}
+
+func winBool(proc *windows.LazyProc, hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := proc.Call(hwnd)
+	return r != 0
+}
+
 func loadTrayIcon(hInst uintptr) (uintptr, bool) {
-	cx, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
-	cy, _, _ := procGetSystemMetrics.Call(smCySmIcon)
-	if cx == 0 {
-		cx = 16
-	}
-	if cy == 0 {
-		cy = 16
-	}
-	// Resource ID 1 is embedded by cmd/genrsrc (Shell.ico).
-	h, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, cx, cy, lrDefaultColor)
-	if h != 0 {
+	if h, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, sysMetric(smCxSmIcon, 16), sysMetric(smCySmIcon, 16), lrDefaultColor); h != 0 {
 		return h, true
 	}
 	fallback, _, _ := procLoadIconW.Call(0, idiApplication)
 	return fallback, false
 }
 
-// applyMainWindowIcons assigns native DPI-matched small (16px/24px) and big (32px/48px)
-// icons via WM_SETICON so taskbar thumbnail preview headers and Alt+Tab render crisp icons.
 func applyMainWindowIcons(hwnd uintptr) {
-	if hwnd == 0 || !isWindowValid(hwnd) {
+	if !isWindowValid(hwnd) {
 		return
 	}
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	if hInst == 0 {
 		return
 	}
-	smX, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
-	smY, _, _ := procGetSystemMetrics.Call(smCySmIcon)
-	if smX == 0 {
-		smX = 16
-	}
-	if smY == 0 {
-		smY = 16
-	}
-	bigX, _, _ := procGetSystemMetrics.Call(smCxIcon)
-	bigY, _, _ := procGetSystemMetrics.Call(smCyIcon)
-	if bigX == 0 {
-		bigX = 32
-	}
-	if bigY == 0 {
-		bigY = 32
-	}
-	if hSm, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, smX, smY, lrDefaultColor|lrShared); hSm != 0 {
+	if hSm, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, sysMetric(smCxSmIcon, 16), sysMetric(smCySmIcon, 16), lrDefaultColor|lrShared); hSm != 0 {
 		_, _, _ = procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, hSm)
 	}
-	if hBig, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, bigX, bigY, lrDefaultColor|lrShared); hBig != 0 {
+	if hBig, _, _ := procLoadImageW.Call(hInst, 1, imageIcon, sysMetric(smCxIcon, 32), sysMetric(smCyIcon, 32), lrDefaultColor|lrShared); hBig != 0 {
 		_, _, _ = procSendMessageW.Call(hwnd, wmSetIcon, iconBig, hBig)
 	}
 }
 
 func ensureMainWindowIcons(excludeHWND uintptr) {
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		if hwnd := findOwnMainWindow(excludeHWND, "Shell"); hwnd != 0 {
 			applyMainWindowIcons(hwnd)
 			return
@@ -382,37 +336,28 @@ func ensureMainWindowIcons(excludeHWND uintptr) {
 	}
 }
 
-func (t *systemTray) addIcon(tip string) {
-	var nid notifyIconDataW
-	nid.cbSize = uint32(unsafe.Sizeof(nid))
-	nid.hWnd = t.hwnd
-	nid.uID = 1
-	nid.uFlags = nifMessage | nifIcon | nifTip
-	nid.uCallbackMessage = wmTrayIcon
-	nid.hIcon = t.hIcon
-	copyUTF16(nid.szTip[:], tip)
-	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-}
-
-func (t *systemTray) deleteIcon() {
+func (t *systemTray) notifyIcon(action uintptr, tip string) {
 	if t.hwnd == 0 {
 		return
 	}
-	var nid notifyIconDataW
-	nid.cbSize = uint32(unsafe.Sizeof(nid))
-	nid.hWnd = t.hwnd
-	nid.uID = 1
-	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	nid := notifyIconDataW{cbSize: uint32(unsafe.Sizeof(notifyIconDataW{})), hWnd: t.hwnd, uID: 1}
+	if action == nimAdd {
+		nid.uFlags, nid.uCallbackMessage, nid.hIcon = nifMessage|nifIcon|nifTip, wmTrayIcon, t.hIcon
+		copyUTF16(nid.szTip[:], tip)
+	}
+	_, _, _ = procShellNotifyIconW.Call(action, uintptr(unsafe.Pointer(&nid)))
 }
+
+func (t *systemTray) addIcon(tip string) { t.notifyIcon(nimAdd, tip) }
+func (t *systemTray) deleteIcon()        { t.notifyIcon(nimDelete, "") }
 
 func copyUTF16(dst []uint16, s string) {
 	u, err := windows.UTF16FromString(s)
 	if err != nil || len(dst) == 0 {
 		return
 	}
-	n := len(u)
-	if n > len(dst) {
-		n = len(dst)
+	n := min(len(u), len(dst))
+	if n == len(dst) && len(u) > len(dst) {
 		u[n-1] = 0
 	}
 	copy(dst[:n], u[:n])
@@ -427,15 +372,11 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		t.addIcon("Shell")
 		return 0
 	}
-
 	switch msg {
 	case wmTrayIcon:
-		ev := uint32(lParam & 0xFFFF)
-		switch ev {
+		switch uint32(lParam & 0xFFFF) {
 		case wmLButtonUp, wmLButtonDblClk:
 			if t != nil && t.shouldTriggerRestore() {
-				// Grant foreground activation rights synchronously while Windows is
-				// still dispatching the tray click input event.
 				_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
 				go t.app.showMainWindow()
 			}
@@ -456,13 +397,9 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
-func appendMenuText(hMenu uintptr, flags uintptr, id uintptr, text string) {
+func appendMenuText(hMenu, flags, id uintptr, text string) {
 	ptr, _ := windows.UTF16PtrFromString(text)
 	_, _, _ = procAppendMenuW.Call(hMenu, flags, id, uintptr(unsafe.Pointer(ptr)))
-}
-
-func appendMenuSep(hMenu uintptr) {
-	_, _, _ = procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 }
 
 func (t *systemTray) showContextMenu() {
@@ -477,23 +414,14 @@ func (t *systemTray) showContextMenu() {
 		discFlags |= mfGrayed | mfDisabled
 	}
 	appendMenuText(hMenu, discFlags, trayCmdDisconnectAll, "断开全部会话")
-	appendMenuSep(hMenu)
+	_, _, _ = procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	appendMenuText(hMenu, mfString, trayCmdQuit, "退出 Shell")
 
 	var pt winPoint
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	_, _, _ = procSetForegroundWindow.Call(t.hwnd)
-
-	cmd, _, _ := procTrackPopupMenuEx.Call(
-		hMenu,
-		tpmLeftAlign|tpmBottomAlign|tpmRightButton|tpmReturnCmd,
-		uintptr(pt.X),
-		uintptr(pt.Y),
-		t.hwnd,
-		0,
-	)
+	cmd, _, _ := procTrackPopupMenuEx.Call(hMenu, tpmLeftAlign|tpmBottomAlign|tpmRightButton|tpmReturnCmd, uintptr(pt.X), uintptr(pt.Y), t.hwnd, 0)
 	_, _, _ = procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
-
 	if cmd != 0 {
 		go t.handleCommand(int(cmd))
 	}
@@ -508,29 +436,9 @@ func (t *systemTray) handleCommand(cmd int) {
 	}
 }
 
-func isWindowValid(hwnd uintptr) bool {
-	if hwnd == 0 {
-		return false
-	}
-	r, _, _ := procIsWindow.Call(hwnd)
-	return r != 0
-}
-
-func isWindowVisible(hwnd uintptr) bool {
-	if hwnd == 0 {
-		return false
-	}
-	r, _, _ := procIsWindowVisible.Call(hwnd)
-	return r != 0
-}
-
-func isWindowIconic(hwnd uintptr) bool {
-	if hwnd == 0 {
-		return false
-	}
-	r, _, _ := procIsIconic.Call(hwnd)
-	return r != 0
-}
+func isWindowValid(hwnd uintptr) bool   { return winBool(procIsWindow, hwnd) }
+func isWindowVisible(hwnd uintptr) bool { return winBool(procIsWindowVisible, hwnd) }
+func isWindowIconic(hwnd uintptr) bool  { return winBool(procIsIconic, hwnd) }
 
 func windowText(hwnd uintptr) string {
 	var buf [128]uint16
@@ -546,17 +454,16 @@ var (
 	enumMainWinCB   uintptr
 	enumMainWinMu   sync.Mutex
 	enumMainWinReq  struct {
-		selfPID        uint32
-		excludeHWND    uintptr
-		preferredTitle string
-		exactMatch     uintptr
-		fallbackMatch  uintptr
+		selfPID                   uint32
+		excludeHWND               uintptr
+		preferredTitle            string
+		exactMatch, fallbackMatch uintptr
 	}
 )
 
 func getEnumMainWinCallback() uintptr {
 	enumMainWinOnce.Do(func() {
-		enumMainWinCB = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		enumMainWinCB = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
 			if hwnd == 0 || hwnd == enumMainWinReq.excludeHWND {
 				return 1
 			}
@@ -565,16 +472,13 @@ func getEnumMainWinCallback() uintptr {
 			if pid != enumMainWinReq.selfPID {
 				return 1
 			}
-			owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
-			if owner != 0 {
+			if owner, _, _ := procGetWindow.Call(hwnd, gwOwner); owner != 0 {
 				return 1
 			}
-			style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle)
-			if style&wsChild != 0 {
+			if style, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlStyle); style&wsChild != 0 {
 				return 1
 			}
-			exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
-			if exStyle&wsExToolWin != 0 {
+			if exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle); exStyle&wsExToolWin != 0 {
 				return 1
 			}
 			title := windowText(hwnd)
@@ -591,19 +495,14 @@ func getEnumMainWinCallback() uintptr {
 	return enumMainWinCB
 }
 
-// findOwnMainWindow locates this process's top-level main application window by PID,
-// excluding the hidden tray helper window and any owned/tool/child windows.
 func findOwnMainWindow(excludeHWND uintptr, preferredTitle string) uintptr {
 	cb := getEnumMainWinCallback()
 	enumMainWinMu.Lock()
 	defer enumMainWinMu.Unlock()
-
 	enumMainWinReq.selfPID = uint32(os.Getpid())
 	enumMainWinReq.excludeHWND = excludeHWND
 	enumMainWinReq.preferredTitle = preferredTitle
-	enumMainWinReq.exactMatch = 0
-	enumMainWinReq.fallbackMatch = 0
-
+	enumMainWinReq.exactMatch, enumMainWinReq.fallbackMatch = 0, 0
 	_, _, _ = procEnumWindows.Call(cb, 0)
 	exact, fallback := enumMainWinReq.exactMatch, enumMainWinReq.fallbackMatch
 	enumMainWinReq.preferredTitle = ""
@@ -613,8 +512,6 @@ func findOwnMainWindow(excludeHWND uintptr, preferredTitle string) uintptr {
 	return fallback
 }
 
-// raiseWindowToFront reliably shows, raises Z-order, and activates hwnd on Windows 10/11
-// even when another process owns the foreground lock or the Win11 tray overflow flyout is closing.
 func raiseWindowToFront(hwnd uintptr) bool {
 	if !isWindowValid(hwnd) {
 		return false
@@ -624,17 +521,15 @@ func raiseWindowToFront(hwnd uintptr) bool {
 	} else if !isWindowVisible(hwnd) {
 		_, _, _ = procShowWindow.Call(hwnd, swShow)
 	}
-
 	_, _, _ = procAllowSetForegroundWindow.Call(asfwAny)
 
 	fg, _, _ := procGetForegroundWindow.Call()
-	curTid, _, _ := procGetCurrentThreadId.Call()
+	curTid := uintptr(windows.GetCurrentThreadId())
 	var fgTid uintptr
 	if fg != 0 {
 		fgTid, _, _ = procGetWindowThreadProcessId.Call(fg, 0)
 	}
 	targetTid, _, _ := procGetWindowThreadProcessId.Call(hwnd, 0)
-
 	if fgTid != 0 && fgTid != curTid {
 		if r, _, _ := procAttachThreadInput.Call(curTid, fgTid, 1); r != 0 {
 			defer procAttachThreadInput.Call(curTid, fgTid, 0)
@@ -645,19 +540,13 @@ func raiseWindowToFront(hwnd uintptr) bool {
 			defer procAttachThreadInput.Call(curTid, targetTid, 0)
 		}
 	}
-
-	// Briefly promote to TOPMOST and immediately restore to NOTOPMOST to force Z-order
-	// above any normal foreground window without leaving Shell permanently always-on-top.
-	exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle)
-	wasTopMost := exStyle&wsExTopMost != 0
-	if !wasTopMost {
+	if exStyle, _, _ := procGetWindowLongPtrW.Call(hwnd, gwlExStyle); exStyle&wsExTopMost == 0 {
 		_, _, _ = procSetWindowPos.Call(hwnd, hwndTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
 		_, _, _ = procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
 	}
 	_, _, _ = procBringWindowToTop.Call(hwnd)
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	_, _, _ = procSetActiveWindow.Call(hwnd)
-
 	afterFg, _, _ := procGetForegroundWindow.Call()
 	return afterFg == hwnd
 }
@@ -672,25 +561,18 @@ func focusShellWindow(excludeHWND uintptr) {
 	if hwnd == 0 {
 		return
 	}
-
-	// Fast path when the main window is already visible, unminimized, and foreground.
 	if isWindowVisible(hwnd) && !isWindowIconic(hwnd) {
 		if fg, _, _ := procGetForegroundWindow.Call(); fg == hwnd {
 			return
 		}
 	} else {
-		// Wait briefly for Wails's async runtime.WindowShow Invoke callback to apply
-		// first-show state (e.g. StartHidden + WindowStartState) before elevating Z-order.
 		deadline := time.Now().Add(180 * time.Millisecond)
 		for !isWindowVisible(hwnd) && time.Now().Before(deadline) {
 			time.Sleep(15 * time.Millisecond)
 		}
 	}
-
 	raiseWindowToFront(hwnd)
 
-	// Guard asynchronously against Windows 11 tray overflow (^) flyout dismissing ~30-100ms
-	// after a tray click without blocking callers such as MCP approval dialogs.
 	if focusRetryActive.CompareAndSwap(false, true) {
 		go func(target uintptr) {
 			defer focusRetryActive.Store(false)

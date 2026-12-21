@@ -1,6 +1,5 @@
-// Package agentbridge exposes Shell to external AI Agents (Antigravity, Claude Code, Cursor, Codex, etc.)
-// over Model Context Protocol (MCP Streamable HTTP JSON-RPC 2.0) and a localhost REST API,
-// protected by loopback-only binding, Origin validation, DPAPI Bearer tokens, command policy, redaction, and audit logs.
+// Package agentbridge exposes Shell to external AI Agents over MCP Streamable HTTP JSON-RPC 2.0
+// and a localhost REST API, protected by loopback binding, Origin validation, and Bearer tokens.
 package agentbridge
 
 import (
@@ -18,14 +17,12 @@ import (
 	"time"
 )
 
-// ToolSpec defines one MCP / Agent callable tool.
 type ToolSpec struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-// ToolCallOutcome carries the result returned by Shell's unified guarded tool dispatcher.
 type ToolCallOutcome struct {
 	Text          string `json:"text"`
 	IsError       bool   `json:"isError"`
@@ -34,15 +31,13 @@ type ToolCallOutcome struct {
 	RedactedCount int    `json:"redactedCount,omitempty"`
 }
 
-// Handler bridges MCP / REST calls into the running Shell App instance.
 type Handler interface {
 	ListTools() []ToolSpec
 	CallTool(ctx context.Context, source, clientName, toolName string, args map[string]any) ToolCallOutcome
 }
 
-// Server serves MCP Streamable HTTP (/mcp) and REST (/api/v1/*) strictly on 127.0.0.1.
 type Server struct {
-	lifecycle sync.Mutex // Serialize listener changes independently of request authentication.
+	lifecycle sync.Mutex
 	mu        sync.Mutex
 	srv       *http.Server
 	listeners []net.Listener
@@ -53,16 +48,12 @@ type Server struct {
 	version   string
 }
 
-func New(handler Handler, version string) *Server {
-	return &Server{handler: handler, version: version}
-}
+func New(handler Handler, version string) *Server { return &Server{handler: handler, version: version} }
 
 func (s *Server) Start(port int, token string) (int, string, error) {
 	return s.StartWithConfig(port, token, nil)
 }
 
-// StartWithConfig reserves a changed port before committing the desktop configuration.
-// A bind or configuration error leaves the existing listener and token in service.
 func (s *Server) StartWithConfig(port int, token string, saveConfig func() error) (int, string, error) {
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
@@ -82,6 +73,7 @@ func (s *Server) StartWithConfig(port int, token string, saveConfig func() error
 		return port, pipeID, nil
 	}
 	s.mu.Unlock()
+
 	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return 0, "", fmt.Errorf("无法在 127.0.0.1:%d 启动本地 MCP 服务：%w", port, err)
@@ -99,11 +91,8 @@ func (s *Server) StartWithConfig(port int, token string, saveConfig func() error
 	mux.HandleFunc("/api/v1/tools", s.handleRESTTools)
 	mux.HandleFunc("/api/v1/call", s.handleRESTCall)
 
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	pipe, pipeID, _ := listenDesktopPipe() // TCP remains available if local IPC is unavailable.
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	pipe, pipeID, _ := listenDesktopPipe()
 	listeners := []net.Listener{ln}
 	if pipe != nil {
 		listeners = append(listeners, pipe)
@@ -124,8 +113,7 @@ func (s *Server) SetToken(token string) {
 		s.token.Store(nil)
 		return
 	}
-	t := token
-	s.token.Store(&t)
+	s.token.Store(&token)
 }
 
 func (s *Server) Running() (bool, int) {
@@ -142,8 +130,7 @@ func (s *Server) Stop() {
 
 func (s *Server) stop() {
 	s.mu.Lock()
-	srv := s.srv
-	listeners := s.listeners
+	srv, listeners := s.srv, s.listeners
 	s.srv, s.listeners, s.port, s.pipeID = nil, nil, 0, ""
 	s.mu.Unlock()
 	s.SetToken("")
@@ -152,7 +139,7 @@ func (s *Server) stop() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
+	if srv.Shutdown(ctx) != nil {
 		_ = srv.Close()
 	}
 	for _, ln := range listeners {
@@ -160,18 +147,16 @@ func (s *Server) stop() {
 	}
 }
 
-// validateSecurity enforces MCP spec Origin validation (DNS rebinding protection) and Bearer token authentication.
 func (s *Server) validateSecurity(w http.ResponseWriter, r *http.Request) bool {
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
 		u, err := url.Parse(origin)
-		validOrigin := err == nil &&
-			(u.Scheme == "http" || u.Scheme == "https") &&
+		valid := err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
 			u.User == nil && u.Opaque == "" && u.Path == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 		host := ""
-		if validOrigin {
+		if valid {
 			host = strings.ToLower(u.Hostname())
 		}
-		if !validOrigin || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
+		if !valid || (host != "localhost" && host != "127.0.0.1" && host != "::1") {
 			http.Error(w, "Forbidden Origin", http.StatusForbidden)
 			return false
 		}
@@ -181,13 +166,11 @@ func (s *Server) validateSecurity(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "Bridge token unavailable", http.StatusServiceUnavailable)
 		return false
 	}
-	expected := *expectedPtr
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	provided := ""
+	auth, provided := strings.TrimSpace(r.Header.Get("Authorization")), ""
 	if len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
 		provided = strings.TrimSpace(auth[7:])
 	}
-	if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+	if len(provided) != len(*expectedPtr) || subtle.ConstantTimeCompare([]byte(provided), []byte(*expectedPtr)) != 1 {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="Shell MCP"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return false
@@ -239,21 +222,17 @@ type mcpInitResult struct {
 type mcpCapabilities struct {
 	Tools mcpToolsCap `json:"tools"`
 }
-
 type mcpToolsCap struct {
 	ListChanged bool `json:"listChanged"`
 }
-
 type mcpServerInfo struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 }
-
 type mcpTextContent struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
 }
-
 type mcpCallResult struct {
 	Content [1]mcpTextContent `json:"content"`
 	IsError bool              `json:"isError"`
@@ -267,17 +246,21 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v = strings.TrimSpace(v); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if !s.validateSecurity(w, r) {
 		return
 	}
 	_, port := s.Running()
-	writeJSON(w, http.StatusOK, healthResponse{
-		OK:       true,
-		Service:  "shell-mcp-bridge",
-		Protocol: "2025-03-26",
-		Port:     port,
-	})
+	writeJSON(w, http.StatusOK, healthResponse{OK: true, Service: "shell-mcp-bridge", Protocol: "2025-03-26", Port: port})
 }
 
 func (s *Server) handleRESTTools(w http.ResponseWriter, r *http.Request) {
@@ -304,13 +287,7 @@ func (s *Server) handleRESTCall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid tool call payload"})
 		return
 	}
-	client := strings.TrimSpace(body.ClientName)
-	if client == "" {
-		client = strings.TrimSpace(r.Header.Get("X-Client-Name"))
-	}
-	if client == "" {
-		client = "HTTP Agent"
-	}
+	client := firstNonEmpty(body.ClientName, r.Header.Get("X-Client-Name"), "HTTP Agent")
 	out := s.handler.CallTool(r.Context(), "http", client, body.Name, body.Arguments)
 	status := http.StatusOK
 	if out.IsError {
@@ -323,49 +300,35 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	if !s.validateSecurity(w, r) {
 		return
 	}
-	if r.Method == http.MethodGet {
-		// Streamable HTTP optional GET probe -> cleanly indicate stateless POST JSON-RPC support.
+	switch r.Method {
+	case http.MethodGet:
 		w.Header().Set("Allow", "POST, DELETE")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
-	}
-	if r.Method == http.MethodDelete {
+	case http.MethodDelete:
 		w.WriteHeader(http.StatusNoContent)
 		return
-	}
-	if r.Method != http.MethodPost {
+	case http.MethodPost:
+	default:
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
-
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32700, Message: "failed to read body"}})
 		return
 	}
-
 	var req rpcRequest
 	if err := json.Unmarshal(raw, &req); err != nil || req.JSONRPC != "2.0" || req.Method == "" {
 		writeJSON(w, http.StatusBadRequest, rpcResponse{JSONRPC: "2.0", Error: &rpcError{Code: -32600, Message: "invalid JSON-RPC 2.0 request"}})
 		return
 	}
-
-	// JSON-RPC Notification (no ID -> 202 Accepted per MCP Streamable HTTP spec)
 	if req.ID == nil {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-
-	clientName := strings.TrimSpace(r.Header.Get("X-MCP-Client"))
-	if clientName == "" {
-		clientName = strings.TrimSpace(r.Header.Get("User-Agent"))
-	}
-	if clientName == "" {
-		clientName = "MCP Agent"
-	}
-
-	resp := s.dispatchMCP(r.Context(), req, clientName)
-	writeJSON(w, http.StatusOK, resp)
+	clientName := firstNonEmpty(r.Header.Get("X-MCP-Client"), r.Header.Get("User-Agent"), "MCP Agent")
+	writeJSON(w, http.StatusOK, s.dispatchMCP(r.Context(), req, clientName))
 }
 
 func (s *Server) dispatchMCP(ctx context.Context, req rpcRequest, clientName string) rpcResponse {
@@ -373,9 +336,6 @@ func (s *Server) dispatchMCP(ctx context.Context, req rpcRequest, clientName str
 	case "initialize":
 		var initParams struct {
 			ProtocolVersion string `json:"protocolVersion"`
-			ClientInfo      struct {
-				Name string `json:"name"`
-			} `json:"clientInfo"`
 		}
 		_ = json.Unmarshal(req.Params, &initParams)
 		proto := "2025-03-26"
@@ -383,26 +343,18 @@ func (s *Server) dispatchMCP(ctx context.Context, req rpcRequest, clientName str
 			proto = "2024-11-05"
 		}
 		return rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
+			JSONRPC: "2.0", ID: req.ID,
 			Result: mcpInitResult{
 				ProtocolVersion: proto,
-				Capabilities:    mcpCapabilities{Tools: mcpToolsCap{ListChanged: false}},
+				Capabilities:    mcpCapabilities{Tools: mcpToolsCap{}},
 				ServerInfo:      mcpServerInfo{Name: "Shell SSH Client", Version: s.version},
 				Instructions:    "Shell SSH Client MCP Bridge. You can pass `host` (saved host name, IP, or ID) directly to shell_exec, shell_sftp_*, or shell_server_stats for automatic zero-friction connection & persistent-channel execution. Outputs are automatically redacted for secrets/PII.",
 			},
 		}
-
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: emptyObjectResult}
-
 	case "tools/list":
-		return rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result:  toolsListResponse{Tools: s.handler.ListTools()},
-		}
-
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: toolsListResponse{Tools: s.handler.ListTools()}}
 	case "tools/call":
 		var p struct {
 			Name      string         `json:"name"`
@@ -413,19 +365,10 @@ func (s *Server) dispatchMCP(ctx context.Context, req rpcRequest, clientName str
 		}
 		out := s.handler.CallTool(ctx, "mcp", clientName, p.Name, p.Arguments)
 		return rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: mcpCallResult{
-				Content: [1]mcpTextContent{{Type: "text", Text: out.Text}},
-				IsError: out.IsError,
-			},
+			JSONRPC: "2.0", ID: req.ID,
+			Result: mcpCallResult{Content: [1]mcpTextContent{{Type: "text", Text: out.Text}}, IsError: out.IsError},
 		}
-
 	default:
-		return rpcResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Error:   &rpcError{Code: -32601, Message: "method not found: " + req.Method},
-		}
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32601, Message: "method not found: " + req.Method}}
 	}
 }

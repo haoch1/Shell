@@ -23,7 +23,7 @@ if ($LASTEXITCODE) { throw 'Windows resource generation failed.' }
 $tags = 'desktop,production,wv2runtime.download'
 $ldflags = "-s -w -H=windowsgui -X main.appVersion=$Version"
 $app = Join-Path $package 'Shell.exe'
-go build -trimpath -tags $tags -ldflags $ldflags -o $app .
+go build -trimpath -buildvcs=false -tags $tags -ldflags $ldflags -o $app .
 if ($LASTEXITCODE) { throw 'Go build failed.' }
 $timer.Stop()
 

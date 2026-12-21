@@ -33,8 +33,6 @@ type ServerStats struct {
 	CollectedAt int64   `json:"collectedAt"`
 }
 
-// telemetryDynamicBody collects live CPU/Mem/Swap/Disk/Net/Load/Uptime with a single merged awk
-// for /proc/meminfo + /proc/net/dev on Linux, and a clean Darwin/FreeBSD fallback when /proc is absent.
 const telemetryDynamicBody = `
 if [ -r /proc/uptime ] || [ -r /proc/meminfo ] || [ -r /proc/stat ]; then
   if [ -r /proc/uptime ]; then read u _ < /proc/uptime; echo "U:${u%%.*}"; fi
@@ -84,76 +82,17 @@ else
 fi
 echo "C:$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)"` + telemetryDynamicBody
 
-// telemetryFullScript runs once on the first sample (zero sleep!).
-const telemetryFullScript = `sh -c '` + telemetryFullBody + `'`
+const (
+	telemetryFullScript = `sh -c '` + telemetryFullBody + `'`
+	telemetryFastScript = `sh -c '` + telemetryDynamicBody + `'`
+)
 
-// telemetryFastScript runs on subsequent ticks: zero sleep, no hostname/uname/os-release forks.
-const telemetryFastScript = `sh -c '` + telemetryDynamicBody + `'`
-
-// execTelemetry runs a telemetry probe preferring the persistent `sh -s` worker (passing raw POSIX
-// body directly without spawning an extra `sh -c` child) and ensures a 4s poll timeout never
-// cancels shared SSH transport channel setup.
 func (s *Session) execTelemetry(parentCtx, runCtx context.Context, body, oneShotScript string, maxBytes int64) (string, error) {
-	if s.closed.Load() {
-		return "", context.Canceled
-	}
-	if !s.noPersistentExec.Load() {
-		s.waitWarmInFlight(runCtx)
-		if err := runCtx.Err(); err != nil {
-			return "", err
-		}
-		if s.closed.Load() {
-			return "", context.Canceled
-		}
-	}
-	if !s.noPersistentExec.Load() && s.execWorkerMu.TryLock() {
-		defer s.execWorkerMu.Unlock()
-		if s.execWorker == nil || s.execWorker.isClosed() {
-			setupCtx := s.sessionCtx
-			if setupCtx == nil {
-				setupCtx = parentCtx
-			}
-			w, err := startExecWorker(setupCtx, s.client)
-			if err != nil {
-				if !s.closed.Load() && setupCtx.Err() == nil {
-					s.noPersistentExec.Store(true)
-				}
-				if runCtx.Err() != nil {
-					return "", runCtx.Err()
-				}
-				res, oneErr := s.execOneShotWithSetupCtx(setupCtx, runCtx, oneShotScript, maxBytes)
-				return res.Stdout, oneErr
-			}
-			if s.closed.Load() {
-				w.close()
-				return "", context.Canceled
-			}
-			s.execWorker = w
-		}
-		res, dispatched, err := s.execWorker.run(runCtx, body, maxBytes)
-		if err == nil {
-			if res.ExitCode != 0 {
-				return res.Stdout, &ExitStatusError{Code: res.ExitCode, Stderr: res.Stderr}
-			}
-			return res.Stdout, nil
-		}
-		s.execWorker.close()
-		s.execWorker = nil
-		if !dispatched && runCtx.Err() == nil && !s.closed.Load() {
-			setupCtx := s.sessionCtx
-			if setupCtx == nil {
-				setupCtx = parentCtx
-			}
-			oneRes, oneErr := s.execOneShotWithSetupCtx(setupCtx, runCtx, oneShotScript, maxBytes)
-			return oneRes.Stdout, oneErr
-		}
-		return res.Stdout, err
-	}
 	setupCtx := s.sessionCtx
 	if setupCtx == nil {
 		setupCtx = parentCtx
 	}
-	res, err := s.execOneShotWithSetupCtx(setupCtx, runCtx, oneShotScript, maxBytes)
+	res, err := s.execWithWorker(setupCtx, runCtx, body, oneShotScript, maxBytes, context.Canceled)
 	if err == nil && res.ExitCode != 0 {
 		return res.Stdout, &ExitStatusError{Code: res.ExitCode, Stderr: res.Stderr}
 	}
@@ -166,40 +105,31 @@ func (s *Session) FetchStats(ctx context.Context) (ServerStats, error) {
 	hasStatic := s.staticHost != "" || s.staticOS != ""
 	s.statsMu.Unlock()
 
-	body := telemetryFullBody
-	script := telemetryFullScript
+	body, script := telemetryFullBody, telemetryFullScript
 	if hasStatic {
-		body = telemetryDynamicBody
-		script = telemetryFastScript
+		body, script = telemetryDynamicBody, telemetryFastScript
 	}
-
 	execCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	t0 := time.Now()
 	out, err := s.execTelemetry(ctx, execCtx, body, script, 16<<10)
-	rtt := time.Since(t0).Milliseconds()
+	rtt := max(int64(1), time.Since(t0).Milliseconds())
 	if err != nil && strings.TrimSpace(out) == "" {
 		return ServerStats{}, err
 	}
 
 	stats, snap, hasSnap := parseTelemetryWithCPU(out)
-
 	s.statsMu.Lock()
-	if stats.Hostname != "" {
-		s.staticHost = stats.Hostname
-	} else {
-		stats.Hostname = s.staticHost
+	syncStr := func(dst, cache *string) {
+		if *dst != "" {
+			*cache = *dst
+		} else {
+			*dst = *cache
+		}
 	}
-	if stats.OS != "" {
-		s.staticOS = stats.OS
-	} else {
-		stats.OS = s.staticOS
-	}
-	if stats.Kernel != "" {
-		s.staticKernel = stats.Kernel
-	} else {
-		stats.Kernel = s.staticKernel
-	}
+	syncStr(&stats.Hostname, &s.staticHost)
+	syncStr(&stats.OS, &s.staticOS)
+	syncStr(&stats.Kernel, &s.staticKernel)
 	if stats.CPUCores > 0 {
 		s.staticCores = stats.CPUCores
 	} else {
@@ -209,42 +139,33 @@ func (s *Session) FetchStats(ctx context.Context) (ServerStats, error) {
 		if s.hasPrevCPU {
 			stats.CPUPercent = calcCPUPercent(s.prevCPU, snap)
 		}
-		s.prevCPU = snap
-		s.hasPrevCPU = true
+		s.prevCPU, s.hasPrevCPU = snap, true
 	}
 	s.statsMu.Unlock()
 
-	if rtt < 1 {
-		rtt = 1
-	}
-	if s.LatencyMs() > 0 {
-		stats.LatencyMs = s.LatencyMs()
-	} else {
+	if s.LatencyMs() == 0 {
 		s.latencyMs.CompareAndSwap(0, rtt)
-		stats.LatencyMs = s.LatencyMs()
 	}
+	stats.LatencyMs = s.LatencyMs()
 	stats.CollectedAt = time.Now().Unix()
 	return stats, nil
 }
 
+func clampPercent(pct float64) float64 {
+	return math.Round(min(100, max(0, pct))*10) / 10
+}
+
 func calcCPUPercent(a, b [7]float64) float64 {
-	idle1 := a[3] + a[4]
-	idle2 := b[3] + b[4]
-	tot1 := a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6]
-	tot2 := b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6]
+	var tot1, tot2 float64
+	for i := range 7 {
+		tot1 += a[i]
+		tot2 += b[i]
+	}
 	dt := tot2 - tot1
-	di := idle2 - idle1
 	if dt <= 0 {
 		return 0
 	}
-	pct := (1 - di/dt) * 100
-	if pct < 0 {
-		pct = 0
-	}
-	if pct > 100 {
-		pct = 100
-	}
-	return math.Round(pct*10) / 10
+	return clampPercent((1 - ((b[3] + b[4]) - (a[3] + a[4]))/dt) * 100)
 }
 
 func parseTelemetryWithCPU(raw string) (ServerStats, [7]float64, bool) {
@@ -257,6 +178,7 @@ func parseTelemetryWithCPU(raw string) (ServerStats, [7]float64, bool) {
 			continue
 		}
 		tag, val := line[0], strings.TrimSpace(line[2:])
+		parts := strings.Fields(val)
 		switch tag {
 		case 'H':
 			st.Hostname = val
@@ -269,7 +191,6 @@ func parseTelemetryWithCPU(raw string) (ServerStats, [7]float64, bool) {
 		case 'C':
 			st.CPUCores, _ = strconv.Atoi(val)
 		case 'L':
-			parts := strings.Fields(val)
 			if len(parts) >= 3 {
 				st.Load1, st.Load5, st.Load15 = parts[0], parts[1], parts[2]
 			}
@@ -283,18 +204,15 @@ func parseTelemetryWithCPU(raw string) (ServerStats, [7]float64, bool) {
 				}
 			}
 		case 'P':
-			parts := strings.Fields(val)
 			if len(parts) >= 14 {
 				var a, b [7]float64
-				for i := 0; i < 7; i++ {
+				for i := range 7 {
 					a[i], _ = strconv.ParseFloat(parts[i], 64)
 					b[i], _ = strconv.ParseFloat(parts[i+7], 64)
 				}
-				st.CPUPercent = calcCPUPercent(a, b)
-				snap = b
-				hasSnap = true
+				st.CPUPercent, snap, hasSnap = calcCPUPercent(a, b), b, true
 			} else if len(parts) >= 7 {
-				for i := 0; i < 7; i++ {
+				for i := range 7 {
 					snap[i], _ = strconv.ParseFloat(parts[i], 64)
 				}
 				hasSnap = true
@@ -302,48 +220,30 @@ func parseTelemetryWithCPU(raw string) (ServerStats, [7]float64, bool) {
 		case 'A':
 			if !hasSnap {
 				if pct, err := strconv.ParseFloat(strings.TrimSuffix(val, "%"), 64); err == nil {
-					if pct < 0 {
-						pct = 0
-					}
-					if pct > 100 {
-						pct = 100
-					}
-					st.CPUPercent = math.Round(pct*10) / 10
+					st.CPUPercent = clampPercent(pct)
 				}
 			}
 		case 'M':
-			parts := strings.Fields(val)
 			if len(parts) >= 2 {
 				st.MemTotalMB, _ = strconv.ParseInt(parts[0], 10, 64)
-				st.MemUsedMB, _ = strconv.ParseInt(parts[1], 10, 64)
-				if st.MemUsedMB < 0 {
-					st.MemUsedMB = 0
-				}
+				v, _ := strconv.ParseInt(parts[1], 10, 64)
+				st.MemUsedMB = max(int64(0), v)
 			}
 		case 'S':
-			parts := strings.Fields(val)
 			if len(parts) >= 2 {
-				st.SwapTotalMB, _ = strconv.ParseInt(parts[0], 10, 64)
-				st.SwapUsedMB, _ = strconv.ParseInt(parts[1], 10, 64)
-				if st.SwapTotalMB < 0 {
-					st.SwapTotalMB = 0
-				}
-				if st.SwapUsedMB < 0 {
-					st.SwapUsedMB = 0
-				}
+				t, _ := strconv.ParseInt(parts[0], 10, 64)
+				u, _ := strconv.ParseInt(parts[1], 10, 64)
+				st.SwapTotalMB, st.SwapUsedMB = max(int64(0), t), max(int64(0), u)
 			}
 		case 'D':
-			parts := strings.Fields(val)
 			if len(parts) >= 3 {
 				totKB, _ := strconv.ParseFloat(parts[0], 64)
 				usedKB, _ := strconv.ParseFloat(parts[1], 64)
 				st.DiskTotalGB = math.Round((totKB/(1024*1024))*10) / 10
 				st.DiskUsedGB = math.Round((usedKB/(1024*1024))*10) / 10
-				pctStr := strings.TrimSuffix(parts[2], "%")
-				st.DiskPercent, _ = strconv.Atoi(pctStr)
+				st.DiskPercent, _ = strconv.Atoi(strings.TrimSuffix(parts[2], "%"))
 			}
 		case 'N':
-			parts := strings.Fields(val)
 			if len(parts) >= 2 {
 				st.NetRxBytes, _ = strconv.ParseInt(parts[0], 10, 64)
 				st.NetTxBytes, _ = strconv.ParseInt(parts[1], 10, 64)

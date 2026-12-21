@@ -34,41 +34,51 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// 1. Render crisp macOS-style dark squircle icon with minimalist ">_" glyph at multiple sizes.
+	// 1. Render crisp macOS-style dark squircle icon with ">_" glyph as BestCompression PNG frames.
 	sizes := []int{256, 128, 64, 48, 32, 16}
-	pngFrames := make([][]byte, 0, len(sizes))
-	var iconImages []image.Image
+	frames := make([][]byte, 0, len(sizes))
+	pngEnc := &png.Encoder{CompressionLevel: png.BestCompression}
 	for _, sz := range sizes {
-		img := renderAppleShellIcon(sz)
-		iconImages = append(iconImages, img)
 		var buf bytes.Buffer
-		if err := png.Encode(&buf, img); err != nil {
+		if err := pngEnc.Encode(&buf, renderAppleShellIcon(sz)); err != nil {
 			log.Fatalf("encode png %d: %v", sz, err)
 		}
-		pngFrames = append(pngFrames, buf.Bytes())
+		frames = append(frames, buf.Bytes())
 	}
 
+	icoBytes := buildICO(sizes, frames)
 	if err := os.MkdirAll(filepath.Dir(*icoPath), 0755); err != nil {
 		log.Fatal(err)
 	}
-	if err := writeICO(*icoPath, sizes, pngFrames); err != nil {
+	if err := os.WriteFile(*icoPath, icoBytes, 0644); err != nil {
 		log.Fatalf("write ico: %v", err)
 	}
 
 	// 2. Build Windows ResourceSet using pure-Go tc-hib/winres.
 	rs := &winres.ResourceSet{}
-
-	icon, err := winres.NewIconFromImages(iconImages)
+	icon, err := winres.LoadICO(bytes.NewReader(icoBytes))
 	if err != nil {
-		log.Fatalf("create winres icon: %v", err)
+		log.Fatalf("load ico for winres: %v", err)
 	}
 	if err := rs.SetIcon(winres.ID(1), icon); err != nil {
 		log.Fatalf("set icon id 1: %v", err)
 	}
-	// Wails v2 registers its Windows class with MAKEINTRESOURCE(3) (IDI_ICON = 3).
-	// Embedding the same multi-size icon at ID 3 populates hIcon/hIconSm from frame 0
-	// so Windows taskbar thumbnail headers and Alt+Tab never fall back to the generic icon.
-	if err := rs.SetIcon(winres.ID(3), icon); err != nil {
+	// Wails v2 registers its window class with MAKEINTRESOURCE(3) (IDI_ICON = 3).
+	// Share the exact RT_ICON entries by copying only the tiny RT_GROUP_ICON directory from ID(1) to ID(3).
+	var grpLang uint16
+	var grpData []byte
+	rs.WalkType(winres.RT_GROUP_ICON, func(resID winres.Identifier, langID uint16, data []byte) bool {
+		if resID == winres.ID(1) {
+			grpLang = langID
+			grpData = append([]byte(nil), data...)
+			return false
+		}
+		return true
+	})
+	if len(grpData) == 0 {
+		log.Fatal("missing RT_GROUP_ICON ID 1 after SetIcon")
+	}
+	if err := rs.Set(winres.RT_GROUP_ICON, winres.ID(3), grpLang, grpData); err != nil {
 		log.Fatalf("set icon id 3: %v", err)
 	}
 
@@ -82,10 +92,7 @@ func main() {
 		log.Fatalf("set manifest: %v", err)
 	}
 
-	vi := version.Info{
-		FileVersion:    fv,
-		ProductVersion: fv,
-	}
+	vi := version.Info{FileVersion: fv, ProductVersion: fv}
 	vi.Set(0x0409, version.FileDescription, "Shell — Minimalist SSH & SFTP Client")
 	vi.Set(0x0409, version.ProductName, "Shell")
 	vi.Set(0x0409, version.OriginalFilename, "Shell.exe")
@@ -125,24 +132,16 @@ func parseVersion4(v string) ([4]uint16, error) {
 	return out, nil
 }
 
-func writeICO(filename string, sizes []int, frames [][]byte) error {
+func buildICO(sizes []int, frames [][]byte) []byte {
 	var buf bytes.Buffer
-	// ICONDIR header: reserved(0), type(1=ICO), count
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(0))
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(len(frames)))
-
+	_ = binary.Write(&buf, binary.LittleEndian, [3]uint16{0, 1, uint16(len(frames))})
 	offset := uint32(6 + 16*len(frames))
 	for i, sz := range sizes {
-		w := uint8(sz)
-		h := uint8(sz)
-		if sz >= 256 {
-			w, h = 0, 0
+		var w, h uint8
+		if sz < 256 {
+			w, h = uint8(sz), uint8(sz)
 		}
-		buf.WriteByte(w)
-		buf.WriteByte(h)
-		buf.WriteByte(0) // color palette
-		buf.WriteByte(0) // reserved
+		buf.Write([]byte{w, h, 0, 0})
 		_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
 		_ = binary.Write(&buf, binary.LittleEndian, uint16(32))
 		_ = binary.Write(&buf, binary.LittleEndian, uint32(len(frames[i])))
@@ -152,94 +151,61 @@ func writeICO(filename string, sizes []int, frames [][]byte) error {
 	for _, f := range frames {
 		buf.Write(f)
 	}
-	return os.WriteFile(filename, buf.Bytes(), 0644)
+	return buf.Bytes()
 }
 
-// renderAppleShellIcon draws an antialiased macOS Big Sur / Sequoia squircle icon with subtle gradient,
-// 1px metallic inner rim, and crisp ">_" terminal prompt glyph.
-func renderAppleShellIcon(size int) image.Image {
+func renderAppleShellIcon(size int) *image.NRGBA {
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	// 4x4 supersampling for silky smooth curves even at 16px and 32px.
 	const ss = 4
-	invSS := 1.0 / float64(ss)
-	fSize := float64(size)
-
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
+	invSS, fSize := 1.0/float64(ss), float64(size)
+	for y := range size {
+		for x := range size {
 			var rSum, gSum, bSum, aSum float64
-			for sy := 0; sy < ss; sy++ {
-				for sx := 0; sx < ss; sx++ {
-					u := (float64(x) + (float64(sx)+0.5)*invSS) / fSize // [0,1]
-					v := (float64(y) + (float64(sy)+0.5)*invSS) / fSize // [0,1]
-					r, g, b, a := sampleIcon(u, v)
+			for sy := range ss {
+				for sx := range ss {
+					r, g, b, a := sampleIcon((float64(x)+(float64(sx)+0.5)*invSS)/fSize, (float64(y)+(float64(sy)+0.5)*invSS)/fSize)
 					rSum += r * a
 					gSum += g * a
 					bSum += b * a
 					aSum += a
 				}
 			}
-			a := aSum / float64(ss*ss)
-			if a <= 0.0001 {
-				continue
+			if a := aSum / float64(ss*ss); a > 0.0001 {
+				img.SetNRGBA(x, y, color.NRGBA{
+					R: clampByte((rSum / aSum) * 255), G: clampByte((gSum / aSum) * 255),
+					B: clampByte((bSum / aSum) * 255), A: clampByte(a * 255),
+				})
 			}
-			r := clampByte((rSum / aSum) * 255)
-			g := clampByte((gSum / aSum) * 255)
-			b := clampByte((bSum / aSum) * 255)
-			img.SetNRGBA(x, y, color.NRGBA{R: r, G: g, B: b, A: clampByte(a * 255)})
 		}
 	}
 	return img
 }
 
 func sampleIcon(u, v float64) (r, g, b, a float64) {
-	// Apple superellipse (squircle) centered at (0.5, 0.5), radius 0.44, exponent n=5.
-	nx := math.Abs(u-0.5) / 0.44
-	ny := math.Abs(v-0.5) / 0.44
-	d := math.Pow(math.Pow(nx, 5.0)+math.Pow(ny, 5.0), 1.0/5.0)
+	nx, ny := math.Abs(u-0.5)/0.44, math.Abs(v-0.5)/0.44
+	d := math.Pow(math.Pow(nx, 5.0)+math.Pow(ny, 5.0), 0.2)
 	if d > 1.0 {
 		return 0, 0, 0, 0
 	}
-
-	// Base dark obsidian/graphite vertical gradient (#2D323E -> #14171F).
 	t := math.Max(0, math.Min(1, (v-0.06)/0.88))
-	r = lerp(0.176, 0.078, t)
-	g = lerp(0.196, 0.090, t)
-	b = lerp(0.243, 0.122, t)
-
-	// Subtle top-edge specular glass sheen.
+	r, g, b = lerp(0.176, 0.078, t), lerp(0.196, 0.090, t), lerp(0.243, 0.122, t)
 	if v < 0.46 {
-		sheen := (1.0 - (v-0.06)/0.40) * 0.065
-		if sheen > 0 {
-			r = math.Min(1.0, r+sheen)
-			g = math.Min(1.0, g+sheen)
-			b = math.Min(1.0, b+sheen*1.12)
+		if sheen := (1.0 - (v-0.06)/0.40) * 0.065; sheen > 0 {
+			r, g, b = math.Min(1, r+sheen), math.Min(1, g+sheen), math.Min(1, b+sheen*1.12)
 		}
 	}
-
-	// Crisp luminous metallic inner rim so the dark squircle stays sharply defined against dark Windows taskbars/tray.
 	if d > 0.935 {
-		edge := (d - 0.935) / 0.065
-		rim := 0.34 * math.Pow(edge, 0.6) * (1.0 - t*0.35)
-		r = math.Min(1.0, r+rim)
-		g = math.Min(1.0, g+rim*1.03)
-		b = math.Min(1.0, b+rim*1.12)
+		rim := 0.34 * math.Pow((d-0.935)/0.065, 0.6) * (1.0 - t*0.35)
+		r, g, b = math.Min(1, r+rim), math.Min(1, g+rim*1.03), math.Min(1, b+rim*1.12)
 	}
-
-	// Draw crisp minimalist ">" chevron (left, pure white) and "_" cursor bar (right, vibrant Apple blue #3B82F6).
-	stroke := 0.042
-	// Top leg of ">": (0.27, 0.36) -> (0.45, 0.50)
-	d1 := distSeg(u, v, 0.27, 0.36, 0.45, 0.50)
-	// Bottom leg of ">": (0.27, 0.64) -> (0.45, 0.50)
-	d2 := distSeg(u, v, 0.27, 0.64, 0.45, 0.50)
-	if math.Min(d1, d2) <= stroke {
-		return 1.0, 1.0, 1.0, 1.0
+	const stroke = 0.042
+	if math.Min(distSeg(u, v, 0.27, 0.36, 0.45, 0.50), distSeg(u, v, 0.27, 0.64, 0.45, 0.50)) <= stroke {
+		return 1, 1, 1, 1
 	}
-	// Cursor underscore bar: (0.53, 0.64) -> (0.72, 0.64) in vibrant Apple blue (#3B82F6).
-	d3 := distSeg(u, v, 0.53, 0.64, 0.72, 0.64)
-	if d3 <= stroke*0.95 {
-		return 0.231, 0.510, 0.965, 1.0
+	if distSeg(u, v, 0.53, 0.64, 0.72, 0.64) <= stroke*0.95 {
+		return 0.231, 0.510, 0.965, 1
 	}
-	return r, g, b, 1.0
+	return r, g, b, 1
 }
 
 func distSeg(px, py, ax, ay, bx, by float64) float64 {
@@ -248,22 +214,9 @@ func distSeg(px, py, ax, ay, bx, by float64) float64 {
 	if l2 == 0 {
 		return math.Hypot(px-ax, py-ay)
 	}
-	t := ((px-ax)*dx + (py-ay)*dy) / l2
-	if t < 0 {
-		t = 0
-	} else if t > 1 {
-		t = 1
-	}
+	t := math.Max(0, math.Min(1, ((px-ax)*dx+(py-ay)*dy)/l2))
 	return math.Hypot(px-(ax+t*dx), py-(ay+t*dy))
 }
 
 func lerp(a, b, t float64) float64 { return a + (b-a)*t }
-func clampByte(v float64) uint8 {
-	if v < 0 {
-		return 0
-	}
-	if v > 255 {
-		return 255
-	}
-	return uint8(math.Round(v))
-}
+func clampByte(v float64) uint8    { return uint8(math.Round(math.Max(0, math.Min(255, v)))) }

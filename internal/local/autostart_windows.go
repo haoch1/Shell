@@ -24,12 +24,21 @@ var autoStart = autoStartConfig{
 	resolveExe:      os.Executable,
 }
 
-func isTempGoBuildExe(exePath string) bool {
-	cleanExe := filepath.Clean(exePath)
-	if resolved, err := filepath.EvalSymlinks(cleanExe); err == nil && resolved != "" {
-		cleanExe = filepath.Clean(resolved)
+func resolveCleanPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
 	}
-	lowerExe := strings.ToLower(cleanExe)
+	return clean
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func isTempGoBuildExe(exePath string) bool {
+	lowerExe := strings.ToLower(resolveCleanPath(exePath))
 	if !strings.Contains(lowerExe, "go-build") {
 		return false
 	}
@@ -38,8 +47,8 @@ func isTempGoBuildExe(exePath string) bool {
 		return false
 	}
 	candidates := []string{rawTmp}
-	if resolvedTmp, err := filepath.EvalSymlinks(rawTmp); err == nil && resolvedTmp != "" {
-		candidates = append(candidates, filepath.Clean(resolvedTmp))
+	if resolvedTmp := resolveCleanPath(rawTmp); resolvedTmp != rawTmp {
+		candidates = append(candidates, resolvedTmp)
 	}
 	for _, tmp := range candidates {
 		lowerTmp := strings.ToLower(tmp)
@@ -62,16 +71,10 @@ func resolvedAutoStartExe() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	abs = filepath.Clean(abs)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil && resolved != "" {
-		abs = filepath.Clean(resolved)
-	}
-	return abs, nil
+	return resolveCleanPath(abs), nil
 }
 
-func formatAutoStartCommand(absExe string) string {
-	return fmt.Sprintf(`"%s" --autostart`, absExe)
-}
+func formatAutoStartCommand(absExe string) string { return fmt.Sprintf(`"%s" --autostart`, absExe) }
 
 func extractExeFromRunValue(raw string) string {
 	s := strings.TrimSpace(raw)
@@ -79,16 +82,15 @@ func extractExeFromRunValue(raw string) string {
 		return ""
 	}
 	if strings.HasPrefix(s, `"`) {
-		rest := s[1:]
-		if idx := strings.IndexByte(rest, '"'); idx > 0 {
-			return strings.TrimSpace(rest[:idx])
+		if idx := strings.IndexByte(s[1:], '"'); idx > 0 {
+			return strings.TrimSpace(s[1 : idx+1])
 		}
 		return ""
 	}
 	if idx := strings.Index(s, " --"); idx > 0 {
 		return strings.TrimSpace(s[:idx])
 	}
-	if info, err := os.Stat(s); err == nil && !info.IsDir() {
+	if isRegularFile(s) {
 		return s
 	}
 	if idx := strings.IndexAny(s, " \t"); idx > 0 {
@@ -98,18 +100,26 @@ func extractExeFromRunValue(raw string) string {
 }
 
 func sameCleanedPath(a, b string) bool {
-	if a == "" || b == "" {
-		return false
+	return a != "" && b != "" && strings.EqualFold(resolveCleanPath(a), resolveCleanPath(b))
+}
+
+func readRunValue() (string, bool, error) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, autoStart.runKeyPath, registry.QUERY_VALUE)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
 	}
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
-	if ra, err := filepath.EvalSymlinks(ca); err == nil && ra != "" {
-		ca = filepath.Clean(ra)
+	val, _, err := k.GetStringValue(autoStart.valueName)
+	k.Close()
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
 	}
-	if rb, err := filepath.EvalSymlinks(cb); err == nil && rb != "" {
-		cb = filepath.Clean(rb)
-	}
-	return strings.EqualFold(ca, cb)
+	return val, true, nil
 }
 
 func deleteRegValueIfExists(keyPath, valueName string) error {
@@ -140,32 +150,12 @@ func isStartupApprovedDisabled() bool {
 
 // IsAutoStartEnabled reports whether Shell is registered and active for Windows user logon auto-start.
 func IsAutoStartEnabled() (bool, error) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, autoStart.runKeyPath, registry.QUERY_VALUE)
-	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	val, _, err := k.GetStringValue(autoStart.valueName)
-	k.Close()
-	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return false, nil
-		}
+	val, ok, err := readRunValue()
+	if err != nil || !ok {
 		return false, err
 	}
 	exe := extractExeFromRunValue(val)
-	if exe == "" {
-		return false, nil
-	}
-	info, statErr := os.Stat(exe)
-	if statErr != nil || info.IsDir() {
-		return false, nil
-	}
-
-	// Respect Windows Task Manager StartupApproved disable state (odd first byte: 0x03, 0x07, ...).
-	if isStartupApprovedDisabled() {
+	if exe == "" || !isRegularFile(exe) || isStartupApprovedDisabled() {
 		return false, nil
 	}
 	return true, nil
@@ -178,18 +168,12 @@ func EnsureDefaultAutoStart() error {
 		return nil
 	}
 	exe, err := resolvedAutoStartExe()
-	if err != nil || isTempGoBuildExe(exe) {
-		return nil
-	}
-	if info, err := os.Stat(exe); err != nil || info.IsDir() {
+	if err != nil || isTempGoBuildExe(exe) || !isRegularFile(exe) {
 		return nil
 	}
 	st, err := LoadSettings()
-	if err != nil {
+	if err != nil || st.AutoStartInitialized {
 		return err
-	}
-	if st.AutoStartInitialized {
-		return nil
 	}
 	if !isStartupApprovedDisabled() {
 		if err := SetAutoStart(true); err != nil {
@@ -215,8 +199,7 @@ func SetAutoStart(enabled bool) error {
 	if isTempGoBuildExe(exe) {
 		return errors.New("开发构建临时程序不支持注册开机自启，请使用正式发布版 Shell.exe")
 	}
-	info, err := os.Stat(exe)
-	if err != nil || info.IsDir() {
+	if !isRegularFile(exe) {
 		return errors.New("无法验证当前程序文件，未能注册开机自启")
 	}
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, autoStart.runKeyPath, registry.SET_VALUE)
@@ -240,40 +223,23 @@ func SetAutoStart(enabled bool) error {
 
 // SyncAutoStartPath silently updates HKCU\...\Run\Shell when a portable Shell.exe has moved to a new directory.
 func SyncAutoStartPath() error {
-	k, err := registry.OpenKey(registry.CURRENT_USER, autoStart.runKeyPath, registry.QUERY_VALUE)
-	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	val, _, err := k.GetStringValue(autoStart.valueName)
-	k.Close()
-	if err != nil {
-		if errors.Is(err, registry.ErrNotExist) {
-			return nil
-		}
+	val, ok, err := readRunValue()
+	if err != nil || !ok {
 		return err
 	}
 	curExe, err := resolvedAutoStartExe()
-	if err != nil || isTempGoBuildExe(curExe) {
+	if err != nil || isTempGoBuildExe(curExe) || !isRegularFile(curExe) {
 		return nil
 	}
-	if info, err := os.Stat(curExe); err != nil || info.IsDir() {
-		return nil
-	}
-	recordedExe := extractExeFromRunValue(val)
 	wantCmd := formatAutoStartCommand(curExe)
-	if sameCleanedPath(recordedExe, curExe) && strings.EqualFold(strings.TrimSpace(val), wantCmd) {
+	if sameCleanedPath(extractExeFromRunValue(val), curExe) && strings.EqualFold(strings.TrimSpace(val), wantCmd) {
 		return nil
 	}
 	wk, err := registry.OpenKey(registry.CURRENT_USER, autoStart.runKeyPath, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
-	setErr := wk.SetStringValue(autoStart.valueName, wantCmd)
-	closeErr := wk.Close()
-	return errors.Join(setErr, closeErr)
+	return errors.Join(wk.SetStringValue(autoStart.valueName, wantCmd), wk.Close())
 }
 
 // CleanAllRegistryResidue removes both HKCU Run and StartupApproved entries for Shell cleanly.

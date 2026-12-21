@@ -83,14 +83,7 @@ type authIdentity struct {
 }
 
 func identityKey(p Profile) authIdentity {
-	return authIdentity{
-		ID:      p.ID,
-		Host:    p.Host,
-		Port:    p.Port,
-		User:    p.User,
-		Auth:    p.Auth,
-		KeyPath: p.KeyPath,
-	}
+	return authIdentity{ID: p.ID, Host: p.Host, Port: p.Port, User: p.User, Auth: p.Auth, KeyPath: p.KeyPath}
 }
 
 type credential struct {
@@ -103,17 +96,14 @@ type credentialVault struct {
 	Items map[string]credential `json:"items"`
 }
 
-func credentialsVaultPath(dir string) string {
-	return securityPath(dir, "credentials.dpapi")
-}
+func credentialsVaultPath(dir string) string { return securityPath(dir, "credentials.dpapi") }
 
 func readCredentialVault(dir string) (map[string]credential, error) {
 	var vault credentialVault
-	err := readProtectedLimited(credentialsVaultPath(dir), credentialVaultLimit, &vault)
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]credential{}, nil
-	}
-	if err != nil {
+	if err := readProtectedLimited(credentialsVaultPath(dir), credentialVaultLimit, &vault); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]credential{}, nil
+		}
 		return nil, err
 	}
 	if vault.Items == nil {
@@ -125,11 +115,10 @@ func readCredentialVault(dir string) (map[string]credential, error) {
 func writeCredentialVault(dir string, items map[string]credential) error {
 	p := credentialsVaultPath(dir)
 	if len(items) == 0 {
-		err := os.Remove(p)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
-		return err
+		return nil
 	}
 	return writeProtected(p, credentialVault{Items: items})
 }
@@ -139,18 +128,12 @@ func removeSecrets(dir string, ids []string) error {
 		return nil
 	}
 	items, err := readCredentialVault(dir)
-	if err != nil {
+	if err != nil || len(items) == 0 {
 		return err
-	}
-	if len(items) == 0 {
-		return nil
 	}
 	changed := false
 	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		if _, ok := items[id]; ok {
+		if _, ok := items[id]; id != "" && ok {
 			delete(items, id)
 			changed = true
 		}
@@ -191,17 +174,8 @@ func HasSecret(id string) (bool, error) {
 	if id == "" {
 		return false, nil
 	}
-	var saved bool
-	err := withStoreRead(func(dir string) error {
-		items, err := readCredentialVault(dir)
-		if err != nil {
-			return err
-		}
-		item, ok := items[id]
-		saved = ok && item.Secret != ""
-		return nil
-	})
-	return saved, err
+	flags, err := SecretIDs([]string{id})
+	return flags[id], err
 }
 
 // SecretFlagsForProfile checks both host and proxy secret presence under a single shared store lock.
@@ -209,23 +183,13 @@ func SecretFlagsForProfile(p Profile) (hasSecret bool, hasProxySecret bool, err 
 	if p.ID == "" {
 		return false, false, nil
 	}
-	needProxy := p.ProxyType == "socks5" || p.ProxyType == "http"
-	err = withStoreRead(func(dir string) error {
-		items, err := readCredentialVault(dir)
-		if err != nil {
-			return err
-		}
-		if item, ok := items[p.ID]; ok && item.Secret != "" {
-			hasSecret = true
-		}
-		if needProxy {
-			if item, ok := items[proxySecretKey(p.ID)]; ok && item.Secret != "" {
-				hasProxySecret = true
-			}
-		}
-		return nil
-	})
-	return hasSecret, hasProxySecret, err
+	ids := []string{p.ID}
+	pKey := proxySecretKey(p.ID)
+	if isCustomProxy(p.ProxyType) {
+		ids = append(ids, pKey)
+	}
+	flags, err := SecretIDs(ids)
+	return flags[p.ID], flags[pKey], err
 }
 
 // SecretIDs checks which profile IDs currently have saved DPAPI credentials under a single lock.
@@ -240,10 +204,7 @@ func SecretIDs(ids []string) (map[string]bool, error) {
 			return err
 		}
 		for _, id := range ids {
-			if id == "" {
-				continue
-			}
-			if item, ok := items[id]; ok && item.Secret != "" {
+			if item, ok := items[id]; id != "" && ok && item.Secret != "" {
 				result[id] = true
 			}
 		}
@@ -257,12 +218,8 @@ func matchesStored(dir string, p Profile) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	for _, item := range list {
-		if item.ID == p.ID {
-			return identityKey(item) == identityKey(p), nil
-		}
-	}
-	return false, nil
+	idx := findProfileIndex(list, p.ID)
+	return idx >= 0 && identityKey(list[idx]) == identityKey(p), nil
 }
 
 func RememberSecret(p Profile, secret string) error {
@@ -373,13 +330,9 @@ func saveProxySecret(profileID, secret, target string, useSavedTarget bool) erro
 					return err
 				}
 				target = ProxyTargetFingerprint(settings.ProxyMode, settings.ProxyHost, settings.ProxyPort, settings.ProxyUser)
-			} else {
-				for _, p := range list {
-					if p.ID == id {
-						target = ProxyTargetFingerprint(p.ProxyType, p.ProxyHost, p.ProxyPort, p.ProxyUser)
-						break
-					}
-				}
+			} else if idx := findProfileIndex(list, id); idx >= 0 {
+				p := list[idx]
+				target = ProxyTargetFingerprint(p.ProxyType, p.ProxyHost, p.ProxyPort, p.ProxyUser)
 			}
 		}
 		items, err := readCredentialVault(dir)
@@ -390,11 +343,9 @@ func saveProxySecret(profileID, secret, target string, useSavedTarget bool) erro
 		if err := writeCredentialVault(dir, items); err != nil {
 			return err
 		}
-		for i := range list {
-			if list[i].ID == id && target != "" && !list[i].HasProxyPassword {
-				list[i].HasProxyPassword = true
-				return writeProfiles(dir, list)
-			}
+		if idx := findProfileIndex(list, id); idx >= 0 && target != "" && !list[idx].HasProxyPassword {
+			list[idx].HasProxyPassword = true
+			return writeProfiles(dir, list)
 		}
 		return nil
 	})
@@ -402,9 +353,7 @@ func saveProxySecret(profileID, secret, target string, useSavedTarget bool) erro
 
 // LoadProxySecret decrypts a stored proxy password from credentials.dpapi for profileID
 // (or global proxy when profileID is "" or "global"). Returns ("", nil) if not found.
-func LoadProxySecret(profileID string) (string, error) {
-	return loadProxySecret(profileID, "", false)
-}
+func LoadProxySecret(profileID string) (string, error) { return loadProxySecret(profileID, "", false) }
 
 // LoadProxySecretForTarget returns only a password bound to the supplied target.
 // Legacy unbound passwords remain available through LoadProxySecret.
@@ -442,11 +391,9 @@ func DeleteProxySecret(profileID string) error {
 		}
 		if key != "proxy:global" {
 			if list, err := readProfiles(dir); err == nil {
-				for i := range list {
-					if list[i].ID == id && list[i].HasProxyPassword {
-						list[i].HasProxyPassword = false
-						return writeProfiles(dir, list)
-					}
+				if idx := findProfileIndex(list, id); idx >= 0 && list[idx].HasProxyPassword {
+					list[idx].HasProxyPassword = false
+					return writeProfiles(dir, list)
 				}
 			}
 		}

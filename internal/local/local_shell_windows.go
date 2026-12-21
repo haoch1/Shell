@@ -114,23 +114,6 @@ func prepareHiddenCommand(ctx context.Context, resolved string, args ...string) 
 	return cmd, job
 }
 
-// cappedBuffer stores up to limit bytes while draining further writes so subprocess pipes never deadlock.
-type cappedBuffer struct {
-	buf   bytes.Buffer
-	limit int
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	if remain := c.limit - c.buf.Len(); remain > 0 {
-		if len(p) > remain {
-			c.buf.Write(p[:remain])
-		} else {
-			c.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
 func shellBaseName(cmd string) string {
 	return strings.ToLower(strings.TrimSuffix(filepath.Base(cmd), filepath.Ext(cmd)))
 }
@@ -210,8 +193,8 @@ func RunLocalShellCommand(ctx context.Context, shellCmd string, shellID string, 
 	}
 	cmd.Stdin = bytes.NewReader(nil)
 	const limit = 256 << 10
-	outBuf := cappedBuffer{limit: limit}
-	errBuf := cappedBuffer{limit: limit}
+	outBuf := termbuf.LimitedBuffer{Limit: limit}
+	errBuf := termbuf.LimitedBuffer{Limit: limit}
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 
@@ -225,8 +208,8 @@ func RunLocalShellCommand(ctx context.Context, shellCmd string, shellID string, 
 	}
 	waitErr := cmd.Wait()
 	durationMs = time.Since(start).Milliseconds()
-	stdout = termbuf.StripANSI(outBuf.buf.String())
-	stderr = termbuf.StripANSI(errBuf.buf.String())
+	stdout = termbuf.StripANSI(outBuf.String())
+	stderr = termbuf.StripANSI(errBuf.String())
 	if waitErr != nil {
 		if ctx.Err() != nil {
 			return stdout, stderr, -1, durationMs, ctx.Err()

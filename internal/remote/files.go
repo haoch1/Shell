@@ -48,8 +48,11 @@ type EntryDetail struct {
 }
 
 const (
-	maxDirWalkDepth    = 64
-	dirTransferWorkers = 4
+	maxDirWalkDepth     = 64
+	dirTransferWorkers  = 4
+	sftpLeafOpWorkers   = 8
+	sftpPacketSize      = 32 << 10
+	maxEditableFileSize = 4 << 20
 )
 
 type DirectoryListing struct {
@@ -76,27 +79,42 @@ func (s *Session) fileClient() (*sftp.Client, error) {
 }
 
 func isSFTPConnectionBroken(err error) bool {
-	// Winsock reports connection resets with a different errno than ECONNRESET.
 	const wsaECONNRESET = syscall.Errno(10054)
-	if errors.Is(err, sftp.ErrSSHFxConnectionLost) ||
-		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, io.ErrClosedPipe) ||
-		errors.Is(err, net.ErrClosed) ||
-		errors.Is(err, syscall.ECONNRESET) ||
+	if errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) ||
 		(runtime.GOOS == "windows" && errors.Is(err, wsaECONNRESET)) {
 		return true
 	}
-	var statusErr *sftp.StatusError
-	return errors.As(err, &statusErr) && statusErr != nil && statusErr.FxCode() == sftp.ErrSSHFxConnectionLost
+	var st *sftp.StatusError
+	return errors.As(err, &st) && st != nil && st.FxCode() == sftp.ErrSSHFxConnectionLost
 }
 
-// resetFileClientOnErr clears a dead SFTP subsystem client so subsequent operations reopen it cleanly.
-func (s *Session) resetFileClientOnErr(c *sftp.Client, err error) {
-	if c == nil || err == nil || s.closed.Load() {
-		return
+func isSFTPOpUnsupported(err error) bool {
+	if errors.Is(err, sftp.ErrSSHFxOpUnsupported) {
+		return true
 	}
-	if !isSFTPConnectionBroken(err) {
+	var st *sftp.StatusError
+	return errors.As(err, &st) && st != nil && st.FxCode() == sftp.ErrSSHFxOpUnsupported
+}
+
+func isSafeEntryName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\x00")
+}
+
+func validRemotePath(p string, allowTrailingSlash bool) bool {
+	return p != "" && !strings.ContainsRune(p, 0) && (allowTrailingSlash || !strings.HasSuffix(p, "/"))
+}
+
+func nonNilCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (s *Session) resetFileClientOnErr(c *sftp.Client, err error) {
+	if c == nil || err == nil || s.closed.Load() || !isSFTPConnectionBroken(err) {
 		return
 	}
 	s.fileMu.Lock()
@@ -107,18 +125,61 @@ func (s *Session) resetFileClientOnErr(c *sftp.Client, err error) {
 	_ = c.Close()
 }
 
-// RealPath resolves `.` or `~` or relative paths to the canonical remote absolute path.
-func (s *Session) RealPath(dir string) (string, error) {
+func (s *Session) withFileClient(ctx context.Context, fn func(context.Context, *sftp.Client) error) error {
+	ctx = nonNilCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c, err := s.fileClient()
 	if err != nil {
-		return "", err
+		return err
 	}
+	err = fn(ctx, c)
+	if err != nil && ctx.Err() == nil {
+		s.resetFileClientOnErr(c, err)
+	}
+	return err
+}
+
+func withFileClientVal[T any](s *Session, ctx context.Context, fn func(context.Context, *sftp.Client) (T, error)) (T, error) {
+	var zero T
+	ctx = nonNilCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	c, err := s.fileClient()
+	if err != nil {
+		return zero, err
+	}
+	val, err := fn(ctx, c)
+	if err != nil && ctx.Err() == nil {
+		s.resetFileClientOnErr(c, err)
+	}
+	return val, err
+}
+
+func createRemoteTemp(c *sftp.Client, dir, prefix, suffix string) (string, *sftp.File, error) {
+	var id [12]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", nil, err
+	}
+	tmp := path.Join(dir, prefix+hex.EncodeToString(id[:])+suffix)
+	f, err := c.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
+	if err != nil {
+		return "", nil, err
+	}
+	return tmp, f, nil
+}
+
+// RealPath resolves `.` or `~` or relative paths to the canonical remote absolute path.
+func (s *Session) RealPath(dir string) (string, error) {
 	if dir == "" || dir == "~" {
 		dir = "."
 	}
-	resolved, err := c.RealPath(dir)
+	resolved, err := withFileClientVal(s, nil, func(_ context.Context, c *sftp.Client) (string, error) {
+		return c.RealPath(dir)
+	})
 	if err != nil {
-		s.resetFileClientOnErr(c, err)
 		return dir, err
 	}
 	return resolved, nil
@@ -137,7 +198,6 @@ func (s *Session) List(dir string) ([]Entry, error) {
 	return listing.Entries, err
 }
 
-// ListCanonical lists an absolute path already resolved and checked by the caller.
 func (s *Session) ListCanonical(ctx context.Context, dir string) ([]Entry, error) {
 	if !path.IsAbs(dir) {
 		return nil, errors.New("远端目录必须是绝对路径")
@@ -146,85 +206,68 @@ func (s *Session) ListCanonical(ctx context.Context, dir string) ([]Entry, error
 	return listing.Entries, err
 }
 
-// BrowseDirectory returns READDIR attributes. The GUI sorts them and resolves a link only when opened.
 func (s *Session) BrowseDirectory(ctx context.Context, dir string) (DirectoryListing, error) {
 	return s.readDirectory(ctx, dir, browseDirectory)
 }
 
 func (s *Session) readDirectory(ctx context.Context, dir string, mode directoryMode) (DirectoryListing, error) {
-	if err := ctx.Err(); err != nil {
-		return DirectoryListing{}, err
-	}
-	c, err := s.fileClient()
-	if err != nil {
-		return DirectoryListing{}, err
-	}
-	if dir == "" || dir == "~" {
-		dir = "."
-	}
-	base := dir
-	if mode != listCanonicalDirectory {
-		if resolved, err := c.RealPath(dir); err == nil && resolved != "" {
-			base = resolved
+	return withFileClientVal(s, ctx, func(ctx context.Context, c *sftp.Client) (DirectoryListing, error) {
+		if dir == "" || dir == "~" {
+			dir = "."
 		}
-	}
-	if err := ctx.Err(); err != nil {
-		return DirectoryListing{}, err
-	}
-	items, err := c.ReadDirContext(ctx, base)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.resetFileClientOnErr(c, err)
-		}
-		return DirectoryListing{}, err
-	}
-	result := make([]Entry, 0, len(items))
-	var linkIdxs []int
-	for _, item := range items {
-		name := item.Name()
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
-			continue
-		}
-		fullPath := path.Join(base, name)
-		entry := directoryEntry(fullPath, item)
-		if mode != browseDirectory && entry.IsSymlink {
-			linkIdxs = append(linkIdxs, len(result))
-		}
-		result = append(result, entry)
-	}
-	if mode != browseDirectory {
-		if err := runLeafOps(ctx, linkIdxs, func(idx int) error {
-			entry := &result[idx]
-			if target, err := c.Stat(entry.Path); err == nil {
-				entry.IsDir = target.IsDir()
-				entry.Size = target.Size()
+		base := dir
+		if mode != listCanonicalDirectory {
+			if resolved, err := c.RealPath(dir); err == nil && resolved != "" {
+				base = resolved
 			}
-			return nil // Keep broken links in the listing.
-		}); err != nil {
+		}
+		if err := ctx.Err(); err != nil {
 			return DirectoryListing{}, err
 		}
-		sort.SliceStable(result, func(i, j int) bool {
-			a, b := result[i], result[j]
-			if a.IsDir != b.IsDir {
-				return a.IsDir
+		items, err := c.ReadDirContext(ctx, base)
+		if err != nil {
+			return DirectoryListing{}, err
+		}
+		result := make([]Entry, 0, len(items))
+		var linkIdxs []int
+		for _, item := range items {
+			name := item.Name()
+			if !isSafeEntryName(name) {
+				continue
 			}
-			return strings.ToLower(a.Name) < strings.ToLower(b.Name)
-		})
-	}
-	return DirectoryListing{Path: base, Entries: result}, nil
+			entry := directoryEntry(path.Join(base, name), item)
+			if mode != browseDirectory && entry.IsSymlink {
+				linkIdxs = append(linkIdxs, len(result))
+			}
+			result = append(result, entry)
+		}
+		if mode != browseDirectory {
+			if err := runWorkerPool(ctx, linkIdxs, sftpLeafOpWorkers, func(_ context.Context, idx int) error {
+				if target, err := c.Stat(result[idx].Path); err == nil {
+					result[idx].IsDir, result[idx].Size = target.IsDir(), target.Size()
+				}
+				return nil
+			}); err != nil {
+				return DirectoryListing{}, err
+			}
+			sort.SliceStable(result, func(i, j int) bool {
+				a, b := result[i], result[j]
+				if a.IsDir != b.IsDir {
+					return a.IsDir
+				}
+				return strings.ToLower(a.Name) < strings.ToLower(b.Name)
+			})
+		}
+		return DirectoryListing{Path: base, Entries: result}, nil
+	})
 }
 
 func directoryEntry(fullPath string, item os.FileInfo) Entry {
 	mode := item.Mode()
 	return Entry{
-		Name:      path.Base(fullPath),
-		Path:      fullPath,
-		IsDir:     item.IsDir(),
-		IsSymlink: mode&os.ModeSymlink != 0,
-		Size:      item.Size(),
-		Mode:      uint32(mode.Perm()),
-		Perm:      mode.String(),
-		ModTime:   item.ModTime().Unix(),
+		Name: path.Base(fullPath), Path: fullPath, IsDir: item.IsDir(),
+		IsSymlink: mode&os.ModeSymlink != 0, Size: item.Size(),
+		Mode: uint32(mode.Perm()), Perm: mode.String(), ModTime: item.ModTime().Unix(),
 	}
 }
 
@@ -236,18 +279,14 @@ func (s *Session) ResolveFileLink(fullPath string) (Entry, error) {
 	return entry, err
 }
 
-// StatEntry follows a selected link without reading its target or listing a directory.
 func (s *Session) StatEntry(fullPath string) (Entry, error) {
-	c, err := s.fileClient()
-	if err != nil {
-		return Entry{}, err
-	}
-	target, err := c.Stat(fullPath)
-	if err != nil {
-		s.resetFileClientOnErr(c, err)
-		return Entry{}, err
-	}
-	return directoryEntry(fullPath, target), nil
+	return withFileClientVal(s, nil, func(_ context.Context, c *sftp.Client) (Entry, error) {
+		target, err := c.Stat(fullPath)
+		if err != nil {
+			return Entry{}, err
+		}
+		return directoryEntry(fullPath, target), nil
+	})
 }
 
 func checkDestination(_ os.FileInfo, err error) error {
@@ -260,14 +299,9 @@ func checkDestination(_ os.FileInfo, err error) error {
 	return err
 }
 
-// replaceRemote publishes a completed sibling file. A server without POSIX
-// rename can only replace a file in steps, so retain the old contents until
-// the final name is in place and report the recovery name on rollback failure.
 func replaceRemote(c *sftp.Client, tmp, target string) error {
 	if _, ok := c.HasExtension("posix-rename@openssh.com"); ok {
-		err := c.PosixRename(tmp, target)
-		var status *sftp.StatusError
-		if !errors.As(err, &status) || status.FxCode() != sftp.ErrSSHFxOpUnsupported {
+		if err := c.PosixRename(tmp, target); !isSFTPOpUnsupported(err) {
 			return err
 		}
 	}
@@ -297,9 +331,6 @@ func replaceRemote(c *sftp.Client, tmp, target string) error {
 	return nil
 }
 
-// pkg/sftp's default packet payload is 32 KiB. One packet never needs a pipeline.
-const sftpPacketSize = 32 << 10
-
 type transferProgress struct {
 	ctx      context.Context
 	total    int64
@@ -310,7 +341,6 @@ type transferProgress struct {
 
 func (p *transferProgress) advance(n int) {
 	p.done += int64(n)
-	// Only the caller can report completion after closing and publishing the temporary file.
 	if n > 0 && p.onProg != nil && p.total > 0 && p.done < p.total && time.Since(p.lastEmit) >= 80*time.Millisecond {
 		p.lastEmit = time.Now()
 		p.onProg(p.done, p.total)
@@ -350,7 +380,6 @@ func (p *transferProgress) upload(dst *sftp.File, src io.Reader) (int64, error) 
 	if p.total <= sftpPacketSize {
 		return dst.ReadFrom(reader)
 	}
-	// Limit in-flight writes on this exclusive temporary file. Other SFTP writes stay sequential.
 	workers := min(int64(64), 1+(p.total-1)/sftpPacketSize)
 	return dst.ReadFromWithConcurrency(reader, int(workers))
 }
@@ -358,24 +387,18 @@ func (p *transferProgress) upload(dst *sftp.File, src io.Reader) (int64, error) 
 func (p *transferProgress) download(dst io.Writer, src *sftp.File) (int64, error) {
 	writer := &progressWriter{p, dst}
 	if p.total <= sftpPacketSize {
-		// Stream to EOF so /proc virtual files (Size()==0) and live growing files transfer cleanly.
 		return copyWithPool(writer, src)
 	}
 	return src.WriteTo(writer)
 }
 
-// Upload uploads a local regular file without overwriting existing remote targets (backward-compatible signature).
 func (s *Session) Upload(local, remote string) error {
 	return s.UploadFile(context.Background(), local, remote, false, nil)
 }
 
-// UploadFile uploads a local regular file to remote path with progress reporting and optional overwrite.
-func (s *Session) UploadFile(ctx context.Context, localPath, remotePath string, overwrite bool, onProgress ProgressFunc) (err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err = ctx.Err(); err != nil {
-		return err
+func (s *Session) UploadFile(ctx context.Context, localPath, remotePath string, overwrite bool, onProgress ProgressFunc) error {
+	if !validRemotePath(remotePath, false) {
+		return errors.New("请输入远端目标文件名")
 	}
 	src, err := os.Open(localPath)
 	if err != nil {
@@ -389,236 +412,160 @@ func (s *Session) UploadFile(ctx context.Context, localPath, remotePath string, 
 	if !info.Mode().IsRegular() {
 		return errors.New("只能上传普通文件")
 	}
-	if remotePath == "" || strings.HasSuffix(remotePath, "/") || strings.ContainsRune(remotePath, 0) {
-		return errors.New("请输入远端目标文件名")
-	}
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if ctx.Err() == nil {
-			s.resetFileClientOnErr(c, err)
-		}
-	}()
-
-	var preservePerm os.FileMode
-	hasPreservePerm := false
-	if !overwrite {
-		if err = checkDestination(c.Lstat(remotePath)); err != nil {
-			return err
-		}
-	} else if existingInfo, statErr := c.Lstat(remotePath); statErr == nil && existingInfo.Mode().IsRegular() {
-		if perm := existingInfo.Mode().Perm(); perm != 0 {
-			preservePerm = perm
-			hasPreservePerm = true
-		}
-	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) && isSFTPConnectionBroken(statErr) {
-		err = statErr
-		return err
-	}
-
-	var id [16]byte
-	if _, err = rand.Read(id[:]); err != nil {
-		return err
-	}
-	tmp := path.Join(path.Dir(remotePath), ".shell-upload-"+hex.EncodeToString(id[:])+".part")
-	dst, err := c.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			_ = c.Remove(tmp)
-		}
-	}()
-
-	if hasPreservePerm {
-		if chmodErr := c.Chmod(tmp, preservePerm); chmodErr != nil {
-			var stErr *sftp.StatusError
-			if !errors.Is(chmodErr, sftp.ErrSSHFxOpUnsupported) && (!errors.As(chmodErr, &stErr) || stErr.FxCode() != sftp.ErrSSHFxOpUnsupported) {
-				_ = dst.Close()
-				err = fmt.Errorf("无法保留目标文件权限：%w", chmodErr)
+	return s.withFileClient(ctx, func(ctx context.Context, c *sftp.Client) (err error) {
+		var preservePerm os.FileMode
+		if !overwrite {
+			if err = checkDestination(c.Lstat(remotePath)); err != nil {
 				return err
 			}
+		} else if existing, statErr := c.Lstat(remotePath); statErr == nil && existing.Mode().IsRegular() {
+			preservePerm = existing.Mode().Perm()
+		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) && isSFTPConnectionBroken(statErr) {
+			return statErr
 		}
-	}
 
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = dst.Close()
+		tmp, dst, err := createRemoteTemp(c, path.Dir(remotePath), ".shell-upload-", ".part")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				_ = c.Remove(tmp)
+			}
+		}()
+
+		if preservePerm != 0 {
+			if chmodErr := c.Chmod(tmp, preservePerm); chmodErr != nil && !isSFTPOpUnsupported(chmodErr) {
+				_ = dst.Close()
+				return fmt.Errorf("无法保留目标文件权限：%w", chmodErr)
+			}
+		}
+		stopCancel := context.AfterFunc(ctx, func() { _ = dst.Close() })
+		if onProgress != nil {
+			onProgress(0, info.Size())
+		}
+		n, copyErr := (&transferProgress{ctx: ctx, total: info.Size(), onProg: onProgress}).upload(dst, src)
+		stopped := stopCancel()
+		closeErr := dst.Close()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil && stopped {
+			return closeErr
+		}
+		if n != info.Size() {
+			return errors.New("上传期间本地文件的大小发生变化")
+		}
+		if overwrite {
+			err = replaceRemote(c, tmp, remotePath)
+		} else {
+			err = c.Rename(tmp, remotePath)
+		}
+		if err == nil && onProgress != nil {
+			onProgress(info.Size(), info.Size())
+		}
+		return err
 	})
-
-	if onProgress != nil {
-		onProgress(0, info.Size())
-	}
-	progress := &transferProgress{ctx: ctx, total: info.Size(), onProg: onProgress}
-	n, copyErr := progress.upload(dst, src)
-	stopped := stopCancel()
-	closeErr := dst.Close()
-	if ctx.Err() != nil {
-		err = ctx.Err()
-		return err
-	}
-	if copyErr != nil {
-		err = copyErr
-		return err
-	}
-	if closeErr != nil && stopped {
-		err = closeErr
-		return err
-	}
-	if n != info.Size() {
-		err = errors.New("上传期间本地文件的大小发生变化")
-		return err
-	}
-	if overwrite {
-		err = replaceRemote(c, tmp, remotePath)
-	} else {
-		err = c.Rename(tmp, remotePath)
-	}
-	if err == nil && onProgress != nil {
-		onProgress(info.Size(), info.Size())
-	}
-	return err
 }
 
-// Download downloads a remote regular file without overwriting existing local targets (backward-compatible signature).
 func (s *Session) Download(remote, local string) error {
 	return s.DownloadFile(context.Background(), remote, local, false, nil)
 }
 
-// DownloadFile downloads a remote regular file with progress reporting and optional overwrite.
 func (s *Session) DownloadFile(ctx context.Context, remotePath, localPath string, overwrite bool, onProgress ProgressFunc) error {
 	return s.downloadFile(ctx, remotePath, localPath, overwrite, false, onProgress)
 }
 
-func (s *Session) downloadFile(ctx context.Context, remotePath, localPath string, overwrite, skipFsync bool, onProgress ProgressFunc) (err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
+func (s *Session) downloadFile(ctx context.Context, remotePath, localPath string, overwrite, skipFsync bool, onProgress ProgressFunc) error {
 	if !overwrite {
-		if err = checkDestination(os.Lstat(localPath)); err != nil {
+		if err := checkDestination(os.Lstat(localPath)); err != nil {
 			return err
 		}
 	}
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if ctx.Err() == nil {
-			s.resetFileClientOnErr(c, err)
+	return s.withFileClient(ctx, func(ctx context.Context, c *sftp.Client) error {
+		src, err := c.Open(remotePath)
+		if err != nil {
+			return err
 		}
-	}()
-	src, err := c.Open(remotePath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	info, err := src.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("只能下载普通文件")
-	}
-	temp, err := os.CreateTemp(filepath.Dir(localPath), ".shell-download-*.part")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp.Name())
+		defer src.Close()
+		info, err := src.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("只能下载普通文件")
+		}
+		temp, err := os.CreateTemp(filepath.Dir(localPath), ".shell-download-*.part")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(temp.Name())
 
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = src.Close()
+		stopCancel := context.AfterFunc(ctx, func() { _ = src.Close() })
+		if onProgress != nil {
+			onProgress(0, info.Size())
+		}
+		n, dlErr := (&transferProgress{ctx: ctx, total: info.Size(), onProg: onProgress}).download(temp, src)
+		stopCancel()
+		if ctx.Err() != nil {
+			_ = temp.Close()
+			return ctx.Err()
+		}
+		err = dlErr
+		if err == nil && info.Size() > 0 && n < info.Size() {
+			err = errors.New("传输未完成，远端文件大小可能已变化")
+		}
+		if err == nil && !skipFsync {
+			err = temp.Sync()
+		}
+		closeErr := temp.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err = publishDownloadMode(temp.Name(), localPath, overwrite); err != nil {
+			return err
+		}
+		if onProgress != nil {
+			onProgress(n, max(info.Size(), n))
+		}
+		return nil
 	})
-
-	if onProgress != nil {
-		onProgress(0, info.Size())
-	}
-	progress := &transferProgress{ctx: ctx, total: info.Size(), onProg: onProgress}
-	n, dlErr := progress.download(temp, src)
-	stopCancel()
-	if ctx.Err() != nil {
-		_ = temp.Close()
-		err = ctx.Err()
-		return err
-	}
-	err = dlErr
-	if err == nil && info.Size() > 0 && n < info.Size() {
-		err = errors.New("传输未完成，远端文件大小可能已变化")
-	}
-	if err == nil && !skipFsync {
-		err = temp.Sync()
-	}
-	closeErr := temp.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		err = closeErr
-		return err
-	}
-	if ctx.Err() != nil {
-		err = ctx.Err()
-		return err
-	}
-	if err = publishDownloadMode(temp.Name(), localPath, overwrite); err != nil {
-		return err
-	}
-	if onProgress != nil {
-		finalTotal := info.Size()
-		if n > finalTotal {
-			finalTotal = n
-		}
-		onProgress(n, finalTotal)
-	}
-	return nil
 }
 
-func (s *Session) Mkdir(remoteDir string) (err error) {
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() { s.resetFileClientOnErr(c, err) }()
-	if remoteDir == "" || strings.ContainsRune(remoteDir, 0) {
+func (s *Session) Mkdir(remoteDir string) error {
+	if !validRemotePath(remoteDir, true) {
 		return errors.New("请输入有效的目录路径")
 	}
-	err = c.MkdirAll(remoteDir)
-	return err
+	return s.withFileClient(nil, func(_ context.Context, c *sftp.Client) error { return c.MkdirAll(remoteDir) })
 }
 
-func (s *Session) CreateEmptyFile(remotePath string) (err error) {
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() { s.resetFileClientOnErr(c, err) }()
-	if remotePath == "" || strings.HasSuffix(remotePath, "/") || strings.ContainsRune(remotePath, 0) {
+func (s *Session) CreateEmptyFile(remotePath string) error {
+	if !validRemotePath(remotePath, false) {
 		return errors.New("请输入有效的文件路径")
 	}
-	f, err := c.OpenFile(remotePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
-	if err != nil {
-		return err
-	}
-	err = f.Close()
-	return err
+	return s.withFileClient(nil, func(_ context.Context, c *sftp.Client) error {
+		f, err := c.OpenFile(remotePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	})
 }
 
-func (s *Session) Rename(oldPath, newPath string) (err error) {
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() { s.resetFileClientOnErr(c, err) }()
-	if oldPath == "" || newPath == "" || strings.ContainsRune(oldPath, 0) || strings.ContainsRune(newPath, 0) {
+func (s *Session) Rename(oldPath, newPath string) error {
+	if !validRemotePath(oldPath, true) || !validRemotePath(newPath, true) {
 		return errors.New("请输入有效的路径")
 	}
-	err = c.Rename(oldPath, newPath)
-	return err
+	return s.withFileClient(nil, func(_ context.Context, c *sftp.Client) error { return c.Rename(oldPath, newPath) })
 }
 
 func posixToFileMode(mode uint32) os.FileMode {
@@ -635,59 +582,35 @@ func posixToFileMode(mode uint32) os.FileMode {
 	return fm
 }
 
-func (s *Session) Chmod(remotePath string, mode uint32) (err error) {
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() { s.resetFileClientOnErr(c, err) }()
+func (s *Session) Chmod(remotePath string, mode uint32) error {
 	if mode > 0o7777 {
 		return errors.New("权限值必须在 0000 到 7777 之间")
 	}
-	err = c.Chmod(remotePath, posixToFileMode(mode))
-	return err
+	return s.withFileClient(nil, func(_ context.Context, c *sftp.Client) error { return c.Chmod(remotePath, posixToFileMode(mode)) })
 }
 
 func (s *Session) Delete(targetPath string) error {
 	return s.DeleteContext(context.Background(), targetPath)
 }
 
-// DeleteContext deletes a remote file, symlink, or directory tree while honoring context cancellation.
-func (s *Session) DeleteContext(ctx context.Context, remotePath string) (err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if ctx.Err() == nil {
-			s.resetFileClientOnErr(c, err)
-		}
-	}()
+func (s *Session) DeleteContext(ctx context.Context, remotePath string) error {
 	cleaned := path.Clean(remotePath)
 	if cleaned == "/" || cleaned == "." || cleaned == ".." || strings.ContainsRune(remotePath, 0) {
 		return errors.New("禁止删除根目录或相对当前目录")
 	}
-	info, err := c.Lstat(cleaned)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		err = c.Remove(cleaned)
-		return err
-	}
-	err = removeDirRecursive(ctx, c, cleaned, 0)
-	return err
+	return s.withFileClient(ctx, func(ctx context.Context, c *sftp.Client) error {
+		info, err := c.Lstat(cleaned)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return c.Remove(cleaned)
+		}
+		return removeDirRecursive(ctx, c, cleaned, 0)
+	})
 }
 
-const sftpLeafOpWorkers = 8
-
-func runLeafOps[T any](ctx context.Context, items []T, op func(T) error) error {
+func runWorkerPool[T any](ctx context.Context, items []T, maxWorkers int, op func(context.Context, T) error) error {
 	if len(items) == 0 {
 		return nil
 	}
@@ -695,32 +618,26 @@ func runLeafOps[T any](ctx context.Context, items []T, op func(T) error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return op(items[0])
+		return op(ctx, items[0])
 	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var next atomic.Int64
 	var errOnce sync.Once
 	var firstErr error
-	workers := min(sftpLeafOpWorkers, len(items))
+	workers := min(maxWorkers, len(items))
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
-			for {
-				if workCtx.Err() != nil {
-					return
-				}
+			for workCtx.Err() == nil {
 				idx := int(next.Add(1) - 1)
 				if idx >= len(items) {
 					return
 				}
-				if err := op(items[idx]); err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancel()
-					})
+				if err := op(workCtx, items[idx]); err != nil {
+					errOnce.Do(func() { firstErr = err; cancel() })
 					return
 				}
 			}
@@ -736,32 +653,42 @@ func runLeafOps[T any](ctx context.Context, items []T, op func(T) error) error {
 	return ctx.Err()
 }
 
-func removeDirRecursive(ctx context.Context, c *sftp.Client, dir string, depth int) error {
-	if depth > 64 {
-		return errors.New("目录嵌套过深，已停止递归删除")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func readRemoteChildren(ctx context.Context, c *sftp.Client, dir string, skipSymlinks bool) (leaves, subdirs []string, err error) {
 	entries, err := c.ReadDirContext(ctx, dir)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	var leaves []string
-	var subdirs []string
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		if !isSafeEntryName(name) {
+			continue
+		}
+		isLink := entry.Mode()&os.ModeSymlink != 0
+		if skipSymlinks && isLink {
 			continue
 		}
 		child := path.Join(dir, name)
-		if entry.IsDir() && entry.Mode()&os.ModeSymlink == 0 {
+		if entry.IsDir() && !isLink {
 			subdirs = append(subdirs, child)
 		} else {
 			leaves = append(leaves, child)
 		}
 	}
-	if err := runLeafOps(ctx, leaves, c.Remove); err != nil {
+	return leaves, subdirs, nil
+}
+
+func removeDirRecursive(ctx context.Context, c *sftp.Client, dir string, depth int) error {
+	if depth > maxDirWalkDepth {
+		return errors.New("目录嵌套过深，已停止递归删除")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	leaves, subdirs, err := readRemoteChildren(ctx, c, dir, false)
+	if err != nil {
+		return err
+	}
+	if err := runWorkerPool(ctx, leaves, sftpLeafOpWorkers, func(_ context.Context, p string) error { return c.Remove(p) }); err != nil {
 		return err
 	}
 	for _, sub := range subdirs {
@@ -775,49 +702,42 @@ func removeDirRecursive(ctx context.Context, c *sftp.Client, dir string, depth i
 	return c.RemoveDirectory(dir)
 }
 
-const maxEditableFileSize = 4 << 20
-
-// ReadText reads a UTF-8 text file up to 4 MiB for the built-in quick config editor.
-func (s *Session) ReadText(remotePath string) (text string, err error) {
-	c, err := s.fileClient()
-	if err != nil {
-		return "", err
-	}
-	defer func() { s.resetFileClientOnErr(c, err) }()
-	f, err := c.Open(remotePath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", errors.New("仅支持编辑普通文本文件")
-	}
-	if info.Size() > maxEditableFileSize {
-		return "", errors.New("文件超过 4 MiB，请下载后在本地编辑")
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxEditableFileSize+1))
-	if err != nil {
-		return "", err
-	}
-	if len(data) > maxEditableFileSize {
-		return "", errors.New("文件超过 4 MiB，请下载后在本地编辑")
-	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		return "", errors.New("该文件包含二进制空字节（NUL），暂不支持内置编辑")
-	}
-	if !utf8.Valid(data) {
-		return "", errors.New("该文件不是有效的 UTF-8 文本编码，暂不支持内置编辑")
-	}
-	return string(data), nil
+func (s *Session) ReadText(remotePath string) (string, error) {
+	return withFileClientVal(s, nil, func(_ context.Context, c *sftp.Client) (string, error) {
+		f, err := c.Open(remotePath)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return "", errors.New("仅支持编辑普通文本文件")
+		}
+		if info.Size() > maxEditableFileSize {
+			return "", errors.New("文件超过 4 MiB，请下载后在本地编辑")
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxEditableFileSize+1))
+		if err != nil {
+			return "", err
+		}
+		if len(data) > maxEditableFileSize {
+			return "", errors.New("文件超过 4 MiB，请下载后在本地编辑")
+		}
+		if bytes.IndexByte(data, 0) >= 0 {
+			return "", errors.New("该文件包含二进制空字节（NUL），暂不支持内置编辑")
+		}
+		if !utf8.Valid(data) {
+			return "", errors.New("该文件不是有效的 UTF-8 文本编码，暂不支持内置编辑")
+		}
+		return string(data), nil
+	})
 }
 
-// A staged save must publish beside the final target to preserve links opened in the editor.
 func editorTarget(c *sftp.Client, remotePath string, followLinks bool) (string, os.FileMode, error) {
-	if remotePath == "" || strings.HasSuffix(remotePath, "/") || strings.ContainsRune(remotePath, 0) {
+	if !validRemotePath(remotePath, false) {
 		return "", 0, errors.New("请输入有效的远端文件路径")
 	}
 	var seen map[string]bool
@@ -851,80 +771,69 @@ func editorTarget(c *sftp.Client, remotePath string, followLinks bool) (string, 
 		}
 		if !path.IsAbs(target) {
 			dir, _ := path.Split(remotePath)
-			target = dir + target // Keep ".." for the server to resolve across directory symlinks.
+			target = dir + target
 		}
 		remotePath = target
 	}
 	return "", 0, errors.New("符号链接层级过深，请检查远端文件")
 }
 
-// WriteText publishes at the specified path and rejects a final symbolic link.
 func (s *Session) WriteText(remotePath, content string) error {
 	return s.writeText(remotePath, content, false)
 }
 
-// EditText saves to the same file the interactive editor opened through a link.
 func (s *Session) EditText(remotePath, content string) error {
 	return s.writeText(remotePath, content, true)
 }
 
-func (s *Session) writeText(remotePath, content string, followLinks bool) (err error) {
+func (s *Session) writeText(remotePath, content string, followLinks bool) error {
 	if len(content) > maxEditableFileSize {
 		return errors.New("文本内容超过 4 MiB 限制")
 	}
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() { s.resetFileClientOnErr(c, err) }()
-	remotePath, perm, err := editorTarget(c, remotePath, followLinks)
-	if err != nil {
-		return err
-	}
-	var id [12]byte
-	if _, err = rand.Read(id[:]); err != nil {
-		return err
-	}
-	parent, base := path.Split(remotePath)
-	if parent == "" {
-		parent = "."
-	}
-	canonicalDir, err := c.RealPath(parent)
-	if err != nil {
-		return err
-	}
-	target := path.Join(canonicalDir, base)
-	tmp := path.Join(canonicalDir, ".shell-edit-"+hex.EncodeToString(id[:])+".tmp")
-	f, err := c.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
-	if err != nil {
-		return err
-	}
-	defer func() {
+	return s.withFileClient(nil, func(_ context.Context, c *sftp.Client) (err error) {
+		remotePath, perm, err := editorTarget(c, remotePath, followLinks)
 		if err != nil {
-			_ = c.Remove(tmp)
+			return err
 		}
-	}()
-	if err = c.Chmod(tmp, perm); err != nil {
-		f.Close()
-		return fmt.Errorf("无法保留文件权限：%w", err)
-	}
-	if _, err = io.WriteString(f, content); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if _, _, err = editorTarget(c, target, false); err != nil {
-		return err
-	}
-	if resolved, resolveErr := c.RealPath(parent); resolveErr != nil {
-		return resolveErr
-	} else if resolved != canonicalDir {
-		return errors.New("远端目标目录已变更，已取消写入")
-	}
-	err = replaceRemote(c, tmp, target)
-	return err
+		parent, base := path.Split(remotePath)
+		if parent == "" {
+			parent = "."
+		}
+		canonicalDir, err := c.RealPath(parent)
+		if err != nil {
+			return err
+		}
+		target := path.Join(canonicalDir, base)
+		tmp, f, err := createRemoteTemp(c, canonicalDir, ".shell-edit-", ".tmp")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err != nil {
+				_ = c.Remove(tmp)
+			}
+		}()
+		if err = c.Chmod(tmp, perm); err != nil {
+			f.Close()
+			return fmt.Errorf("无法保留文件权限：%w", err)
+		}
+		if _, err = io.WriteString(f, content); err != nil {
+			f.Close()
+			return err
+		}
+		if err = f.Close(); err != nil {
+			return err
+		}
+		if _, _, err = editorTarget(c, target, false); err != nil {
+			return err
+		}
+		if resolved, resolveErr := c.RealPath(parent); resolveErr != nil {
+			return resolveErr
+		} else if resolved != canonicalDir {
+			return errors.New("远端目标目录已变更，已取消写入")
+		}
+		return replaceRemote(c, tmp, target)
+	})
 }
 
 func posixPermBits(info os.FileInfo) uint32 {
@@ -944,62 +853,45 @@ func posixPermBits(info os.FileInfo) uint32 {
 	return m
 }
 
-// StatDetail inspects a remote path via Lstat and collects symlink target, octal mode, UID/GID, access time, and direct child count.
 func (s *Session) StatDetail(remotePath string) (EntryDetail, error) {
-	if remotePath == "" || strings.ContainsRune(remotePath, 0) {
+	if !validRemotePath(remotePath, true) {
 		return EntryDetail{}, errors.New("请输入有效的远端路径")
 	}
-	c, err := s.fileClient()
-	if err != nil {
-		return EntryDetail{}, err
-	}
-	cleanPath := path.Clean(remotePath)
-	if remotePath == "~" || remotePath == "." {
-		if resolved, rpErr := c.RealPath("."); rpErr == nil && resolved != "" {
-			cleanPath = resolved
-		}
-	}
-	info, err := c.Lstat(cleanPath)
-	if err != nil {
-		s.resetFileClientOnErr(c, err)
-		return EntryDetail{}, err
-	}
-	permBits := posixPermBits(info)
-	detail := EntryDetail{
-		Entry: directoryEntry(cleanPath, info),
-		Octal: fmt.Sprintf("%04o", permBits),
-	}
-	if st, ok := info.Sys().(*sftp.FileStat); ok && st != nil {
-		detail.UID = st.UID
-		detail.GID = st.GID
-		if st.Atime > 0 {
-			detail.AccessTime = int64(st.Atime)
-		}
-	}
-	if detail.IsSymlink {
-		if target, linkErr := c.ReadLink(cleanPath); linkErr == nil {
-			detail.LinkTarget = target
-		}
-	}
-	if detail.IsDir && !detail.IsSymlink {
-		if items, dirErr := c.ReadDir(cleanPath); dirErr == nil {
-			count := 0
-			for _, it := range items {
-				name := it.Name()
-				if name == "" || name == "." || name == ".." {
-					continue
-				}
-				count++
+	return withFileClientVal(s, nil, func(_ context.Context, c *sftp.Client) (EntryDetail, error) {
+		cleanPath := path.Clean(remotePath)
+		if remotePath == "~" || remotePath == "." {
+			if resolved, rpErr := c.RealPath("."); rpErr == nil && resolved != "" {
+				cleanPath = resolved
 			}
-			detail.ItemCount = count
 		}
-	}
-	return detail, nil
+		info, err := c.Lstat(cleanPath)
+		if err != nil {
+			return EntryDetail{}, err
+		}
+		detail := EntryDetail{Entry: directoryEntry(cleanPath, info), Octal: fmt.Sprintf("%04o", posixPermBits(info))}
+		if st, ok := info.Sys().(*sftp.FileStat); ok && st != nil {
+			detail.UID, detail.GID = st.UID, st.GID
+			if st.Atime > 0 {
+				detail.AccessTime = int64(st.Atime)
+			}
+		}
+		if detail.IsSymlink {
+			detail.LinkTarget, _ = c.ReadLink(cleanPath)
+		}
+		if detail.IsDir && !detail.IsSymlink {
+			if items, dirErr := c.ReadDir(cleanPath); dirErr == nil {
+				for _, it := range items {
+					if name := it.Name(); name != "" && name != "." && name != ".." {
+						detail.ItemCount++
+					}
+				}
+			}
+		}
+		return detail, nil
+	})
 }
 
-func isWindowsReservedName(name string) bool {
-	return winfs.IsReservedName(name)
-}
+func isWindowsReservedName(name string) bool { return winfs.IsReservedName(name) }
 
 func validateLocalEntryName(name string) error {
 	if name == "" || name == "." || name == ".." {
@@ -1039,11 +931,8 @@ type localUploadItem struct {
 	size      int64
 }
 
-// UploadDir recursively uploads a local directory to remoteDir, skipping symlinks and reporting aggregate progress.
 func (s *Session) UploadDir(ctx context.Context, localDir, remoteDir string, overwrite bool, onProgress func(done, total int64, currentItem string)) (int, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -1051,7 +940,7 @@ func (s *Session) UploadDir(ctx context.Context, localDir, remoteDir string, ove
 	if localDir == "" || localDir == "." {
 		return 0, errors.New("请输入有效的本地目录路径")
 	}
-	if remoteDir == "" || strings.ContainsRune(remoteDir, 0) {
+	if !validRemotePath(remoteDir, true) {
 		return 0, errors.New("请输入有效的远端目录路径")
 	}
 	rootInfo, err := os.Stat(localDir)
@@ -1069,21 +958,17 @@ func (s *Session) UploadDir(ctx context.Context, localDir, remoteDir string, ove
 	var dirs []string
 	var files []localUploadItem
 	var totalBytes int64
-	walkErr := filepath.WalkDir(localDir, func(curPath string, d fs.DirEntry, err error) error {
+	if err := filepath.WalkDir(localDir, func(curPath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		rel, relErr := filepath.Rel(localDir, curPath)
-		if relErr != nil {
-			return relErr
+		rel, err := filepath.Rel(localDir, curPath)
+		if err != nil || rel == "." {
+			return err
 		}
-		if rel == "." {
-			return nil
-		}
-		// Skip symlinks (both files and symlinked directories) to avoid cycles.
 		if d.Type()&os.ModeSymlink != 0 {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -1094,31 +979,22 @@ func (s *Session) UploadDir(ctx context.Context, localDir, remoteDir string, ove
 		if strings.ContainsRune(relSlash, 0) {
 			return fmt.Errorf("文件名包含非法空字符：%s", d.Name())
 		}
-		depth := strings.Count(relSlash, "/") + 1
-		if depth > maxDirWalkDepth {
+		if strings.Count(relSlash, "/")+1 > maxDirWalkDepth {
 			return errors.New("目录嵌套过深，已停止递归上传")
 		}
 		if d.IsDir() {
 			dirs = append(dirs, relSlash)
 			return nil
 		}
-		info, infoErr := d.Info()
-		if infoErr != nil {
-			return infoErr
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return err
 		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		files = append(files, localUploadItem{
-			localPath: curPath,
-			relPath:   relSlash,
-			size:      info.Size(),
-		})
+		files = append(files, localUploadItem{localPath: curPath, relPath: relSlash, size: info.Size()})
 		totalBytes += info.Size()
 		return nil
-	})
-	if walkErr != nil {
-		return 0, walkErr
+	}); err != nil {
+		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -1135,31 +1011,22 @@ func (s *Session) UploadDir(ctx context.Context, localDir, remoteDir string, ove
 			return 0, err
 		}
 		dirPath := path.Join(remoteDir, relDir)
-		// WalkDir visits parents before children; try a single-RTT Mkdir first and fall back to MkdirAll on conflict/missing ancestor.
-		if err := c.Mkdir(dirPath); err != nil {
+		if c.Mkdir(dirPath) != nil {
 			if err := c.MkdirAll(dirPath); err != nil {
 				s.resetFileClientOnErr(c, err)
 				return 0, err
 			}
 		}
 	}
-
-	return runDirTransferPool(
-		ctx,
-		files,
-		totalBytes,
+	return runDirTransferPool(ctx, files, totalBytes,
 		func(item localUploadItem) (string, int64) { return item.relPath, item.size },
 		func(workCtx context.Context, item localUploadItem, onProg ProgressFunc) error {
 			return s.UploadFile(workCtx, item.localPath, path.Join(remoteDir, item.relPath), overwrite, onProg)
-		},
-		onProgress,
-	)
+		}, onProgress)
 }
 
 func runDirTransferPool[T any](
-	ctx context.Context,
-	items []T,
-	totalBytes int64,
+	ctx context.Context, items []T, totalBytes int64,
 	itemInfo func(T) (relPath string, size int64),
 	transfer func(workCtx context.Context, item T, onProg ProgressFunc) error,
 	onProgress func(done, total int64, currentItem string),
@@ -1170,10 +1037,7 @@ func runDirTransferPool[T any](
 		}
 		return 0, nil
 	}
-
-	var aggBytes atomic.Int64
-	var completed atomic.Int64
-	var nextIdx atomic.Int64
+	var aggBytes, completed atomic.Int64
 	var progMu sync.Mutex
 	var lastReported int64
 	emitProgress := func(item string) {
@@ -1193,74 +1057,35 @@ func runDirTransferPool[T any](
 		onProgress(cur, totalBytes, item)
 		progMu.Unlock()
 	}
-
-	workCtx, cancelWork := context.WithCancel(ctx)
-	defer cancelWork()
-	var errOnce sync.Once
-	var firstErr error
-	setErr := func(e error) {
-		if e != nil {
-			errOnce.Do(func() {
-				firstErr = e
-				cancelWork()
-			})
-		}
-	}
-
-	numWorkers := min(dirTransferWorkers, len(items))
-	var wg sync.WaitGroup
-	wg.Add(numWorkers)
-	for range numWorkers {
-		go func() {
-			defer wg.Done()
-			for {
-				if workCtx.Err() != nil {
-					return
-				}
-				idx := int(nextIdx.Add(1) - 1)
-				if idx >= len(items) {
-					return
-				}
-				item := items[idx]
-				relPath, size := itemInfo(item)
-				emitProgress(relPath)
-				var prevFileDone int64
-				txErr := transfer(workCtx, item, func(fileDone, _ int64) {
-					if fileDone <= prevFileDone {
-						return
-					}
-					delta := fileDone - prevFileDone
-					if size > 0 && prevFileDone+delta > size {
-						delta = size - prevFileDone
-					}
-					if delta > 0 {
-						prevFileDone += delta
-						aggBytes.Add(delta)
-						emitProgress(relPath)
-					}
-				})
-				if txErr != nil {
-					setErr(txErr)
-					return
-				}
-				if size > prevFileDone {
-					aggBytes.Add(size - prevFileDone)
-				}
-				completed.Add(1)
+	err := runWorkerPool(ctx, items, dirTransferWorkers, func(workCtx context.Context, item T) error {
+		relPath, size := itemInfo(item)
+		emitProgress(relPath)
+		var prevFileDone int64
+		if txErr := transfer(workCtx, item, func(fileDone, _ int64) {
+			if fileDone <= prevFileDone {
+				return
+			}
+			delta := fileDone - prevFileDone
+			if size > 0 && prevFileDone+delta > size {
+				delta = size - prevFileDone
+			}
+			if delta > 0 {
+				prevFileDone += delta
+				aggBytes.Add(delta)
 				emitProgress(relPath)
 			}
-		}()
-	}
-	wg.Wait()
-
-	if firstErr != nil {
-		if ctx.Err() != nil {
-			return int(completed.Load()), ctx.Err()
+		}); txErr != nil {
+			return txErr
 		}
-		return int(completed.Load()), firstErr
-	}
-	if ctx.Err() != nil {
-		return int(completed.Load()), ctx.Err()
+		if size > prevFileDone {
+			aggBytes.Add(size - prevFileDone)
+		}
+		completed.Add(1)
+		emitProgress(relPath)
+		return nil
+	})
+	if err != nil {
+		return int(completed.Load()), err
 	}
 	if onProgress != nil {
 		onProgress(totalBytes, totalBytes, "")
@@ -1285,20 +1110,14 @@ func walkRemoteDir(ctx context.Context, c *sftp.Client, curRemote, relPrefix str
 	if err != nil {
 		return err
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].Name() < items[j].Name()
-	})
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Name() < items[j].Name() })
 	localNames := make(map[string]bool, len(items))
 	for _, item := range items {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		name := item.Name()
-		if name == "." || name == ".." {
-			continue
-		}
-		// Skip symlinks to avoid cycles or unexpected escapes.
-		if !item.IsDir() && !item.Mode().IsRegular() {
+		if name == "." || name == ".." || (!item.IsDir() && !item.Mode().IsRegular()) {
 			continue
 		}
 		if err := validateLocalEntryName(name); err != nil {
@@ -1320,46 +1139,31 @@ func walkRemoteDir(ctx context.Context, c *sftp.Client, curRemote, relPrefix str
 				return err
 			}
 		} else {
-			*files = append(*files, remoteDownloadItem{
-				remotePath: childRemote,
-				relPath:    childRel,
-				size:       item.Size(),
-			})
+			*files = append(*files, remoteDownloadItem{remotePath: childRemote, relPath: childRel, size: item.Size()})
 			*totalBytes += item.Size()
 		}
 	}
 	return nil
 }
 
-// DownloadDir recursively downloads a remote directory to localDir, validating Windows filenames and reporting aggregate progress.
 func (s *Session) DownloadDir(ctx context.Context, remoteDir, localDir string, overwrite bool, onProgress func(done, total int64, currentItem string)) (int, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = nonNilCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	localDir = filepath.Clean(strings.TrimSpace(localDir))
-	if remoteDir == "" || strings.ContainsRune(remoteDir, 0) {
+	if !validRemotePath(remoteDir, true) {
 		return 0, errors.New("请输入有效的远端目录路径")
 	}
 	if localDir == "" || localDir == "." {
 		return 0, errors.New("请输入有效的本地保存目录")
 	}
-	c, err := s.fileClient()
-	if err != nil {
-		return 0, err
-	}
 	var dirs []string
 	var files []remoteDownloadItem
 	var totalBytes int64
-	if err := walkRemoteDir(ctx, c, path.Clean(remoteDir), "", 0, &dirs, &files, &totalBytes); err != nil {
-		if ctx.Err() == nil {
-			s.resetFileClientOnErr(c, err)
-		}
-		return 0, err
-	}
-	if err := ctx.Err(); err != nil {
+	if err := s.withFileClient(ctx, func(ctx context.Context, c *sftp.Client) error {
+		return walkRemoteDir(ctx, c, path.Clean(remoteDir), "", 0, &dirs, &files, &totalBytes)
+	}); err != nil {
 		return 0, err
 	}
 	if err := os.MkdirAll(localDir, 0755); err != nil {
@@ -1380,12 +1184,8 @@ func (s *Session) DownloadDir(ctx context.Context, remoteDir, localDir string, o
 	if onProgress != nil {
 		onProgress(0, totalBytes, "")
 	}
-
 	skipFsync := len(files) > 1
-	return runDirTransferPool(
-		ctx,
-		files,
-		totalBytes,
+	return runDirTransferPool(ctx, files, totalBytes,
 		func(item remoteDownloadItem) (string, int64) { return item.relPath, item.size },
 		func(workCtx context.Context, item remoteDownloadItem, onProg ProgressFunc) error {
 			destPath := filepath.Join(localDir, filepath.FromSlash(item.relPath))
@@ -1393,20 +1193,11 @@ func (s *Session) DownloadDir(ctx context.Context, remoteDir, localDir string, o
 				return err
 			}
 			return s.downloadFile(workCtx, item.remotePath, destPath, overwrite, skipFsync, onProg)
-		},
-		onProgress,
-	)
+		}, onProgress)
 }
 
-// ChmodRecursive changes permissions on remotePath and optionally recursively across subdirectories (skipping symlinks).
 func (s *Session) ChmodRecursive(ctx context.Context, remotePath string, mode uint32, recursive bool) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if remotePath == "" || strings.ContainsRune(remotePath, 0) {
+	if !validRemotePath(remotePath, true) {
 		return errors.New("请输入有效的远端路径")
 	}
 	if mode > 0o7777 {
@@ -1415,15 +1206,9 @@ func (s *Session) ChmodRecursive(ctx context.Context, remotePath string, mode ui
 	if !recursive {
 		return s.Chmod(remotePath, mode)
 	}
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	err = chmodRecursiveWalk(ctx, c, path.Clean(remotePath), posixToFileMode(mode), 0)
-	if err != nil && ctx.Err() == nil {
-		s.resetFileClientOnErr(c, err)
-	}
-	return err
+	return s.withFileClient(ctx, func(ctx context.Context, c *sftp.Client) error {
+		return chmodRecursiveWalk(ctx, c, path.Clean(remotePath), posixToFileMode(mode), 0)
+	})
 }
 
 func chmodRecursiveWalk(ctx context.Context, c *sftp.Client, target string, perm os.FileMode, depth int) error {
@@ -1446,34 +1231,16 @@ func chmodRecursiveWalk(ctx context.Context, c *sftp.Client, target string, perm
 	if !info.IsDir() {
 		return c.Chmod(target, perm)
 	}
-	// Apply directory chmod before descending when read+exec are present, or after descending when restricting access.
 	if perm&0o500 == 0o500 {
 		if err := c.Chmod(target, perm); err != nil {
 			return err
 		}
 	}
-	entries, err := c.ReadDirContext(ctx, target)
+	leaves, subdirs, err := readRemoteChildren(ctx, c, target, true)
 	if err != nil {
 		return err
 	}
-	var leaves []string
-	var subdirs []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
-			continue
-		}
-		if entry.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		child := path.Join(target, name)
-		if entry.IsDir() {
-			subdirs = append(subdirs, child)
-		} else {
-			leaves = append(leaves, child)
-		}
-	}
-	if err := runLeafOps(ctx, leaves, func(p string) error { return c.Chmod(p, perm) }); err != nil {
+	if err := runWorkerPool(ctx, leaves, sftpLeafOpWorkers, func(_ context.Context, p string) error { return c.Chmod(p, perm) }); err != nil {
 		return err
 	}
 	for _, sub := range subdirs {
@@ -1482,16 +1249,12 @@ func chmodRecursiveWalk(ctx context.Context, c *sftp.Client, target string, perm
 		}
 	}
 	if perm&0o500 != 0o500 {
-		if err := c.Chmod(target, perm); err != nil {
-			return err
-		}
+		return c.Chmod(target, perm)
 	}
 	return nil
 }
 
-func shellQuotePOSIX(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+func shellQuotePOSIX(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 type ctxReader struct {
 	ctx context.Context
@@ -1505,22 +1268,11 @@ func (r *ctxReader) Read(p []byte) (int, error) {
 	return r.r.Read(p)
 }
 
-// CopyRemote copies a remote file or directory (recursively, skipping symlink loops) to dstPath.
-// When POSIX exec is available on the session, it first attempts a fast server-side copy before
-// falling back to pipelined SFTP copy.
-func (s *Session) CopyRemote(ctx context.Context, srcPath, dstPath string) (err error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if strings.TrimSpace(srcPath) == "" || strings.TrimSpace(dstPath) == "" ||
-		strings.ContainsRune(srcPath, 0) || strings.ContainsRune(dstPath, 0) {
+func (s *Session) CopyRemote(ctx context.Context, srcPath, dstPath string) error {
+	if !validRemotePath(strings.TrimSpace(srcPath), true) || !validRemotePath(strings.TrimSpace(dstPath), true) {
 		return errors.New("请输入有效的源路径和目标路径")
 	}
-	srcClean := path.Clean(srcPath)
-	dstClean := path.Clean(dstPath)
+	srcClean, dstClean := path.Clean(srcPath), path.Clean(dstPath)
 	if srcClean == dstClean {
 		return errors.New("目标路径不能与源路径相同")
 	}
@@ -1531,95 +1283,73 @@ func (s *Session) CopyRemote(ctx context.Context, srcPath, dstPath string) (err 
 	if strings.HasPrefix(dstClean+"/", srcPrefix) {
 		return errors.New("不能将目录复制到其自身或子目录中")
 	}
-	c, err := s.fileClient()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if ctx.Err() == nil {
-			s.resetFileClientOnErr(c, err)
-		}
-	}()
-	srcInfo, err := c.Lstat(srcClean)
-	if err != nil {
-		return err
-	}
-	if srcInfo.Mode()&os.ModeSymlink != 0 {
-		linkTarget, linkErr := c.ReadLink(srcClean)
-		if linkErr != nil {
-			err = linkErr
+	return s.withFileClient(ctx, func(ctx context.Context, c *sftp.Client) error {
+		srcInfo, err := c.Lstat(srcClean)
+		if err != nil {
 			return err
 		}
-		err = c.Symlink(linkTarget, dstClean)
-		return err
-	}
-	if !srcInfo.IsDir() && !srcInfo.Mode().IsRegular() {
-		return errors.New("仅支持复制普通文件、目录或符号链接")
-	}
-
-	dstInfo, dstStatErr := c.Lstat(dstClean)
-	if dstStatErr == nil {
-		if srcInfo.Mode().IsRegular() && !dstInfo.Mode().IsRegular() {
-			return errors.New("只允许覆盖普通文件")
-		}
-		if srcInfo.IsDir() && !dstInfo.IsDir() {
-			return errors.New("目标路径已存在且不是目录")
-		}
-	} else if !errors.Is(dstStatErr, os.ErrNotExist) {
-		err = dstStatErr
-		return err
-	}
-
-	// Fast server-side POSIX cp path (0 payload round-trips over WAN).
-	if s.client != nil && !s.closed.Load() {
-		if srcInfo.Mode().IsRegular() {
-			if copied, copyErr := s.copyRemoteFileFast(ctx, c, srcClean, dstClean, dstInfo, dstStatErr); copied || copyErr != nil {
-				err = copyErr
+		if srcInfo.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := c.ReadLink(srcClean)
+			if err != nil {
 				return err
 			}
-		} else if errors.Is(dstStatErr, os.ErrNotExist) {
-			cpCmd := "cp -R -P -p -- " + shellQuotePOSIX(srcClean) + " " + shellQuotePOSIX(dstClean)
-			res, execErr := s.ExecDetailed(ctx, cpCmd, 4096)
-			if ctx.Err() != nil {
-				err = ctx.Err()
-				return err
+			return c.Symlink(linkTarget, dstClean)
+		}
+		if !srcInfo.IsDir() && !srcInfo.Mode().IsRegular() {
+			return errors.New("仅支持复制普通文件、目录或符号链接")
+		}
+		dstInfo, dstStatErr := c.Lstat(dstClean)
+		if dstStatErr == nil {
+			if srcInfo.Mode().IsRegular() && !dstInfo.Mode().IsRegular() {
+				return errors.New("只允许覆盖普通文件")
 			}
-			if execErr == nil && res.ExitCode == 0 {
-				if _, verifyErr := c.Lstat(dstClean); verifyErr == nil {
-					return nil
-				} else if isSFTPConnectionBroken(verifyErr) {
-					err = verifyErr
-					return err
+			if srcInfo.IsDir() && !dstInfo.IsDir() {
+				return errors.New("目标路径已存在且不是目录")
+			}
+		} else if !errors.Is(dstStatErr, os.ErrNotExist) {
+			return dstStatErr
+		}
+		if s.client != nil && !s.closed.Load() {
+			if srcInfo.Mode().IsRegular() {
+				if copied, copyErr := s.copyRemoteFileFast(ctx, c, srcClean, dstClean, dstInfo, dstStatErr); copied || copyErr != nil {
+					return copyErr
+				}
+			} else if errors.Is(dstStatErr, os.ErrNotExist) {
+				cpCmd := "cp -R -P -p -- " + shellQuotePOSIX(srcClean) + " " + shellQuotePOSIX(dstClean)
+				res, execErr := s.ExecDetailed(ctx, cpCmd, 4096)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if execErr == nil && res.ExitCode == 0 {
+					if _, verifyErr := c.Lstat(dstClean); verifyErr == nil {
+						return nil
+					} else if isSFTPConnectionBroken(verifyErr) {
+						return verifyErr
+					}
 				}
 			}
 		}
-	}
-
-	if srcInfo.IsDir() {
-		err = copyRemoteDir(ctx, c, srcClean, dstClean, srcInfo, 0)
-	} else {
-		err = copyRemoteFile(ctx, c, srcClean, dstClean, srcInfo)
-	}
-	return err
+		if srcInfo.IsDir() {
+			return copyRemoteDir(ctx, c, srcClean, dstClean, srcInfo, 0)
+		}
+		return copyRemoteFile(ctx, c, srcClean, dstClean, srcInfo)
+	})
 }
 
 func (s *Session) copyRemoteFileFast(ctx context.Context, c *sftp.Client, src, dst string, dstInfo os.FileInfo, dstStatErr error) (copied bool, err error) {
-	dstDir := path.Dir(dst)
-	srcDir := path.Dir(src)
+	dstDir, srcDir := path.Dir(dst), path.Dir(src)
 	dstParent, err := c.RealPath(dstDir)
 	if err != nil {
 		return false, err
 	}
 	srcParent := dstParent
 	if srcDir != dstDir {
-		srcParent, err = c.RealPath(srcDir)
-		if err != nil {
+		if srcParent, err = c.RealPath(srcDir); err != nil {
 			return false, err
 		}
 	}
 	origDst := dst
-	dst = path.Join(dstParent, path.Base(dst))
-	src = path.Join(srcParent, path.Base(src))
+	dst, src = path.Join(dstParent, path.Base(dst)), path.Join(srcParent, path.Base(src))
 	_, posixRename := c.HasExtension("posix-rename@openssh.com")
 	if dst != origDst {
 		dstInfo, dstStatErr = c.Lstat(dst)
@@ -1635,12 +1365,7 @@ func (s *Session) copyRemoteFileFast(ctx context.Context, c *sftp.Client, src, d
 		return false, dstStatErr
 	}
 
-	var id [12]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return false, err
-	}
-	tmp := path.Join(dstParent, ".shell-copy-tmp-"+hex.EncodeToString(id[:]))
-	f, err := c.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
+	tmp, f, err := createRemoteTemp(c, dstParent, ".shell-copy-tmp-", "")
 	if err != nil {
 		return false, err
 	}
@@ -1652,8 +1377,7 @@ func (s *Session) copyRemoteFileFast(ctx context.Context, c *sftp.Client, src, d
 	if err := f.Close(); err != nil {
 		return false, err
 	}
-	cmd := "cp -P -p -- " + shellQuotePOSIX(src) + " " + shellQuotePOSIX(tmp)
-	res, execErr := s.ExecDetailed(ctx, cmd, 4096)
+	res, execErr := s.ExecDetailed(ctx, "cp -P -p -- "+shellQuotePOSIX(src)+" "+shellQuotePOSIX(tmp), 4096)
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -1673,9 +1397,7 @@ func (s *Session) copyRemoteFileFast(ctx context.Context, c *sftp.Client, src, d
 		return false, err
 	}
 	if posixRename {
-		err = c.PosixRename(tmp, dst)
-		var status *sftp.StatusError
-		if errors.As(err, &status) && status.FxCode() == sftp.ErrSSHFxOpUnsupported {
+		if err = c.PosixRename(tmp, dst); isSFTPOpUnsupported(err) {
 			return false, nil
 		}
 	} else {
@@ -1699,12 +1421,7 @@ func copyRemoteFile(ctx context.Context, c *sftp.Client, srcPath, dstPath string
 	}
 	defer src.Close()
 
-	var id [12]byte
-	if _, err = rand.Read(id[:]); err != nil {
-		return err
-	}
-	tmp := path.Join(path.Dir(dstPath), ".shell-copy-"+hex.EncodeToString(id[:])+".tmp")
-	dst, err := c.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY)
+	tmp, dst, err := createRemoteTemp(c, path.Dir(dstPath), ".shell-copy-", ".tmp")
 	if err != nil {
 		return err
 	}
@@ -1714,32 +1431,25 @@ func copyRemoteFile(ctx context.Context, c *sftp.Client, srcPath, dstPath string
 		}
 	}()
 
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = src.Close()
-		_ = dst.Close()
-	})
+	stopCancel := context.AfterFunc(ctx, func() { _ = src.Close(); _ = dst.Close() })
 	_, copyErr := dst.ReadFromWithConcurrency(&ctxReader{ctx: ctx, r: src}, 32)
 	stopped := stopCancel()
 	closeErr := dst.Close()
 	if ctx.Err() != nil {
-		err = ctx.Err()
-		return err
+		return ctx.Err()
 	}
 	if copyErr != nil {
-		err = copyErr
-		return err
+		return copyErr
 	}
 	if closeErr != nil && stopped {
-		err = closeErr
-		return err
+		return closeErr
 	}
 	perm := srcInfo.Mode().Perm()
 	if perm == 0 {
 		perm = 0644
 	}
 	_ = c.Chmod(tmp, perm)
-	err = replaceRemote(c, tmp, dstPath)
-	return err
+	return replaceRemote(c, tmp, dstPath)
 }
 
 func copyRemoteDir(ctx context.Context, c *sftp.Client, srcDir, dstDir string, srcInfo os.FileInfo, depth int) error {
@@ -1764,15 +1474,10 @@ func copyRemoteDir(ctx context.Context, c *sftp.Client, srcDir, dstDir string, s
 			return err
 		}
 		name := entry.Name()
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		if !isSafeEntryName(name) || entry.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		// Skip symlinks inside copied directories to prevent symlink loops.
-		if entry.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		childSrc := path.Join(srcDir, name)
-		childDst := path.Join(dstDir, name)
+		childSrc, childDst := path.Join(srcDir, name), path.Join(dstDir, name)
 		if entry.IsDir() {
 			if err := copyRemoteDir(ctx, c, childSrc, childDst, entry, depth+1); err != nil {
 				return err

@@ -2,9 +2,7 @@ package main
 
 import (
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,15 +15,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Test seams so unit tests can exercise uninstall flows without modifying real HKCU keys
-// or spawning background cleanup helpers.
 var (
 	cleanAutoStartRegistry = local.CleanAllRegistryResidue
 	launchDataCleanup      = launchDetachedDataCleanup
 )
 
-// runUninstallCLI handles `Shell.exe --uninstall`: clears all Windows auto-start registry
-// entries and removes the entire `%LOCALAPPDATA%\Shell` data directory cleanly.
 func runUninstallCLI() int {
 	regErr := cleanAutoStartRegistry()
 	dataDir, dirErr := local.DataDir()
@@ -41,21 +35,20 @@ func runUninstallCLI() int {
 	return 0
 }
 
-// runCleanupDataCLI handles the hidden post-exit helper `Shell.exe --cleanup-data --pid <pid> --dir <dataDir>`.
-// SECURITY INVARIANT: strictly refuses to delete any directory other than `local.DataDir()`.
 func runCleanupDataCLI(args []string) int {
-	fs := flag.NewFlagSet("cleanup-data", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	cleanupFlag := fs.Bool("cleanup-data", false, "")
-	pid := fs.Int("pid", 0, "")
-	dir := fs.String("dir", "", "")
-
-	if err := fs.Parse(args); err != nil || !*cleanupFlag {
+	flags, err := parseCLIFlags(args, map[string]bool{"cleanup-data": true}, map[string]bool{"pid": true, "dir": true})
+	if err != nil || flags["cleanup-data"] != "true" {
 		return 2
 	}
-	rawDir := strings.TrimSpace(*dir)
+	rawDir := strings.TrimSpace(flags["dir"])
 	if rawDir == "" {
 		return 2
+	}
+	pid := 0
+	if rawPID := flags["pid"]; rawPID != "" {
+		if pid, err = strconv.Atoi(rawPID); err != nil {
+			return 2
+		}
 	}
 	expectedDir, err := local.DataDir()
 	if err != nil || expectedDir == "" {
@@ -75,17 +68,14 @@ func runCleanupDataCLI(args []string) int {
 		return 3
 	}
 
-	waitForProcessExit(*pid, 12*time.Second)
-
-	const maxAttempts = 24
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		err := os.RemoveAll(targetDir)
-		if err == nil {
+	waitForProcessExit(pid, 12*time.Second)
+	for attempt := range 24 {
+		if os.RemoveAll(targetDir) == nil {
 			if _, statErr := os.Stat(targetDir); os.IsNotExist(statErr) {
 				return 0
 			}
 		}
-		if attempt < maxAttempts-1 {
+		if attempt < 23 {
 			time.Sleep(250 * time.Millisecond)
 		}
 	}
@@ -96,18 +86,11 @@ func runCleanupDataCLI(args []string) int {
 }
 
 func launchDetachedDataCleanup(parentPID int, dataDir string) error {
-	exePath, err := os.Executable()
+	exePath, err := resolveCurrentExecutable()
 	if err != nil || exePath == "" {
 		return err
 	}
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
-		exePath = resolved
-	}
-	cmd := exec.Command(exePath,
-		"--cleanup-data",
-		"--pid", strconv.Itoa(parentPID),
-		"--dir", dataDir,
-	)
+	cmd := exec.Command(exePath, "--cleanup-data", "--pid", strconv.Itoa(parentPID), "--dir", dataDir)
 	cmd.Dir = os.TempDir()
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
@@ -116,8 +99,6 @@ func launchDetachedDataCleanup(parentPID int, dataDir string) error {
 	return cmd.Start()
 }
 
-// cleanupRuntimeLeftovers removes stale temporary atomic-write files and best-effort deletes
-// runtime lock/bridge files on clean app shutdown without creating any directories.
 func cleanupRuntimeLeftovers() {
 	dataDir, err := local.DataDir()
 	if err != nil || dataDir == "" {

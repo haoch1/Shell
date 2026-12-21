@@ -482,3 +482,27 @@ func TestShellConnectInstantReuseAndListToolsGuidance(t *testing.T) {
 		t.Fatalf("expected instant reuse of mcp-preconnected, got %+v", payload)
 	}
 }
+
+func TestProfileViewFlatJSON(t *testing.T) {
+	pv := toProfileView(local.Profile{
+		ID: "p1", Name: "Web", Group: "Prod", Host: "10.0.0.1", Port: 2222,
+		User: "deploy", Auth: "key", KeyPath: "/k", ProxyType: "socks5",
+		ProxyHost: "127.0.0.1", ProxyPort: 1080, ForwardAgent: true, AgentAccess: "allow",
+	}, true, true)
+	raw, err := json.Marshal(pv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, nested := m["Profile"]; nested {
+		t.Fatalf("ProfileView must marshal flat JSON, got nested Profile: %s", raw)
+	}
+	for _, key := range []string{"id", "name", "group", "host", "port", "user", "auth", "keyPath", "proxyType", "proxyHost", "proxyPort", "hasProxyPassword", "forwardAgent", "agentAccess", "remembered"} {
+		if _, ok := m[key]; !ok {
+			t.Fatalf("missing flat JSON key %q in %s", key, raw)
+		}
+	}
+}

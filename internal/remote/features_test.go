@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/haoch1/Shell/internal/termbuf"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -375,8 +376,7 @@ func TestLimitedBufferAndReadUntilMarkerOversizedLine(t *testing.T) {
 	bigLine := strings.Repeat("A", 96<<10)
 	payload := bigLine + "\n" + marker + "42\n"
 
-	var dst limitedBuffer
-	dst.limit = 1024
+	dst := termbuf.LimitedBuffer{Limit: 1024}
 	code, err := readUntilMarker(bufio.NewReaderSize(strings.NewReader(payload), 4096), marker, &dst)
 	if err != nil {
 		t.Fatalf("readUntilMarker failed: %v", err)
@@ -384,8 +384,8 @@ func TestLimitedBufferAndReadUntilMarkerOversizedLine(t *testing.T) {
 	if code != "42" {
 		t.Fatalf("expected exit code 42, got %q", code)
 	}
-	if dst.buf.Len() != 1024 || !dst.truncated {
-		t.Fatalf("expected output capped at 1024 with truncated=true, got len=%d truncated=%v", dst.buf.Len(), dst.truncated)
+	if dst.Buf.Len() != 1024 || !dst.Truncated {
+		t.Fatalf("expected output capped at 1024 with truncated=true, got len=%d truncated=%v", dst.Buf.Len(), dst.Truncated)
 	}
 }
 

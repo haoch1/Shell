@@ -26,24 +26,19 @@ type transferSpeedTracker struct {
 
 func newTransferSpeedTracker() *transferSpeedTracker {
 	now := time.Now()
-	return &transferSpeedTracker{
-		startAt: now,
-		lastAt:  now,
-	}
+	return &transferSpeedTracker{startAt: now, lastAt: now}
 }
 
 func (t *transferSpeedTracker) sample(done int64) int64 {
 	now := time.Now()
-	dt := now.Sub(t.lastAt).Seconds()
-	if dt >= 0.15 && done >= t.lastBytes {
+	if dt := now.Sub(t.lastAt).Seconds(); dt >= 0.15 && done >= t.lastBytes {
 		inst := float64(done-t.lastBytes) / dt
 		if t.emaBps <= 0 {
 			t.emaBps = inst
 		} else {
 			t.emaBps = 0.35*inst + 0.65*t.emaBps
 		}
-		t.lastAt = now
-		t.lastBytes = done
+		t.lastAt, t.lastBytes = now, done
 	} else if t.emaBps <= 0 && done > 0 {
 		if elapsed := now.Sub(t.startAt).Seconds(); elapsed >= 0.05 {
 			t.emaBps = float64(done) / elapsed
@@ -59,11 +54,10 @@ func (t *transferSpeedTracker) final(total int64) int64 {
 	if t.emaBps > 0 {
 		return int64(t.emaBps)
 	}
-	if total <= 0 {
-		return 0
-	}
-	if elapsed := time.Since(t.startAt).Seconds(); elapsed > 0 {
-		return int64(float64(total) / elapsed)
+	if total > 0 {
+		if elapsed := time.Since(t.startAt).Seconds(); elapsed > 0 {
+			return int64(float64(total) / elapsed)
+		}
 	}
 	return 0
 }
@@ -104,37 +98,26 @@ type transferProgressEvent struct {
 	CurrentItem string `json:"currentItem,omitempty"`
 }
 
-func (a *App) emitTransferRich(tid, sessionID, name, direction string, transferred, total, speedBps int64, status, errMsg, localPath, remotePath, currentItem string) {
-	if a.ctx == nil {
-		return
+func (a *App) emitTransfer(ev transferProgressEvent) {
+	if a.ctx != nil {
+		runtime.EventsEmit(a.ctx, "sftp:progress", ev)
 	}
-	runtime.EventsEmit(a.ctx, "sftp:progress", transferProgressEvent{
-		TransferID:  tid,
-		SessionID:   sessionID,
-		Name:        name,
-		Direction:   direction,
-		Transferred: transferred,
-		Total:       total,
-		SpeedBps:    speedBps,
-		Status:      status,
-		Error:       errMsg,
-		LocalPath:   localPath,
-		RemotePath:  remotePath,
-		CurrentItem: currentItem,
-	})
 }
 
 func (a *App) runTrackedTransfer(
 	sessionID, label, direction, localPath, remotePath string,
-	initialTotal int64,
-	throttleDir bool,
+	initialTotal int64, throttleDir bool,
 	run func(ctx context.Context, report func(done, total int64, currentItem string)) error,
 ) error {
 	tid, ctx, cleanup := a.registerTransfer()
 	defer cleanup()
 
 	speed := newTransferSpeedTracker()
-	a.emitTransferRich(tid, sessionID, label, direction, 0, initialTotal, 0, "running", "", localPath, remotePath, "")
+	ev := transferProgressEvent{
+		TransferID: tid, SessionID: sessionID, Name: label, Direction: direction,
+		Total: initialTotal, Status: "running", LocalPath: localPath, RemotePath: remotePath,
+	}
+	a.emitTransfer(ev)
 
 	var lastDone int64
 	lastTotal := initialTotal
@@ -151,31 +134,31 @@ func (a *App) runTrackedTransfer(
 			if currentItem == lastItem && !lastEmit.IsZero() && now.Sub(lastEmit) < 80*time.Millisecond && done < total {
 				return
 			}
-			lastItem = currentItem
-			lastEmit = now
+			lastItem, lastEmit = currentItem, now
 		}
-		a.emitTransferRich(tid, sessionID, label, direction, done, total, speed.sample(done), "running", "", localPath, remotePath, currentItem)
+		ev.Transferred, ev.Total, ev.SpeedBps, ev.CurrentItem = done, total, speed.sample(done), currentItem
+		a.emitTransfer(ev)
 	})
 	if err != nil {
-		status := "error"
+		ev.Status = "error"
 		if errors.Is(err, context.Canceled) {
-			status = "canceled"
+			ev.Status = "canceled"
 		}
-		a.emitTransferRich(tid, sessionID, label, direction, lastDone, lastTotal, 0, status, err.Error(), localPath, remotePath, lastItem)
+		ev.Transferred, ev.Total, ev.SpeedBps, ev.Error, ev.CurrentItem = lastDone, lastTotal, 0, err.Error(), lastItem
+		a.emitTransfer(ev)
 		return err
 	}
 	finalTotal := lastTotal
 	if finalTotal <= 0 {
 		finalTotal = lastDone
 	}
-	a.emitTransferRich(tid, sessionID, label, direction, finalTotal, finalTotal, speed.final(finalTotal), "done", "", localPath, remotePath, "")
+	ev.Transferred, ev.Total, ev.SpeedBps, ev.Status, ev.Error, ev.CurrentItem = finalTotal, finalTotal, speed.final(finalTotal), "done", "", ""
+	a.emitTransfer(ev)
 	return nil
 }
 
 func (a *App) PickUploadFolder() (string, error) {
-	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "选择要上传的文件夹",
-	})
+	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择要上传的文件夹"})
 }
 
 func (a *App) downloadRemoteDirInto(s *remote.Session, id, remoteDir, destDir, label string) error {
@@ -187,9 +170,7 @@ func (a *App) downloadRemoteDirInto(s *remote.Session, id, remoteDir, destDir, l
 
 func (a *App) downloadRemoteFileInto(s *remote.Session, id, remotePath, localPath, label string) error {
 	return a.runTrackedTransfer(id, label, "download", localPath, remotePath, 0, false, func(ctx context.Context, report func(int64, int64, string)) error {
-		return s.DownloadFile(ctx, remotePath, localPath, true, func(done, total int64) {
-			report(done, total, "")
-		})
+		return s.DownloadFile(ctx, remotePath, localPath, true, func(done, total int64) { report(done, total, "") })
 	})
 }
 
@@ -201,9 +182,7 @@ func (a *App) DownloadDirectory(id, remoteDir string) (string, error) {
 	if remoteDir == "" {
 		return "", errors.New("请输入有效的远端目录路径")
 	}
-	destParent, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "选择下载保存目录",
-	})
+	destParent, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择下载保存目录"})
 	if err != nil || destParent == "" {
 		return "", err
 	}
@@ -242,19 +221,13 @@ func (a *App) BatchDownloadRemote(id string, remotePaths []string) (string, erro
 		return "", err
 	}
 	cleaned, err := batchDownloadPaths(remotePaths)
-	if err != nil {
+	if err != nil || len(cleaned) == 0 {
 		return "", err
 	}
-	if len(cleaned) == 0 {
-		return "", nil
-	}
-	destParent, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
-		Title: "选择批量下载保存目录",
-	})
+	destParent, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择批量下载保存目录"})
 	if err != nil || destParent == "" {
 		return "", err
 	}
-
 	var firstErr error
 	for _, rp := range cleaned {
 		entry, statErr := s.StatEntry(rp)
@@ -317,27 +290,13 @@ func (a *App) DeleteRemoteBatch(id string, paths []string) (int, error) {
 }
 
 func (a *App) ChmodRemoteRecursive(id, remotePath string, mode uint32, recursive bool) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.ChmodRecursive(a.baseContext(), remotePath, mode, recursive)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.ChmodRecursive(a.baseContext(), remotePath, mode, recursive) })
 }
-
 func (a *App) CopyRemote(id, srcPath, dstPath string) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.CopyRemote(a.baseContext(), srcPath, dstPath)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.CopyRemote(a.baseContext(), srcPath, dstPath) })
 }
-
 func (a *App) StatRemote(id, remotePath string) (remote.EntryDetail, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return remote.EntryDetail{}, err
-	}
-	return s.StatDetail(remotePath)
+	return withRemote(a, id, func(s *remote.Session) (remote.EntryDetail, error) { return s.StatDetail(remotePath) })
 }
 
 func validateRevealLocalPath(localPath string) (string, os.FileInfo, error) {
@@ -364,21 +323,22 @@ func validateRevealLocalPath(localPath string) (string, os.FileInfo, error) {
 	return absPath, info, nil
 }
 
-func openInExplorer(absPath string, selectFile bool) error {
-	explorer := "explorer.exe"
+func explorerExePath() string {
 	if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
 		candidate := filepath.Join(sysRoot, "explorer.exe")
-		if _, statErr := os.Stat(candidate); statErr == nil {
-			explorer = candidate
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
 		}
 	}
+	return "explorer.exe"
+}
+
+func openInExplorer(absPath string, selectFile bool) error {
+	explorer := explorerExePath()
 	var cmd *exec.Cmd
 	if selectFile {
 		cmd = exec.Command(explorer)
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			HideWindow: true,
-			CmdLine:    fmt.Sprintf(`"%s" /select,"%s"`, explorer, absPath),
-		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CmdLine: fmt.Sprintf(`"%s" /select,"%s"`, explorer, absPath)}
 	} else {
 		cmd = exec.Command(explorer, absPath)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -386,7 +346,6 @@ func openInExplorer(absPath string, selectFile bool) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	// Reap the launcher child process so its Windows process handle is released promptly.
 	go func() { _ = cmd.Wait() }()
 	return nil
 }

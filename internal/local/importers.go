@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -53,6 +52,95 @@ type ImportPreviewResult struct {
 
 const maxImportFileBytes = 16 << 20
 
+func parsePort(s string, def int) int {
+	if p, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && p >= 1 && p <= 65535 {
+		return p
+	}
+	return def
+}
+
+func parseHexPort(s string, def int) int {
+	if p, err := strconv.ParseInt(strings.TrimSpace(s), 16, 32); err == nil && p >= 1 && p <= 65535 {
+		return int(p)
+	}
+	return def
+}
+
+func joinFormats(formats map[string]bool) string {
+	if len(formats) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(formats))
+	for k := range formats {
+		names = append(names, k)
+	}
+	return strings.Join(names, " + ")
+}
+
+func finalizeImportedHost(h ImportedHost, fallbackName string) ImportedHost {
+	if h.Name == "" {
+		h.Name = fallbackName
+	}
+	if h.Name == "" {
+		h.Name = h.Host
+	}
+	if h.User == "" {
+		h.User = "root"
+	}
+	if h.Port < 1 || h.Port > 65535 {
+		h.Port = 22
+	}
+	if h.Auth == "" {
+		if h.KeyPath != "" {
+			h.Auth = "key"
+		} else {
+			h.Auth = "password"
+		}
+	}
+	return h
+}
+
+func splitUserHostPort(spec, defaultUser string, defaultPort int) (user, host string, port int) {
+	user, port = defaultUser, defaultPort
+	rest := strings.TrimSpace(spec)
+	if u, h, hasAt := strings.Cut(rest, "@"); hasAt && h != "" {
+		user = strings.TrimSpace(u)
+		rest = strings.TrimSpace(h)
+	}
+	host = rest
+	if strings.HasPrefix(rest, "[") {
+		if closeIdx := strings.IndexByte(rest, ']'); closeIdx > 1 {
+			host = rest[1:closeIdx]
+			if tail := rest[closeIdx+1:]; strings.HasPrefix(tail, ":") {
+				port = parsePort(tail[1:], port)
+			}
+		}
+	} else if strings.Count(rest, ":") == 1 {
+		if h, pStr, ok := strings.Cut(rest, ":"); ok {
+			if p := parsePort(pStr, 0); p > 0 {
+				host, port = h, p
+			}
+		}
+	}
+	return user, host, port
+}
+
+func hostSavedKey(user, host string, port int) string {
+	return strings.ToLower(user + "@" + host + ":" + strconv.Itoa(port))
+}
+
+func existingHostKeySet() map[string]bool {
+	existing, err := Profiles()
+	if err != nil {
+		return nil
+	}
+	byKey := make(map[string]bool, len(existing))
+	for _, p := range existing {
+		byKey[hostSavedKey(p.User, p.Host, p.Port)] = true
+	}
+	return byKey
+}
+
 // ParseImportFiles auto-detects and parses one or more exported config files from mainstream SSH clients:
 // OpenSSH config, Xshell (.xsh / .zip / .xts), MobaXterm (.mxtsessions), FinalShell (.json),
 // Termius (.csv / .json), Tabby (.yaml / .yml), Electerm (.json), SecureCRT (.xml / .ini),
@@ -70,25 +158,18 @@ func ParseImportFiles(paths []string) (ImportPreviewResult, error) {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(p))
+		var (
+			sub ImportPreviewResult
+			err error
+		)
 		if ext == ".zip" || ext == ".xts" {
-			sub, err := parseZipArchive(p)
-			if err != nil {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", filepath.Base(p), err))
-				continue
+			sub, err = parseZipArchive(p)
+		} else {
+			var raw []byte
+			if raw, err = readLimited(p, maxImportFileBytes); err == nil {
+				sub, err = parseImportBytesWithPath(p, raw)
 			}
-			if sub.DetectedFormat != "" {
-				formats[sub.DetectedFormat] = true
-			}
-			result.Hosts = append(result.Hosts, sub.Hosts...)
-			result.Warnings = append(result.Warnings, sub.Warnings...)
-			continue
 		}
-		raw, err := readLimited(p, maxImportFileBytes)
-		if err != nil {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", filepath.Base(p), err))
-			continue
-		}
-		sub, err := parseImportBytesWithPath(p, raw)
 		if err != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("%s: %v", filepath.Base(p), err))
 			continue
@@ -100,17 +181,7 @@ func ParseImportFiles(paths []string) (ImportPreviewResult, error) {
 		result.Warnings = append(result.Warnings, sub.Warnings...)
 	}
 
-	if len(formats) == 1 {
-		for k := range formats {
-			result.DetectedFormat = k
-		}
-	} else if len(formats) > 1 {
-		keys := make([]string, 0, len(formats))
-		for k := range formats {
-			keys = append(keys, k)
-		}
-		result.DetectedFormat = strings.Join(keys, " + ")
-	}
+	result.DetectedFormat = joinFormats(formats)
 	if len(result.Hosts) == 0 && len(result.Warnings) > 0 {
 		return result, errors.New(strings.Join(result.Warnings, "；"))
 	}
@@ -135,55 +206,41 @@ func parseImportBytesWithPath(filePath string, raw []byte) (ImportPreviewResult,
 
 	// 1. PuTTY / KiTTY .reg
 	if ext == ".reg" || strings.HasPrefix(trimmed, "Windows Registry Editor") || strings.Contains(trimmed, `SimonTatham\PuTTY\Sessions`) {
-		hosts := parsePuttyReg(text)
-		return ImportPreviewResult{DetectedFormat: "PuTTY / KiTTY (.reg)", Hosts: hosts}, nil
+		return ImportPreviewResult{DetectedFormat: "PuTTY / KiTTY (.reg)", Hosts: parsePuttyReg(text)}, nil
 	}
-
 	// 2. Xshell .xsh
 	if ext == ".xsh" || (strings.Contains(text, "[CONNECTION]") && strings.Contains(text, "[SessionInfo]")) {
-		hosts := parseXshellXSH(filename, text, "")
-		return ImportPreviewResult{DetectedFormat: "Xshell (.xsh)", Hosts: hosts}, nil
+		return ImportPreviewResult{DetectedFormat: "Xshell (.xsh)", Hosts: parseXshellXSH(filename, text, "")}, nil
 	}
-
 	// 3. MobaXterm .mxtsessions
-	if ext == ".mxtsessions" || strings.Contains(text, "[Bookmarks]") && strings.Contains(text, "#109#") {
-		hosts := parseMobaXterm(text)
-		return ImportPreviewResult{DetectedFormat: "MobaXterm (.mxtsessions)", Hosts: hosts}, nil
+	if ext == ".mxtsessions" || (strings.Contains(text, "[Bookmarks]") && strings.Contains(text, "#109#")) {
+		return ImportPreviewResult{DetectedFormat: "MobaXterm (.mxtsessions)", Hosts: parseMobaXterm(text)}, nil
 	}
-
 	// 4. SecureCRT XML
 	if ext == ".xml" || strings.HasPrefix(trimmed, "<?xml") || strings.HasPrefix(trimmed, "<VanDyke") {
-		hosts := parseSecureCRTXML(text)
-		if len(hosts) > 0 {
+		if hosts := parseSecureCRTXML(text); len(hosts) > 0 {
 			return ImportPreviewResult{DetectedFormat: "SecureCRT (.xml)", Hosts: hosts}, nil
 		}
 	}
-
 	// 5. SecureCRT single .ini session
 	if ext == ".ini" && (strings.Contains(text, `S:"Hostname"=`) || strings.Contains(text, `D:"[SSH2] Port"=`)) {
-		hosts := parseSecureCRTINI(filename, text, "")
-		return ImportPreviewResult{DetectedFormat: "SecureCRT (.ini)", Hosts: hosts}, nil
+		return ImportPreviewResult{DetectedFormat: "SecureCRT (.ini)", Hosts: parseSecureCRTINI(filename, text, "")}, nil
 	}
-
 	// 6. JSON formats (Electerm, WindTerm, FinalShell, Termius JSON, Shell native, generic JSON array)
 	if ext == ".json" || ext == ".sessions" || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		if fmtName, hosts, ok := parseJSONFormats(trimmed); ok {
 			return ImportPreviewResult{DetectedFormat: fmtName, Hosts: hosts}, nil
 		}
 	}
-
 	// 7. Tabby YAML config (.yaml / .yml)
 	if ext == ".yaml" || ext == ".yml" || (strings.Contains(text, "profiles:") && strings.Contains(text, "type: ssh")) {
-		hosts := parseTabbyYAML(text)
-		if len(hosts) > 0 {
+		if hosts := parseTabbyYAML(text); len(hosts) > 0 {
 			return ImportPreviewResult{DetectedFormat: "Tabby (.yaml)", Hosts: hosts}, nil
 		}
 	}
-
 	// 8. Netcatty / Termius / Royal TS / Generic CSV
 	if ext == ".csv" || ext == ".tsv" || looksLikeCSV(trimmed) {
-		fmtName, hosts, headerMatched := parseCSVDetailed(trimmed)
-		if headerMatched {
+		if fmtName, hosts, matched := parseCSVDetailed(trimmed); matched {
 			if len(hosts) == 0 {
 				return ImportPreviewResult{
 					DetectedFormat: fmtName,
@@ -193,13 +250,12 @@ func parseImportBytesWithPath(filePath string, raw []byte) (ImportPreviewResult,
 			return ImportPreviewResult{DetectedFormat: fmtName, Hosts: hosts}, nil
 		}
 	}
-
-	// 9. OpenSSH config (config, *.ssh, or contains `Host ` + `HostName `)
+	// 9. OpenSSH config
 	if lowerName == "config" || ext == ".ssh" || ext == ".conf" || containsOpenSSHDirectives(text) {
 		var hosts []ImportedHost
 		if filepath.IsAbs(filePath) {
 			if entries, err := ParseSSHConfig(filePath); err == nil && len(entries) > 0 {
-				hosts = sshConfigHostsToImported(entries)
+				hosts = SSHConfigHostsToImported(entries)
 			}
 		}
 		if len(hosts) == 0 {
@@ -209,19 +265,14 @@ func parseImportBytesWithPath(filePath string, raw []byte) (ImportPreviewResult,
 			return ImportPreviewResult{DetectedFormat: "OpenSSH Config", Hosts: hosts}, nil
 		}
 	}
-
 	// 10. Plain text list (`user@host:port` / `ssh -p 2222 user@host` per line)
 	if hosts := parsePlainHostLines(text); len(hosts) > 0 {
 		return ImportPreviewResult{DetectedFormat: "纯文本主机列表", Hosts: hosts}, nil
 	}
-
 	return ImportPreviewResult{}, errors.New("未能识别该文件格式或文件中未包含有效的 SSH 主机配置")
 }
 
 // ImportParsedHosts saves selected ImportedHost entries into Shell profiles in a single batched store transaction.
-// When overrideGroup is empty, each host preserves its original folder/group from the source tool!
-// Second pass resolves ProxyJump references against newly imported hosts, existing saved hosts,
-// multi-hop comma/semicolon chains, or inline `user@host:port` jump addresses.
 func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile, error) {
 	overrideGroup = strings.TrimSpace(overrideGroup)
 	if len(entries) == 0 {
@@ -233,7 +284,6 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 		if err != nil {
 			return err
 		}
-
 		type savedEntry struct {
 			entry   ImportedHost
 			listIdx int
@@ -243,30 +293,26 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 		byID := make(map[string]int, len(list)+len(entries))
 
 		registerLookup := func(p Profile) {
-			add := func(k string) {
-				k = strings.ToLower(strings.TrimSpace(k))
-				if k != "" {
+			for _, raw := range []string{
+				p.Name, p.Host,
+				fmt.Sprintf("%s:%d", p.Host, p.Port),
+				fmt.Sprintf("%s@%s", p.User, p.Host),
+				fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port),
+			} {
+				if k := strings.ToLower(strings.TrimSpace(raw)); k != "" {
 					if _, exists := lookup[k]; !exists {
 						lookup[k] = p.ID
 					}
 				}
 			}
-			add(p.Name)
-			add(p.Host)
-			add(fmt.Sprintf("%s:%d", p.Host, p.Port))
-			add(fmt.Sprintf("%s@%s", p.User, p.Host))
-			add(fmt.Sprintf("%s@%s:%d", p.User, p.Host, p.Port))
 		}
-
-		// Pre-register already-saved hosts so imported configs can reference existing bastions.
 		for idx, ep := range list {
 			byID[ep.ID] = idx
 			registerLookup(ep)
 		}
 
 		var vault map[string]credential
-		vaultLoaded := false
-		vaultDirty := false
+		vaultLoaded, vaultDirty, profilesDirty := false, false, false
 		stageSecret := func(saved Profile, sec string) error {
 			if sec == "" || len(sec) > 8192 || (saved.Auth != "password" && saved.Auth != "key") {
 				return nil
@@ -276,15 +322,13 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 				if err != nil {
 					return err
 				}
-				vault = v
-				vaultLoaded = true
+				vault, vaultLoaded = v, true
 			}
 			vault[saved.ID] = credential{For: identityKey(saved), Secret: sec}
 			vaultDirty = true
 			return nil
 		}
 
-		profilesDirty := false
 		for _, e := range entries {
 			grp := strings.TrimSpace(e.Group)
 			if overrideGroup != "" {
@@ -297,9 +341,7 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 				if _, err := os.Stat(keyPath); err == nil {
 					auth = "key"
 				} else if auth == "key" {
-					// Private key path from another machine doesn't exist locally; fallback to password cleanly
-					auth = "password"
-					keyPath = ""
+					auth, keyPath = "password", ""
 				}
 			}
 			if auth != "password" && auth != "key" && auth != "agent" {
@@ -317,25 +359,14 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 			if len(e.Tunnels) > 0 {
 				tunnels = append([]TunnelRule(nil), e.Tunnels...)
 			}
-			p := Profile{
-				Name:         strings.TrimSpace(e.Name),
-				Group:        grp,
-				Tags:         e.Tags,
-				Host:         strings.TrimSpace(e.Host),
-				Port:         port,
-				User:         user,
-				Auth:         auth,
-				KeyPath:      keyPath,
-				ProxyType:    strings.TrimSpace(e.ProxyType),
-				ProxyHost:    strings.TrimSpace(e.ProxyHost),
-				ProxyPort:    e.ProxyPort,
-				ProxyUser:    strings.TrimSpace(e.ProxyUser),
-				ForwardAgent: e.ForwardAgent,
-				KeepAliveSec: e.KeepAliveSec,
-				Notes:        strings.TrimSpace(e.Notes),
-				Tunnels:      tunnels,
-			}
-			saved, err := normalize(p)
+			saved, err := normalize(Profile{
+				Name: strings.TrimSpace(e.Name), Group: grp, Tags: e.Tags, Host: strings.TrimSpace(e.Host),
+				Port: port, User: user, Auth: auth, KeyPath: keyPath,
+				ProxyType: strings.TrimSpace(e.ProxyType), ProxyHost: strings.TrimSpace(e.ProxyHost),
+				ProxyPort: e.ProxyPort, ProxyUser: strings.TrimSpace(e.ProxyUser),
+				ForwardAgent: e.ForwardAgent, KeepAliveSec: e.KeepAliveSec,
+				Notes: strings.TrimSpace(e.Notes), Tunnels: tunnels,
+			})
 			if err != nil {
 				continue
 			}
@@ -349,18 +380,15 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 			byID[saved.ID] = listIdx
 			profilesDirty = true
 
-			// Stage imported password or key passphrase for single batched Windows DPAPI write (never written in plaintext).
-			if auth == "password" && e.Password != "" {
-				if err := stageSecret(saved, e.Password); err != nil {
-					return err
-				}
-			} else if auth == "key" && e.Passphrase != "" {
-				if err := stageSecret(saved, e.Passphrase); err != nil {
-					return err
-				}
+			sec := ""
+			if auth == "password" {
+				sec = e.Password
+			} else if auth == "key" {
+				sec = e.Passphrase
 			}
-
-			// Newly imported hosts take priority over older entries with the same alias.
+			if err := stageSecret(saved, sec); err != nil {
+				return err
+			}
 			if saved.Name != "" {
 				lookup[strings.ToLower(saved.Name)] = saved.ID
 			}
@@ -376,39 +404,12 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 			if id, ok := lookup[strings.ToLower(spec)]; ok {
 				return id
 			}
-			// Try parsing inline jump syntax: [user@]host[:port] or [user@][ipv6]:port
-			jUser := defaultUser
-			rest := spec
-			if u, h, hasAt := strings.Cut(rest, "@"); hasAt && h != "" {
-				jUser = strings.TrimSpace(u)
-				rest = strings.TrimSpace(h)
-			}
-			jHost := rest
-			jPort := 22
-			if strings.HasPrefix(rest, "[") {
-				if closeIdx := strings.IndexByte(rest, ']'); closeIdx > 1 {
-					jHost = rest[1:closeIdx]
-					if tail := rest[closeIdx+1:]; strings.HasPrefix(tail, ":") {
-						if pNum, err := strconv.Atoi(tail[1:]); err == nil && pNum >= 1 && pNum <= 65535 {
-							jPort = pNum
-						}
-					}
-				}
-			} else if strings.Count(rest, ":") == 1 {
-				if h, pStr, ok := strings.Cut(rest, ":"); ok {
-					if pNum, err := strconv.Atoi(pStr); err == nil && pNum >= 1 && pNum <= 65535 {
-						jHost = h
-						jPort = pNum
-					}
+			jUser, jHost, jPort := splitUserHostPort(spec, defaultUser, 22)
+			for _, k := range []string{strings.ToLower(jHost), strings.ToLower(fmt.Sprintf("%s:%d", jHost, jPort))} {
+				if id, ok := lookup[k]; ok {
+					return id
 				}
 			}
-			if id, ok := lookup[strings.ToLower(jHost)]; ok {
-				return id
-			}
-			if id, ok := lookup[strings.ToLower(fmt.Sprintf("%s:%d", jHost, jPort))]; ok {
-				return id
-			}
-			// Only auto-create an inline jump profile if it looks like a real IP/FQDN (contains '.' or ':').
 			if !strings.ContainsAny(jHost, ".:") {
 				return ""
 			}
@@ -418,14 +419,7 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 			if jUser == "" {
 				jUser = "root"
 			}
-			jp, err := normalize(Profile{
-				Name:  jHost,
-				Group: "跳板机",
-				Host:  jHost,
-				Port:  jPort,
-				User:  jUser,
-				Auth:  "password",
-			})
+			jp, err := normalize(Profile{Name: jHost, Group: "跳板机", Host: jHost, Port: jPort, User: jUser, Auth: "password"})
 			if err != nil {
 				return ""
 			}
@@ -443,22 +437,18 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 			return jp.ID
 		}
 
-		// Second pass: link ProxyJump references in memory (including multi-hop chains like "bastion1,bastion2")
 		for i := range pairs {
 			rawJump := strings.TrimSpace(pairs[i].entry.ProxyJump)
 			if rawJump == "" {
 				continue
 			}
-			selfID := list[pairs[i].listIdx].ID
-			selfUser := list[pairs[i].listIdx].User
-			hops := strings.FieldsFunc(rawJump, func(r rune) bool { return r == ',' || r == ';' })
+			selfID, selfUser := list[pairs[i].listIdx].ID, list[pairs[i].listIdx].User
 			var prevID string
-			for _, hop := range hops {
+			for _, hop := range strings.FieldsFunc(rawJump, func(r rune) bool { return r == ',' || r == ';' }) {
 				jid := resolveOrCreateJump(hop, selfUser)
 				if jid == "" || jid == selfID {
 					continue
 				}
-				// Chain intermediate hops if multi-hop and hop doesn't already have a jump parent
 				if prevID != "" && prevID != jid {
 					if hopIdx, ok := byID[jid]; ok && list[hopIdx].JumpHostID == "" {
 						list[hopIdx].JumpHostID = prevID
@@ -491,7 +481,6 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 		if err := commitStoreReplacements(replacements); err != nil {
 			return err
 		}
-
 		created = make([]Profile, 0, len(pairs))
 		for _, pr := range pairs {
 			created = append(created, list[pr.listIdx])
@@ -508,21 +497,15 @@ func ImportParsedHosts(entries []ImportedHost, overrideGroup string) ([]Profile,
 }
 
 func flagExistingHosts(hosts []ImportedHost) {
-	existing, err := Profiles()
-	if err != nil {
+	byKey := existingHostKeySet()
+	if len(byKey) == 0 {
 		return
 	}
-	byKey := make(map[string]bool, len(existing))
-	for _, p := range existing {
-		byKey[strings.ToLower(p.User+"@"+p.Host+":"+strconv.Itoa(p.Port))] = true
-	}
 	for i := range hosts {
-		k := strings.ToLower(hosts[i].User + "@" + hosts[i].Host + ":" + strconv.Itoa(hosts[i].Port))
-		hosts[i].AlreadySaved = byKey[k]
+		hosts[i].AlreadySaved = byKey[hostSavedKey(hosts[i].User, hosts[i].Host, hosts[i].Port)]
 	}
 }
 
-// decodeTextAuto decodes UTF-16LE/UTF-16BE (common in Xshell .xsh & Windows .reg exports) or UTF-8 with BOM.
 func decodeTextAuto(raw []byte) string {
 	if len(raw) >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
 		return decodeUTF16(raw[2:], false)
@@ -530,9 +513,7 @@ func decodeTextAuto(raw []byte) string {
 	if len(raw) >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
 		return decodeUTF16(raw[2:], true)
 	}
-	// Strip UTF-8 BOM
-	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
-	return string(raw)
+	return string(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
 }
 
 func decodeUTF16(b []byte, bigEndian bool) string {
@@ -562,7 +543,9 @@ func parseZipArchive(zipPath string) (ImportPreviewResult, error) {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(f.Name))
-		if ext != ".xsh" && ext != ".ini" && ext != ".json" && ext != ".xml" && ext != ".csv" && ext != ".mxtsessions" && ext != ".reg" && ext != ".yaml" && ext != ".yml" {
+		switch ext {
+		case ".xsh", ".ini", ".json", ".xml", ".csv", ".mxtsessions", ".reg", ".yaml", ".yml":
+		default:
 			continue
 		}
 		rc, err := f.Open()
@@ -580,44 +563,35 @@ func parseZipArchive(zipPath string) (ImportPreviewResult, error) {
 		}
 		folder = strings.Trim(strings.TrimPrefix(folder, "Sessions/"), "/")
 
-		if ext == ".xsh" {
-			hosts := parseXshellXSH(filepath.Base(f.Name), decodeTextAuto(data), folder)
-			if len(hosts) > 0 {
-				formats["Xshell 导出包"] = true
-				out.Hosts = append(out.Hosts, hosts...)
+		addHosts := func(label string, hosts []ImportedHost) {
+			if len(hosts) == 0 {
+				return
 			}
+			for i := range hosts {
+				if hosts[i].Group == "" && folder != "" {
+					hosts[i].Group = folder
+				}
+			}
+			if label != "" {
+				formats[label] = true
+			}
+			out.Hosts = append(out.Hosts, hosts...)
+		}
+		if ext == ".xsh" {
+			addHosts("Xshell 导出包", parseXshellXSH(filepath.Base(f.Name), decodeTextAuto(data), folder))
 			continue
 		}
 		if ext == ".ini" {
-			decoded := decodeTextAuto(data)
-			if strings.Contains(decoded, `S:"Hostname"=`) {
-				hosts := parseSecureCRTINI(filepath.Base(f.Name), decoded, folder)
-				if len(hosts) > 0 {
-					formats["SecureCRT 导出包"] = true
-					out.Hosts = append(out.Hosts, hosts...)
-				}
+			if decoded := decodeTextAuto(data); strings.Contains(decoded, `S:"Hostname"=`) {
+				addHosts("SecureCRT 导出包", parseSecureCRTINI(filepath.Base(f.Name), decoded, folder))
 				continue
 			}
 		}
-		if sub, err := ParseImportBytes(filepath.Base(f.Name), data); err == nil && len(sub.Hosts) > 0 {
-			for i := range sub.Hosts {
-				if sub.Hosts[i].Group == "" && folder != "" {
-					sub.Hosts[i].Group = folder
-				}
-			}
-			if sub.DetectedFormat != "" {
-				formats[sub.DetectedFormat] = true
-			}
-			out.Hosts = append(out.Hosts, sub.Hosts...)
+		if sub, err := ParseImportBytes(filepath.Base(f.Name), data); err == nil {
+			addHosts(sub.DetectedFormat, sub.Hosts)
 		}
 	}
-	if len(formats) > 0 {
-		names := make([]string, 0, len(formats))
-		for k := range formats {
-			names = append(names, k)
-		}
-		out.DetectedFormat = strings.Join(names, " + ")
-	}
+	out.DetectedFormat = joinFormats(formats)
 	return out, nil
 }
 
@@ -629,7 +603,7 @@ func parseXshellXSH(filename, text, group string) []ImportedHost {
 	scanner := bufio.NewScanner(strings.NewReader(text))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
+		if line == "" || line[0] == ';' || line[0] == '#' {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
@@ -647,9 +621,7 @@ func parseXshellXSH(filename, text, group string) []ImportedHost {
 			case "host":
 				host = v
 			case "port":
-				if p, err := strconv.Atoi(v); err == nil && p > 0 && p <= 65535 {
-					port = p
-				}
+				port = parsePort(v, port)
 			case "protocol":
 				proto = strings.ToUpper(v)
 			case "description":
@@ -671,13 +643,6 @@ func parseXshellXSH(filename, text, group string) []ImportedHost {
 	if host == "" || (proto != "" && proto != "SSH") {
 		return nil
 	}
-	name := strings.TrimSuffix(filename, filepath.Ext(filename))
-	if name == "" {
-		name = host
-	}
-	if user == "" {
-		user = "root"
-	}
 	auth := "password"
 	if strings.Contains(authMethod, "public") || strings.Contains(authMethod, "key") {
 		auth = "agent"
@@ -687,21 +652,11 @@ func parseXshellXSH(filename, text, group string) []ImportedHost {
 	if pType == "" && proxyRaw != "" {
 		proxyJump = proxyRaw
 	}
-	return []ImportedHost{{
-		Name:         name,
-		Host:         host,
-		Port:         port,
-		User:         user,
-		Auth:         auth,
-		Group:        group,
-		ProxyType:    pType,
-		ProxyHost:    pHost,
-		ProxyPort:    pPort,
-		ProxyUser:    pUser,
-		ProxyJump:    proxyJump,
-		Notes:        desc,
-		SourceFormat: "Xshell",
-	}}
+	return []ImportedHost{finalizeImportedHost(ImportedHost{
+		Host: host, Port: port, User: user, Auth: auth, Group: group,
+		ProxyType: pType, ProxyHost: pHost, ProxyPort: pPort, ProxyUser: pUser,
+		ProxyJump: proxyJump, Notes: desc, SourceFormat: "Xshell",
+	}, strings.TrimSuffix(filename, filepath.Ext(filename)))}
 }
 
 // --- 3. MobaXterm .mxtsessions ---
@@ -711,7 +666,7 @@ func parseMobaXterm(text string) []ImportedHost {
 	scanner := bufio.NewScanner(strings.NewReader(text))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ";") {
+		if line == "" || line[0] == ';' {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
@@ -726,68 +681,39 @@ func parseMobaXterm(text string) []ImportedHost {
 			currentGroup = strings.ReplaceAll(strings.TrimSpace(v), `\`, `/`)
 			continue
 		}
-		if strings.EqualFold(k, "ImgNum") {
-			continue
-		}
-		// SSH entries in MobaXterm begin with `#109#0%<host>%<port>%<user>%...`
-		if !strings.Contains(v, "#109#") {
+		if strings.EqualFold(k, "ImgNum") || !strings.Contains(v, "#109#") {
 			continue
 		}
 		parts := strings.Split(v, "%")
-		if len(parts) < 4 {
-			continue
-		}
-		// parts[0] is "#109#0" (protocol 0 = SSH)
-		if !strings.HasSuffix(parts[0], "#0") {
+		if len(parts) < 4 || !strings.HasSuffix(parts[0], "#0") {
 			continue
 		}
 		host := strings.TrimSpace(parts[1])
 		if host == "" {
 			continue
 		}
-		port := 22
-		if p, err := strconv.Atoi(strings.TrimSpace(parts[2])); err == nil && p > 0 && p <= 65535 {
-			port = p
-		}
-		user := strings.TrimSpace(parts[3])
-		if user == "" {
-			user = "root"
-		}
 		keyPath := ""
-		auth := "password"
-		// Optional private key path is often in parts[14]
 		if len(parts) > 14 && strings.TrimSpace(parts[14]) != "" && !strings.HasPrefix(parts[14], "_") {
 			keyPath = strings.TrimSpace(parts[14])
-			auth = "key"
 		}
-		// Optional MobaXterm SSH Gateway (parts[10]=gateway host, parts[11]=gateway port, parts[12]=gateway user)
 		proxyJump := ""
 		if len(parts) > 12 {
 			gwHost := strings.TrimSpace(parts[10])
 			if gwHost != "" && gwHost != "-1" && gwHost != "0" && strings.ContainsAny(gwHost, ".:") {
-				gwPort := strings.TrimSpace(parts[11])
-				gwUser := strings.TrimSpace(parts[12])
-				if gwUser != "" && gwUser != "-1" {
+				proxyJump = gwHost
+				if gwUser := strings.TrimSpace(parts[12]); gwUser != "" && gwUser != "-1" {
 					proxyJump = gwUser + "@" + gwHost
-				} else {
-					proxyJump = gwHost
 				}
-				if p, err := strconv.Atoi(gwPort); err == nil && p > 0 && p <= 65535 && p != 22 {
+				if p := parsePort(parts[11], 0); p > 0 && p != 22 {
 					proxyJump += ":" + strconv.Itoa(p)
 				}
 			}
 		}
-		out = append(out, ImportedHost{
-			Name:         strings.TrimSpace(k),
-			Host:         host,
-			Port:         port,
-			User:         user,
-			Auth:         auth,
-			KeyPath:      keyPath,
-			Group:        currentGroup,
-			ProxyJump:    proxyJump,
-			SourceFormat: "MobaXterm",
-		})
+		out = append(out, finalizeImportedHost(ImportedHost{
+			Name: strings.TrimSpace(k), Host: host, Port: parsePort(parts[2], 22),
+			User: strings.TrimSpace(parts[3]), KeyPath: keyPath, Group: currentGroup,
+			ProxyJump: proxyJump, SourceFormat: "MobaXterm",
+		}, host))
 	}
 	return out
 }
@@ -795,58 +721,53 @@ func parseMobaXterm(text string) []ImportedHost {
 // --- 4. PuTTY / KiTTY .reg ---
 var puttyRegUnescape = strings.NewReplacer("\\\\", "\\", "\\\"", "\"")
 
+type puttySession struct {
+	active, forwardAgent                         bool
+	name, host, user, proto, keyPath             string
+	proxyHost, proxyUser                         string
+	port, proxyMethod, proxyPort, pingMin, pingS int
+}
+
 func parsePuttyReg(text string) []ImportedHost {
 	var out []ImportedHost
-	var curName, host, user, proto, keyPath, proxyHost, proxyUser string
-	port := 22
-	proxyMethod, proxyPort := 0, 0
-	pingMin, pingSec, forwardAgent := 0, 0, false
-	inSession := false
-
+	cur := puttySession{port: 22}
 	flush := func() {
-		if inSession && host != "" && (proto == "" || strings.EqualFold(proto, "ssh")) {
-			// PuTTY sometimes stores user@host in HostName
-			if u, h, hasAt := strings.Cut(host, "@"); hasAt && h != "" {
-				if user == "" {
-					user = u
+		if cur.active && cur.host != "" && (cur.proto == "" || strings.EqualFold(cur.proto, "ssh")) {
+			if u, h, hasAt := strings.Cut(cur.host, "@"); hasAt && h != "" {
+				if cur.user == "" {
+					cur.user = u
 				}
-				host = h
-			}
-			if user == "" {
-				user = "root"
-			}
-			auth := "password"
-			if keyPath != "" {
-				auth = "key"
+				cur.host = h
 			}
 			pType := ""
-			if proxyHost != "" && proxyPort > 0 {
-				if proxyMethod == 3 {
+			if cur.proxyHost != "" && cur.proxyPort > 0 {
+				if cur.proxyMethod == 3 {
 					pType = "http"
-				} else if proxyMethod == 2 {
+				} else if cur.proxyMethod == 2 {
 					pType = "socks5"
 				}
 			}
-			out = append(out, ImportedHost{
-				Name:         curName,
-				Host:         host,
-				Port:         port,
-				User:         user,
-				Auth:         auth,
-				KeyPath:      keyPath,
-				ProxyType:    pType,
-				ProxyHost:    proxyHost,
-				ProxyPort:    proxyPort,
-				ProxyUser:    proxyUser,
-				KeepAliveSec: pingMin*60 + pingSec,
-				ForwardAgent: forwardAgent,
-				SourceFormat: "PuTTY",
-			})
+			out = append(out, finalizeImportedHost(ImportedHost{
+				Name: cur.name, Host: cur.host, Port: cur.port, User: cur.user, KeyPath: cur.keyPath,
+				ProxyType: pType, ProxyHost: cur.proxyHost, ProxyPort: cur.proxyPort, ProxyUser: cur.proxyUser,
+				KeepAliveSec: cur.pingMin*60 + cur.pingS, ForwardAgent: cur.forwardAgent, SourceFormat: "PuTTY",
+			}, cur.host))
 		}
-		inSession = false
-		curName, host, user, proto, keyPath, proxyHost, proxyUser = "", "", "", "", "", "", ""
-		port, proxyMethod, proxyPort = 22, 0, 0
-		pingMin, pingSec, forwardAgent = 0, 0, false
+		cur = puttySession{port: 22}
+	}
+	unq := func(s string) string {
+		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+			return puttyRegUnescape.Replace(s[1 : len(s)-1])
+		}
+		return s
+	}
+	parseDword := func(s string) (int, bool) {
+		if strings.HasPrefix(strings.ToLower(s), "dword:") {
+			if p, err := strconv.ParseInt(s[6:], 16, 32); err == nil {
+				return int(p), true
+			}
+		}
+		return 0, false
 	}
 
 	scanner := bufio.NewScanner(strings.NewReader(text))
@@ -855,131 +776,223 @@ func parsePuttyReg(text string) []ImportedHost {
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			flush()
 			sec := line[1 : len(line)-1]
-			marker := `\Sessions\`
-			if idx := strings.Index(strings.ToLower(sec), strings.ToLower(marker)); idx >= 0 {
+			const marker = `\sessions\`
+			if idx := strings.Index(strings.ToLower(sec), marker); idx >= 0 {
 				rawName := sec[idx+len(marker):]
 				if rawName != "" && !strings.EqualFold(rawName, "Default%20Settings") {
 					if decoded, err := url.PathUnescape(rawName); err == nil {
-						curName = decodePuTTYName(decoded)
+						cur.name = decodePuTTYName(decoded)
 					} else {
-						curName = rawName
+						cur.name = rawName
 					}
-					inSession = true
+					cur.active = true
 				}
 			}
 			continue
 		}
-		if !inSession {
+		if !cur.active {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
-		k = strings.Trim(strings.TrimSpace(k), `"`)
-		v = strings.TrimSpace(v)
-		unq := func(s string) string {
-			if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-				return puttyRegUnescape.Replace(s[1 : len(s)-1])
-			}
-			return s
-		}
-		parseHexDword := func(s string) (int, bool) {
-			if strings.HasPrefix(strings.ToLower(s), "dword:") {
-				if p, err := strconv.ParseInt(s[6:], 16, 32); err == nil {
-					return int(p), true
-				}
-			}
-			return 0, false
-		}
-		switch strings.ToLower(k) {
+		k, v = strings.ToLower(strings.Trim(strings.TrimSpace(k), `"`)), strings.TrimSpace(v)
+		switch k {
 		case "hostname":
-			host = unq(v)
+			cur.host = unq(v)
 		case "username":
-			user = unq(v)
+			cur.user = unq(v)
 		case "protocol":
-			proto = unq(v)
+			cur.proto = unq(v)
 		case "publickeyfile":
-			keyPath = unq(v)
+			cur.keyPath = unq(v)
 		case "portnumber":
-			if p, ok := parseHexDword(v); ok && p > 0 && p <= 65535 {
-				port = p
+			if p, ok := parseDword(v); ok && p >= 1 && p <= 65535 {
+				cur.port = p
 			}
 		case "proxymethod":
-			if m, ok := parseHexDword(v); ok {
-				proxyMethod = m
+			if m, ok := parseDword(v); ok {
+				cur.proxyMethod = m
 			}
 		case "proxyhost":
-			proxyHost = unq(v)
+			cur.proxyHost = unq(v)
 		case "proxyport":
-			if p, ok := parseHexDword(v); ok && p > 0 && p <= 65535 {
-				proxyPort = p
+			if p, ok := parseDword(v); ok && p >= 1 && p <= 65535 {
+				cur.proxyPort = p
 			}
 		case "proxyusername":
-			proxyUser = unq(v)
+			cur.proxyUser = unq(v)
 		case "pinginterval":
-			if n, ok := parseHexDword(v); ok && n <= 60 {
-				pingMin = n
+			if n, ok := parseDword(v); ok && n <= 60 {
+				cur.pingMin = n
 			}
 		case "pingintervalsecs":
-			if n, ok := parseHexDword(v); ok && n < 60 {
-				pingSec = n
+			if n, ok := parseDword(v); ok && n < 60 {
+				cur.pingS = n
 			}
 		case "agentfwd":
-			n, _ := parseHexDword(v)
-			forwardAgent = n == 1
+			n, _ := parseDword(v)
+			cur.forwardAgent = n == 1
 		}
 	}
 	flush()
 	return out
 }
 
-// --- 5. SecureCRT XML & INI ---
+// --- 5. SecureCRT XML (zero-reflection tag scanner) & INI ---
+func unescapeXML(s string) string {
+	if strings.IndexByte(s, '&') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '&' {
+			if semi := strings.IndexByte(s[i+1:], ';'); semi > 0 && semi <= 10 {
+				ent := s[i+1 : i+1+semi]
+				switch ent {
+				case "amp":
+					b.WriteByte('&')
+				case "lt":
+					b.WriteByte('<')
+				case "gt":
+					b.WriteByte('>')
+				case "quot":
+					b.WriteByte('"')
+				case "apos":
+					b.WriteByte('\'')
+				default:
+					if strings.HasPrefix(ent, "#x") || strings.HasPrefix(ent, "#X") {
+						if r, err := strconv.ParseInt(ent[2:], 16, 32); err == nil {
+							b.WriteRune(rune(r))
+						}
+					} else if strings.HasPrefix(ent, "#") {
+						if r, err := strconv.ParseInt(ent[1:], 10, 32); err == nil {
+							b.WriteRune(rune(r))
+						}
+					} else {
+						b.WriteString(s[i : i+2+semi])
+					}
+				}
+				i += semi + 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func xmlAttr(tagBody, attrName string) string {
+	for i := 0; i < len(tagBody); {
+		for i < len(tagBody) && (tagBody[i] == ' ' || tagBody[i] == '\t' || tagBody[i] == '\r' || tagBody[i] == '\n') {
+			i++
+		}
+		start := i
+		for i < len(tagBody) && tagBody[i] != '=' && tagBody[i] != ' ' && tagBody[i] != '\t' && tagBody[i] != '/' {
+			i++
+		}
+		name := tagBody[start:i]
+		for i < len(tagBody) && (tagBody[i] == ' ' || tagBody[i] == '\t') {
+			i++
+		}
+		if i >= len(tagBody) || tagBody[i] != '=' {
+			i++
+			continue
+		}
+		i++
+		for i < len(tagBody) && (tagBody[i] == ' ' || tagBody[i] == '\t') {
+			i++
+		}
+		if i >= len(tagBody) || (tagBody[i] != '"' && tagBody[i] != '\'') {
+			continue
+		}
+		q := tagBody[i]
+		i++
+		valStart := i
+		for i < len(tagBody) && tagBody[i] != q {
+			i++
+		}
+		val := tagBody[valStart:i]
+		if i < len(tagBody) {
+			i++
+		}
+		if name == attrName {
+			return unescapeXML(val)
+		}
+	}
+	return ""
+}
+
+func findXMLTagEnd(s string, start int) int {
+	var quote byte
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '>' {
+			return i
+		}
+	}
+	return -1
+}
+
 func parseSecureCRTXML(text string) []ImportedHost {
-	var out []ImportedHost
-	dec := xml.NewDecoder(strings.NewReader(text))
 	type node struct {
 		name string
 		vals map[string]string
 	}
-	var stack []*node
-	for {
-		tok, err := dec.Token()
-		if err != nil {
+	var (
+		out   []ImportedHost
+		stack []*node
+	)
+	for i := 0; i < len(text); {
+		lt := strings.IndexByte(text[i:], '<')
+		if lt < 0 {
 			break
 		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			nameAttr := ""
-			for _, a := range t.Attr {
-				if a.Name.Local == "name" {
-					nameAttr = a.Value
-				}
+		i += lt
+		if strings.HasPrefix(text[i:], "<!--") {
+			if end := strings.Index(text[i+4:], "-->"); end >= 0 {
+				i += 4 + end + 3
+				continue
 			}
-			if t.Name.Local == "key" {
-				stack = append(stack, &node{name: nameAttr, vals: map[string]string{}})
-			} else if len(stack) > 0 && (t.Name.Local == "string" || t.Name.Local == "dword") {
-				var content string
-				_ = dec.DecodeElement(&content, &t)
-				stack[len(stack)-1].vals[nameAttr] = strings.TrimSpace(content)
+			break
+		}
+		if strings.HasPrefix(text[i:], "<![CDATA[") {
+			if end := strings.Index(text[i+9:], "]]>"); end >= 0 {
+				i += 9 + end + 3
+				continue
 			}
-		case xml.EndElement:
-			if t.Name.Local == "key" && len(stack) > 0 {
+			break
+		}
+		gt := findXMLTagEnd(text, i+1)
+		if gt < 0 {
+			break
+		}
+		rawTag := strings.TrimSpace(text[i+1 : gt])
+		i = gt + 1
+		if rawTag == "" || rawTag[0] == '?' || rawTag[0] == '!' {
+			continue
+		}
+		if rawTag[0] == '/' {
+			tagName := strings.TrimSpace(rawTag[1:])
+			if idx := strings.LastIndexByte(tagName, ':'); idx >= 0 {
+				tagName = tagName[idx+1:]
+			}
+			if tagName == "key" && len(stack) > 0 {
 				top := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				host := top.vals["Hostname"]
-				proto := top.vals["Protocol Name"]
+				host, proto := top.vals["Hostname"], top.vals["Protocol Name"]
 				if host != "" && (proto == "" || strings.HasPrefix(strings.ToUpper(proto), "SSH")) {
-					port := 22
-					if pStr := top.vals["[SSH2] Port"]; pStr != "" {
-						if p, err := strconv.Atoi(pStr); err == nil && p > 0 && p <= 65535 {
-							port = p
-						}
-					}
-					user := top.vals["Username"]
-					if user == "" {
-						user = "root"
-					}
 					var groups []string
 					for _, anc := range stack {
 						if anc.name != "" && anc.name != "Sessions" && anc.name != "VanDyke" {
@@ -990,18 +1003,41 @@ func parseSecureCRTXML(text string) []ImportedHost {
 					if strings.EqualFold(fw, "None") {
 						fw = ""
 					}
-					out = append(out, ImportedHost{
-						Name:         top.name,
-						Host:         host,
-						Port:         port,
-						User:         user,
-						Auth:         "password",
-						Group:        strings.Join(groups, "/"),
-						ProxyJump:    fw,
-						SourceFormat: "SecureCRT",
-					})
+					out = append(out, finalizeImportedHost(ImportedHost{
+						Name: top.name, Host: host, Port: parsePort(top.vals["[SSH2] Port"], 22),
+						User: top.vals["Username"], Auth: "password", Group: strings.Join(groups, "/"),
+						ProxyJump: fw, SourceFormat: "SecureCRT",
+					}, host))
 				}
 			}
+			continue
+		}
+		selfClose := strings.HasSuffix(rawTag, "/")
+		if selfClose {
+			rawTag = strings.TrimSpace(rawTag[:len(rawTag)-1])
+		}
+		sp := strings.IndexAny(rawTag, " \t\r\n")
+		tagName, attrs := rawTag, ""
+		if sp >= 0 {
+			tagName, attrs = rawTag[:sp], rawTag[sp+1:]
+		}
+		if idx := strings.LastIndexByte(tagName, ':'); idx >= 0 {
+			tagName = tagName[idx+1:]
+		}
+		nameAttr := xmlAttr(attrs, "name")
+		if tagName == "key" {
+			if !selfClose {
+				stack = append(stack, &node{name: nameAttr, vals: map[string]string{}})
+			}
+		} else if len(stack) > 0 && (tagName == "string" || tagName == "dword") {
+			val := ""
+			if !selfClose {
+				if nextLT := strings.IndexByte(text[i:], '<'); nextLT >= 0 {
+					val = strings.TrimSpace(unescapeXML(text[i : i+nextLT]))
+					i += nextLT
+				}
+			}
+			stack[len(stack)-1].vals[nameAttr] = val
 		}
 	}
 	return out
@@ -1013,55 +1049,59 @@ func parseSecureCRTINI(filename, text, group string) []ImportedHost {
 	scanner := bufio.NewScanner(strings.NewReader(text))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, `S:"Hostname"=`) {
+		switch {
+		case strings.HasPrefix(line, `S:"Hostname"=`):
 			host = strings.TrimSpace(strings.TrimPrefix(line, `S:"Hostname"=`))
-		} else if strings.HasPrefix(line, `S:"Username"=`) {
+		case strings.HasPrefix(line, `S:"Username"=`):
 			user = strings.TrimSpace(strings.TrimPrefix(line, `S:"Username"=`))
-		} else if strings.HasPrefix(line, `S:"Protocol Name"=`) {
+		case strings.HasPrefix(line, `S:"Protocol Name"=`):
 			proto = strings.TrimSpace(strings.TrimPrefix(line, `S:"Protocol Name"=`))
-		} else if strings.HasPrefix(line, `D:"[SSH2] Port"=`) {
-			hexVal := strings.TrimSpace(strings.TrimPrefix(line, `D:"[SSH2] Port"=`))
-			if p, err := strconv.ParseInt(hexVal, 16, 32); err == nil && p > 0 && p <= 65535 {
-				port = int(p)
-			}
+		case strings.HasPrefix(line, `D:"[SSH2] Port"=`):
+			port = parseHexPort(strings.TrimPrefix(line, `D:"[SSH2] Port"=`), port)
 		}
 	}
 	if host == "" || (proto != "" && !strings.HasPrefix(strings.ToUpper(proto), "SSH")) {
 		return nil
 	}
-	if user == "" {
-		user = "root"
-	}
-	return []ImportedHost{{
-		Name:         strings.TrimSuffix(filename, filepath.Ext(filename)),
-		Host:         host,
-		Port:         port,
-		User:         user,
-		Auth:         "password",
-		Group:        group,
-		SourceFormat: "SecureCRT",
-	}}
+	return []ImportedHost{finalizeImportedHost(ImportedHost{
+		Host: host, Port: port, User: user, Auth: "password", Group: group, SourceFormat: "SecureCRT",
+	}, strings.TrimSuffix(filename, filepath.Ext(filename)))}
 }
 
 // --- 6. JSON Formats (Electerm, WindTerm, FinalShell, Termius JSON, Shell native, generic JSON) ---
+func parseHostSlice(arr []any, source string, post func(m map[string]any, h *ImportedHost)) []ImportedHost {
+	var out []ImportedHost
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if h, ok := mapToHost(m, source); ok {
+			if post != nil {
+				post(m, &h)
+			}
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 func parseJSONFormats(text string) (string, []ImportedHost, bool) {
 	var raw any
 	if err := json.Unmarshal([]byte(text), &raw); err != nil {
 		return "", nil, false
 	}
 
-	// Case A: Top-level JSON Object (Electerm / Shell / Termius / FinalShell single object)
 	if obj, ok := raw.(map[string]any); ok {
-		// Electerm bookmarks export: { "bookmarks": [...], "bookmarkGroups": [...] }
 		if bms, ok := obj["bookmarks"].([]any); ok {
 			groupMap := map[string]string{}
 			if bgs, ok := obj["bookmarkGroups"].([]any); ok {
 				for _, g := range bgs {
 					if gm, ok := g.(map[string]any); ok {
 						title := strField(gm, "title", "name")
-						if ids, ok := gm["bookmarkIds"].([]any); ok {
+						if ids, ok := gm["bookmarkIds"].([]any); ok && title != "" && title != "default" {
 							for _, idv := range ids {
-								if idStr, ok := idv.(string); ok && title != "" && title != "default" {
+								if idStr, ok := idv.(string); ok {
 									groupMap[idStr] = title
 								}
 							}
@@ -1069,61 +1109,29 @@ func parseJSONFormats(text string) (string, []ImportedHost, bool) {
 					}
 				}
 			}
-			var out []ImportedHost
-			for _, item := range bms {
-				m, ok := item.(map[string]any)
-				if !ok {
-					continue
+			if out := parseHostSlice(bms, "Electerm", func(m map[string]any, h *ImportedHost) {
+				if id := strField(m, "id"); id != "" && h.Group == "" {
+					h.Group = groupMap[id]
 				}
-				if h, ok := mapToHost(m, "Electerm"); ok {
-					if id := strField(m, "id"); id != "" && h.Group == "" {
-						h.Group = groupMap[id]
-					}
-					out = append(out, h)
-				}
-			}
-			if len(out) > 0 {
+			}); len(out) > 0 {
 				return "Electerm (.json)", out, true
 			}
 		}
-
-		// Shell native export: { "profiles": [...] }
 		if profs, ok := obj["profiles"].([]any); ok {
-			var out []ImportedHost
-			for _, item := range profs {
-				if m, ok := item.(map[string]any); ok {
-					if h, ok := mapToHost(m, "Shell JSON"); ok {
-						out = append(out, h)
-					}
-				}
-			}
-			if len(out) > 0 {
+			if out := parseHostSlice(profs, "Shell JSON", nil); len(out) > 0 {
 				return "Shell 配置 (.json)", out, true
 			}
 		}
-
-		// Termius / Generic wrapped list: { "hosts": [...] } or { "sessions": [...] } or { "connections": [...] }
 		for _, key := range []string{"hosts", "sessions", "connections", "servers", "data", "items"} {
 			if arr, ok := obj[key].([]any); ok {
-				var out []ImportedHost
-				for _, item := range arr {
-					if m, ok := item.(map[string]any); ok {
-						if h, ok := mapToHost(m, "JSON 配置"); ok {
-							out = append(out, h)
-						}
-					}
-				}
-				if len(out) > 0 {
-					label := "JSON 主机配置"
+				if out := parseHostSlice(arr, "JSON 配置", nil); len(out) > 0 {
 					if key == "hosts" {
-						label = "Termius / JSON (.json)"
+						return "Termius / JSON (.json)", out, true
 					}
-					return label, out, true
+					return "JSON 主机配置", out, true
 				}
 			}
 		}
-
-		// Single host JSON (e.g. FinalShell `connect_config_*.json`)
 		if h, ok := mapToHost(obj, "FinalShell / JSON"); ok {
 			label := "JSON 主机配置"
 			if _, hasFS := obj["user_name"]; hasFS {
@@ -1133,7 +1141,6 @@ func parseJSONFormats(text string) (string, []ImportedHost, bool) {
 		}
 	}
 
-	// Case B: Top-level JSON Array (WindTerm `user.sessions`, FinalShell array, generic array)
 	if arr, ok := raw.([]any); ok {
 		isWindTerm := false
 		var out []ImportedHost
@@ -1145,11 +1152,8 @@ func parseJSONFormats(text string) (string, []ImportedHost, bool) {
 			if _, wt := m["session.target"]; wt {
 				isWindTerm = true
 				proto := strings.ToUpper(strField(m, "session.protocol"))
-				if proto != "" && proto != "SSH" {
-					continue
-				}
 				target := strField(m, "session.target")
-				if target == "" {
+				if (proto != "" && proto != "SSH") || target == "" {
 					continue
 				}
 				user := strField(m, "session.user", "session.username")
@@ -1160,31 +1164,15 @@ func parseJSONFormats(text string) (string, []ImportedHost, bool) {
 					}
 					host = h
 				}
-				if user == "" {
-					user = "root"
-				}
-				port := intField(m, 22, "session.port")
-				label := strField(m, "session.label")
-				if label == "" {
-					label = host
-				}
-				grp := strings.TrimPrefix(strings.ReplaceAll(strField(m, "session.group"), ">", "/"), "/")
-				jump := strField(m, "session.jumpServer", "session.proxyJump")
 				pType, pHost, pPort, pUser := parseProxyURL(strField(m, "session.proxy"))
-				out = append(out, ImportedHost{
-					Name:         label,
-					Host:         host,
-					Port:         port,
-					User:         user,
-					Auth:         "password",
-					Group:        grp,
-					ProxyType:    pType,
-					ProxyHost:    pHost,
-					ProxyPort:    pPort,
-					ProxyUser:    pUser,
-					ProxyJump:    jump,
+				out = append(out, finalizeImportedHost(ImportedHost{
+					Name: strField(m, "session.label"), Host: host, Port: intField(m, 22, "session.port"),
+					User: user, Auth: "password",
+					Group:        strings.TrimPrefix(strings.ReplaceAll(strField(m, "session.group"), ">", "/"), "/"),
+					ProxyType:    pType, ProxyHost: pHost, ProxyPort: pPort, ProxyUser: pUser,
+					ProxyJump:    strField(m, "session.jumpServer", "session.proxyJump"),
 					SourceFormat: "WindTerm",
-				})
+				}, host))
 				continue
 			}
 			if h, ok := mapToHost(m, "JSON"); ok {
@@ -1201,112 +1189,79 @@ func parseJSONFormats(text string) (string, []ImportedHost, bool) {
 	return "", nil, false
 }
 
-func mapToHost(m map[string]any, source string) (ImportedHost, bool) {
-	// Support nested "options" (Tabby JSON export)
-	targetMap := m
-	if opts, ok := m["options"].(map[string]any); ok {
-		if strField(opts, "host", "hostname") != "" {
-			targetMap = opts
-		}
+func strFieldIn(a, b map[string]any, keys ...string) string {
+	if v := strField(a, keys...); v != "" {
+		return v
 	}
-	host := strField(targetMap, "host", "hostname", "hostName", "address", "ip", "server", "target")
+	return strField(b, keys...)
+}
+
+func intFieldIn(a, b map[string]any, def int, keys ...string) int {
+	if v := intField(a, 0, keys...); v > 0 {
+		return v
+	}
+	return intField(b, def, keys...)
+}
+
+func mapToHost(m map[string]any, source string) (ImportedHost, bool) {
+	t := m
+	if opts, ok := m["options"].(map[string]any); ok && strField(opts, "host", "hostname") != "" {
+		t = opts
+	}
+	host := strField(t, "host", "hostname", "hostName", "address", "ip", "server", "target")
 	if host == "" {
 		return ImportedHost{}, false
 	}
-	name := strField(m, "name", "title", "label", "alias", "displayName")
-	if name == "" {
-		name = host
-	}
-	user := strField(targetMap, "user", "username", "userName", "user_name", "login")
-	if user == "" {
-		user = strField(m, "user", "username", "userName", "user_name", "login")
-	}
-	if user == "" {
-		user = "root"
-	}
-	port := intField(targetMap, 0, "port")
-	if port == 0 {
-		port = intField(m, 22, "port")
-	}
-	keyPath := strField(targetMap, "keyPath", "privateKeyPath", "identityFile", "privateKey", "key_path")
+	keyPath := strField(t, "keyPath", "privateKeyPath", "identityFile", "privateKey", "key_path")
 	if keyPath == "" {
-		if pkArr, ok := targetMap["privateKeys"].([]any); ok && len(pkArr) > 0 {
-			if s, ok := pkArr[0].(string); ok {
-				keyPath = s
-			}
+		if pkArr, ok := t["privateKeys"].([]any); ok && len(pkArr) > 0 {
+			keyPath, _ = pkArr[0].(string)
 		}
 	}
-	auth := strings.ToLower(strField(targetMap, "auth", "authType", "authentication_type"))
-	if strings.Contains(auth, "key") || keyPath != "" {
+	auth := strings.ToLower(strField(t, "auth", "authType", "authentication_type"))
+	switch {
+	case strings.Contains(auth, "key") || keyPath != "":
 		auth = "key"
-	} else if strings.Contains(auth, "agent") {
+	case strings.Contains(auth, "agent"):
 		auth = "agent"
-	} else {
+	default:
 		auth = "password"
 	}
-	group := strField(m, "group", "folder", "category", "parent_name", "groups")
-	notes := strField(m, "notes", "description", "comment", "remark")
-	password := strField(targetMap, "password", "passwd")
-	if password == "" {
-		password = strField(m, "password", "passwd")
-	}
-	passphrase := strField(targetMap, "passphrase", "keyPassphrase")
-	proxyJump := strField(targetMap, "proxyJump", "proxy_jump", "jumpHost", "jump_host", "jumpHostId", "bastion")
-	if proxyJump == "" {
-		proxyJump = strField(m, "proxyJump", "proxy_jump", "jumpHost", "jump_host", "bastion")
-	}
-	// Electerm connectionHops: [{host, port, username}, ...]
+	proxyJump := strFieldIn(t, m, "proxyJump", "proxy_jump", "jumpHost", "jump_host", "jumpHostId", "bastion")
 	if proxyJump == "" {
 		if hops, ok := m["connectionHops"].([]any); ok && len(hops) > 0 {
 			var hopSpecs []string
 			for _, hv := range hops {
-				if hm, ok := hv.(map[string]any); ok {
-					hh := strField(hm, "host", "hostname")
-					if hh == "" {
-						continue
-					}
-					hu := strField(hm, "username", "user")
-					hp := intField(hm, 22, "port")
-					spec := hh
-					if hu != "" {
-						spec = hu + "@" + spec
-					}
-					if hp != 22 {
-						spec = fmt.Sprintf("%s:%d", spec, hp)
-					}
-					hopSpecs = append(hopSpecs, spec)
+				hm, ok := hv.(map[string]any)
+				if !ok {
+					continue
 				}
+				hh := strField(hm, "host", "hostname")
+				if hh == "" {
+					continue
+				}
+				spec := hh
+				if hu := strField(hm, "username", "user"); hu != "" {
+					spec = hu + "@" + spec
+				}
+				if hp := intField(hm, 22, "port"); hp != 22 {
+					spec = fmt.Sprintf("%s:%d", spec, hp)
+				}
+				hopSpecs = append(hopSpecs, spec)
 			}
 			proxyJump = strings.Join(hopSpecs, ",")
 		}
 	}
-	pType := strings.ToLower(strField(targetMap, "proxyType", "proxy_type"))
+	pType := strings.ToLower(strFieldIn(t, m, "proxyType", "proxy_type"))
+	pHost := strFieldIn(t, m, "proxyHost", "proxy_host")
+	pPort := intFieldIn(t, m, 0, "proxyPort", "proxy_port")
+	pUser := strFieldIn(t, m, "proxyUser", "proxy_user")
 	if pType == "" {
-		pType = strings.ToLower(strField(m, "proxyType", "proxy_type"))
-	}
-	pHost := strField(targetMap, "proxyHost", "proxy_host")
-	if pHost == "" {
-		pHost = strField(m, "proxyHost", "proxy_host")
-	}
-	pPort := intField(targetMap, 0, "proxyPort", "proxy_port")
-	if pPort == 0 {
-		pPort = intField(m, 0, "proxyPort", "proxy_port")
-	}
-	pUser := strField(targetMap, "proxyUser", "proxy_user")
-	if pUser == "" {
-		pUser = strField(m, "proxyUser", "proxy_user")
-	}
-	if pType == "" {
-		if rawProxy := strField(targetMap, "proxy", "proxyUrl", "proxy_url"); rawProxy != "" {
-			pType, pHost, pPort, pUser = parseProxyURL(rawProxy)
-		} else if rawProxy := strField(m, "proxy", "proxyUrl", "proxy_url"); rawProxy != "" {
+		if rawProxy := strFieldIn(t, m, "proxy", "proxyUrl", "proxy_url"); rawProxy != "" {
 			pType, pHost, pPort, pUser = parseProxyURL(rawProxy)
 		} else if pm, ok := m["proxy"].(map[string]any); ok {
-			// Electerm object proxy: {proxyIp, proxyPort, proxyType, proxyUsername}
 			pt := strings.ToLower(strField(pm, "proxyType", "type"))
-			ph := strField(pm, "proxyIp", "host")
-			pp := intField(pm, 0, "proxyPort", "port")
-			pu := strField(pm, "proxyUsername", "user")
+			ph, pp, pu := strField(pm, "proxyIp", "host"), intField(pm, 0, "proxyPort", "port"), strField(pm, "proxyUsername", "user")
 			if strings.HasPrefix(pt, "socks") {
 				pType, pHost, pPort, pUser = "socks5", ph, pp, pu
 			} else if pt == "http" || pt == "https" {
@@ -1314,34 +1269,22 @@ func mapToHost(m map[string]any, source string) (ImportedHost, bool) {
 			}
 		}
 	}
-	return ImportedHost{
-		Name:         name,
-		Host:         host,
-		Port:         port,
-		User:         user,
-		Auth:         auth,
-		Password:     password,
-		KeyPath:      keyPath,
-		Passphrase:   passphrase,
-		Group:        group,
-		ProxyType:    pType,
-		ProxyHost:    pHost,
-		ProxyPort:    pPort,
-		ProxyUser:    pUser,
-		ProxyJump:    proxyJump,
-		Notes:        notes,
-		SourceFormat: source,
-	}, true
+	return finalizeImportedHost(ImportedHost{
+		Name: strField(m, "name", "title", "label", "alias", "displayName"), Host: host,
+		Port: intFieldIn(t, m, 22, "port"), User: strFieldIn(t, m, "user", "username", "userName", "user_name", "login"),
+		Auth: auth, Password: strFieldIn(t, m, "password", "passwd"), KeyPath: keyPath,
+		Passphrase: strField(t, "passphrase", "keyPassphrase"),
+		Group:      strField(m, "group", "folder", "category", "parent_name", "groups"),
+		ProxyType: pType, ProxyHost: pHost, ProxyPort: pPort, ProxyUser: pUser,
+		ProxyJump: proxyJump, Notes: strField(m, "notes", "description", "comment", "remark"), SourceFormat: source,
+	}, host), true
 }
 
 func strField(m map[string]any, keys ...string) string {
 	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			switch tv := v.(type) {
-			case string:
-				if s := strings.TrimSpace(tv); s != "" {
-					return s
-				}
+		if s, ok := m[k].(string); ok {
+			if s = strings.TrimSpace(s); s != "" {
+				return s
 			}
 		}
 	}
@@ -1350,16 +1293,14 @@ func strField(m map[string]any, keys ...string) string {
 
 func intField(m map[string]any, def int, keys ...string) int {
 	for _, k := range keys {
-		if v, ok := m[k]; ok && v != nil {
-			switch tv := v.(type) {
-			case float64:
-				if int(tv) >= 1 && int(tv) <= 65535 {
-					return int(tv)
-				}
-			case string:
-				if p, err := strconv.Atoi(strings.TrimSpace(tv)); err == nil && p >= 1 && p <= 65535 {
-					return p
-				}
+		switch tv := m[k].(type) {
+		case float64:
+			if int(tv) >= 1 && int(tv) <= 65535 {
+				return int(tv)
+			}
+		case string:
+			if p := parsePort(tv, 0); p > 0 {
+				return p
 			}
 		}
 	}
@@ -1375,34 +1316,21 @@ func parseTabbyYAML(text string) []ImportedHost {
 
 	flush := func() {
 		if cur != nil && cur.Host != "" && (curType == "" || strings.EqualFold(curType, "ssh")) {
-			if cur.Name == "" {
-				cur.Name = cur.Host
-			}
-			if cur.User == "" {
-				cur.User = "root"
-			}
-			if cur.Port == 0 {
-				cur.Port = 22
-			}
-			out = append(out, *cur)
+			out = append(out, finalizeImportedHost(*cur, cur.Host))
 		}
-		cur = nil
-		curType = ""
+		cur, curType = nil, ""
 	}
-
 	scanner := bufio.NewScanner(strings.NewReader(text))
 	for scanner.Scan() {
 		raw := scanner.Text()
 		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		if trimmed == "" || trimmed[0] == '#' {
 			continue
 		}
-		if !strings.HasPrefix(raw, " ") && !strings.HasPrefix(raw, "\t") {
+		if raw[0] != ' ' && raw[0] != '\t' {
 			if strings.HasPrefix(trimmed, "profiles:") {
 				inProfiles = true
-				continue
-			}
-			if inProfiles {
+			} else if inProfiles {
 				flush()
 				inProfiles = false
 			}
@@ -1414,7 +1342,7 @@ func parseTabbyYAML(text string) []ImportedHost {
 		if strings.HasPrefix(trimmed, "- ") {
 			flush()
 			cur = &ImportedHost{Port: 22, Auth: "password", SourceFormat: "Tabby"}
-			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+			trimmed = strings.TrimSpace(trimmed[2:])
 		}
 		if cur == nil {
 			continue
@@ -1423,8 +1351,7 @@ func parseTabbyYAML(text string) []ImportedHost {
 		if !ok {
 			continue
 		}
-		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		k, v = strings.ToLower(strings.TrimSpace(k)), strings.Trim(strings.TrimSpace(v), `"'`)
 		switch k {
 		case "type":
 			curType = v
@@ -1437,13 +1364,10 @@ func parseTabbyYAML(text string) []ImportedHost {
 		case "user":
 			cur.User = v
 		case "port":
-			if p, err := strconv.Atoi(v); err == nil && p > 0 && p <= 65535 {
-				cur.Port = p
-			}
+			cur.Port = parsePort(v, cur.Port)
 		case "privatekey":
 			if v != "" {
-				cur.KeyPath = v
-				cur.Auth = "key"
+				cur.KeyPath, cur.Auth = v, "key"
 			}
 		case "jumphost", "proxyjump":
 			if v != "" {
@@ -1451,22 +1375,14 @@ func parseTabbyYAML(text string) []ImportedHost {
 			}
 		case "socksproxyhost":
 			if v != "" {
-				cur.ProxyType = "socks5"
-				cur.ProxyHost = v
-			}
-		case "socksproxyport":
-			if p, err := strconv.Atoi(v); err == nil && p > 0 && p <= 65535 {
-				cur.ProxyPort = p
+				cur.ProxyType, cur.ProxyHost = "socks5", v
 			}
 		case "httpproxyhost":
 			if v != "" {
-				cur.ProxyType = "http"
-				cur.ProxyHost = v
+				cur.ProxyType, cur.ProxyHost = "http", v
 			}
-		case "httpproxyport":
-			if p, err := strconv.Atoi(v); err == nil && p > 0 && p <= 65535 {
-				cur.ProxyPort = p
-			}
+		case "socksproxyport", "httpproxyport":
+			cur.ProxyPort = parsePort(v, cur.ProxyPort)
 		}
 	}
 	flush()
@@ -1486,8 +1402,7 @@ func parseProxyURL(raw string) (pType, pHost string, pPort int, pUser string) {
 	if raw == "" {
 		return
 	}
-	lower := strings.ToLower(raw)
-	switch lower {
+	switch strings.ToLower(raw) {
 	case "system", "sys", "auto", "系统代理":
 		return "system", "", 0, ""
 	case "direct", "none", "off", "false", "直连":
@@ -1500,23 +1415,15 @@ func parseProxyURL(raw string) (pType, pHost string, pPort int, pUser string) {
 	if err != nil || u.Hostname() == "" {
 		return
 	}
-	scheme := strings.ToLower(u.Scheme)
-	switch {
+	switch scheme := strings.ToLower(u.Scheme); {
 	case strings.HasPrefix(scheme, "socks"):
-		pType = "socks5"
+		pType, pPort = "socks5", parsePort(u.Port(), 1080)
 	case scheme == "http" || scheme == "https":
-		pType = "http"
+		pType, pPort = "http", parsePort(u.Port(), 8080)
 	default:
 		return
 	}
 	pHost = u.Hostname()
-	if p, err := strconv.Atoi(u.Port()); err == nil && p >= 1 && p <= 65535 {
-		pPort = p
-	} else if pType == "socks5" {
-		pPort = 1080
-	} else {
-		pPort = 8080
-	}
 	if u.User != nil {
 		pUser = u.User.Username()
 	}
@@ -1524,27 +1431,20 @@ func parseProxyURL(raw string) (pType, pHost string, pPort int, pUser string) {
 }
 
 func parseCSVDetailed(text string) (string, []ImportedHost, bool) {
-	norm := strings.ReplaceAll(text, "\r\n", "\n")
-	norm = strings.ReplaceAll(norm, "\r", "\n")
+	norm := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
 	r := csv.NewReader(strings.NewReader(norm))
 	if firstLine, _, _ := strings.Cut(norm, "\n"); !strings.Contains(firstLine, ",") && strings.Contains(firstLine, "\t") {
 		r.Comma = '\t'
 	}
-	r.FieldsPerRecord = -1
-	r.LazyQuotes = true
+	r.FieldsPerRecord, r.LazyQuotes = -1, true
 	rows, err := r.ReadAll()
 	if err != nil || len(rows) < 1 {
 		return "", nil, false
 	}
 	header := rows[0]
-	normHeader := func(s string) string {
-		s = strings.TrimPrefix(s, "\uFEFF")
-		s = strings.ToLower(strings.TrimSpace(s))
-		return s
-	}
 	col := func(candidates ...string) int {
 		for idx, h := range header {
-			hl := normHeader(h)
+			hl := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(h, "\uFEFF")))
 			for _, c := range candidates {
 				if hl == c {
 					return idx
@@ -1553,8 +1453,11 @@ func parseCSVDetailed(text string) (string, []ImportedHost, bool) {
 		}
 		return -1
 	}
-	iName := col("label", "name", "title", "alias", "display name", "displayname", "名称", "别名", "主机名")
 	iHost := col("hostname/ip", "host/ip", "hostname", "host", "address", "ip", "ip address", "ip_address", "host_name", "server", "server_address", "uri", "主机", "主机地址", "地址")
+	if iHost < 0 {
+		return "", nil, false
+	}
+	iName := col("label", "name", "title", "alias", "display name", "displayname", "名称", "别名", "主机名")
 	iPort := col("port", "ssh_port", "ssh port", "端口")
 	iUser := col("username", "user", "user_name", "login", "account", "用户名", "账号")
 	iPass := col("password", "passwd", "pwd", "密码")
@@ -1567,10 +1470,6 @@ func parseCSVDetailed(text string) (string, []ImportedHost, bool) {
 	iJump := col("proxyjump", "proxy_jump", "jump", "jumphost", "跳板机")
 	iNotes := col("notes", "comment", "description", "remark", "备注")
 
-	if iHost < 0 {
-		return "", nil, false
-	}
-
 	firstLower := strings.ToLower(strings.Join(header, ","))
 	fmtName := "CSV 主机列表"
 	if strings.Contains(firstLower, "hostname/ip") && strings.Contains(firstLower, "sshinputcompatibility") {
@@ -1580,7 +1479,6 @@ func parseCSVDetailed(text string) (string, []ImportedHost, bool) {
 	} else if strings.Contains(firstLower, "label") && strings.Contains(firstLower, "hostname") {
 		fmtName = "Termius / CSV (.csv)"
 	}
-
 	if len(rows) < 2 {
 		return fmtName, nil, true
 	}
@@ -1600,25 +1498,6 @@ func parseCSVDetailed(text string) (string, []ImportedHost, bool) {
 		if proto := strings.ToLower(get(row, iProto)); proto != "" && proto != "ssh" && proto != "ssh2" && proto != "sftp" {
 			continue
 		}
-		name := get(row, iName)
-		if name == "" {
-			name = host
-		}
-		user := get(row, iUser)
-		if user == "" {
-			user = "root"
-		}
-		port := 22
-		if p, err := strconv.Atoi(get(row, iPort)); err == nil && p > 0 && p <= 65535 {
-			port = p
-		}
-		keyPath := get(row, iKey)
-		pass := get(row, iPass)
-		keyPass := get(row, iKeyPass)
-		auth := "password"
-		if keyPath != "" {
-			auth = "key"
-		}
 		var tags []string
 		if rawTags := get(row, iTags); rawTags != "" {
 			for _, t := range strings.FieldsFunc(rawTags, func(r rune) bool { return r == ',' || r == ';' || r == '|' }) {
@@ -1628,25 +1507,13 @@ func parseCSVDetailed(text string) (string, []ImportedHost, bool) {
 			}
 		}
 		pType, pHost, pPort, pUser := parseProxyURL(get(row, iProxy))
-		out = append(out, ImportedHost{
-			Name:         name,
-			Host:         host,
-			Port:         port,
-			User:         user,
-			Auth:         auth,
-			Password:     pass,
-			KeyPath:      keyPath,
-			Passphrase:   keyPass,
-			Group:        get(row, iGroup),
-			Tags:         tags,
-			ProxyType:    pType,
-			ProxyHost:    pHost,
-			ProxyPort:    pPort,
-			ProxyUser:    pUser,
-			ProxyJump:    get(row, iJump),
-			Notes:        get(row, iNotes),
-			SourceFormat: fmtName,
-		})
+		out = append(out, finalizeImportedHost(ImportedHost{
+			Name: get(row, iName), Host: host, Port: parsePort(get(row, iPort), 22),
+			User: get(row, iUser), Password: get(row, iPass), KeyPath: get(row, iKey),
+			Passphrase: get(row, iKeyPass), Group: get(row, iGroup), Tags: tags,
+			ProxyType: pType, ProxyHost: pHost, ProxyPort: pPort, ProxyUser: pUser,
+			ProxyJump: get(row, iJump), Notes: get(row, iNotes), SourceFormat: fmtName,
+		}, host))
 	}
 	return fmtName, out, true
 }
@@ -1658,7 +1525,8 @@ func containsOpenSSHDirectives(text string) bool {
 		(strings.Contains(lower, "hostname") || strings.Contains(lower, "identityfile") || strings.Contains(lower, "proxyjump"))
 }
 
-func sshConfigHostsToImported(entries []SSHConfigHost) []ImportedHost {
+// SSHConfigHostsToImported converts parsed OpenSSH config host entries into ImportedHost records.
+func SSHConfigHostsToImported(entries []SSHConfigHost) []ImportedHost {
 	out := make([]ImportedHost, 0, len(entries))
 	for _, e := range entries {
 		auth := "agent"
@@ -1673,17 +1541,10 @@ func sshConfigHostsToImported(entries []SSHConfigHost) []ImportedHost {
 			tunnels = append([]TunnelRule(nil), e.Tunnels...)
 		}
 		out = append(out, ImportedHost{
-			Name:         e.Alias,
-			Host:         e.HostName,
-			Port:         e.Port,
-			User:         e.User,
-			Auth:         auth,
-			KeyPath:      e.IdentityFile,
-			ProxyJump:    e.ProxyJump,
-			ForwardAgent: e.ForwardAgent,
-			KeepAliveSec: e.KeepAliveSec,
-			Tunnels:      tunnels,
-			SourceFormat: "OpenSSH",
+			Name: e.Alias, Host: e.HostName, Port: e.Port, User: e.User, Auth: auth,
+			KeyPath: e.IdentityFile, ProxyJump: e.ProxyJump, ForwardAgent: e.ForwardAgent,
+			KeepAliveSec: e.KeepAliveSec, Tunnels: tunnels, SourceFormat: "OpenSSH",
+			AlreadySaved: e.AlreadySaved,
 		})
 	}
 	return out
@@ -1694,7 +1555,7 @@ func parseOpenSSHConfigText(text string) []ImportedHost {
 	if err != nil {
 		return nil
 	}
-	return sshConfigHostsToImported(entries)
+	return SSHConfigHostsToImported(entries)
 }
 
 // --- 10. Plain text lines (`user@host:port` or `ssh -p 2222 user@host`) ---
@@ -1703,50 +1564,29 @@ func parsePlainHostLines(text string) []ImportedHost {
 	scanner := bufio.NewScanner(strings.NewReader(text))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || line[0] == '#' {
 			continue
 		}
-		s := strings.TrimPrefix(line, "ssh ")
 		port := 22
-		fields := strings.Fields(s)
+		fields := strings.Fields(strings.TrimPrefix(line, "ssh "))
 		target := ""
 		for i := 0; i < len(fields); i++ {
 			if fields[i] == "-p" && i+1 < len(fields) {
-				if p, err := strconv.Atoi(fields[i+1]); err == nil && p > 0 && p <= 65535 {
-					port = p
-				}
+				port = parsePort(fields[i+1], port)
 				i++
-				continue
-			}
-			if !strings.HasPrefix(fields[i], "-") {
+			} else if !strings.HasPrefix(fields[i], "-") {
 				target = fields[i]
 			}
 		}
 		if target == "" {
 			continue
 		}
-		user := "root"
-		hostPart := target
-		if u, h, ok := strings.Cut(target, "@"); ok && h != "" {
-			user = u
-			hostPart = h
-		}
-		if h, pStr, ok := strings.Cut(hostPart, ":"); ok && !strings.Contains(pStr, ":") {
-			if p, err := strconv.Atoi(pStr); err == nil && p > 0 && p <= 65535 {
-				hostPart = h
-				port = p
-			}
-		}
+		user, hostPart, port := splitUserHostPort(target, "root", port)
 		if _, err := cleanHost(hostPart); err != nil {
 			continue
 		}
 		out = append(out, ImportedHost{
-			Name:         hostPart,
-			Host:         hostPart,
-			Port:         port,
-			User:         user,
-			Auth:         "password",
-			SourceFormat: "文本列表",
+			Name: hostPart, Host: hostPart, Port: port, User: user, Auth: "password", SourceFormat: "文本列表",
 		})
 	}
 	return out

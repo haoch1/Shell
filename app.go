@@ -36,6 +36,21 @@ type liveSession struct {
 	profile    local.Profile
 }
 
+func (e *liveSession) close() {
+	if e == nil {
+		return
+	}
+	if e.cancel != nil {
+		e.cancel()
+	}
+	if e.session != nil {
+		e.session.Close()
+	}
+	if e.localPTY != nil {
+		_ = e.localPTY.Close()
+	}
+}
+
 type App struct {
 	ctx              context.Context
 	mu               sync.Mutex
@@ -64,11 +79,11 @@ type App struct {
 	jumpDials        map[string]*jumpDialAttempt
 	deadJumpClients  map[*ssh.Client]struct{}
 	jumpIdleTimeout  time.Duration
-	jumpGen         uint64
-	profCache       fileCache[profileSnapshot]
-	settingsCache   fileCache[local.AppSettings]
-	updateMu        sync.Mutex
-	updating        bool
+	jumpGen          uint64
+	profCache        fileCache[profileSnapshot]
+	settingsCache    fileCache[local.AppSettings]
+	updateMu         sync.Mutex
+	updating         bool
 }
 
 type challengeReply struct {
@@ -103,6 +118,13 @@ func (a *App) baseContext() context.Context {
 	return context.Background()
 }
 
+func (a *App) trayHWND() uintptr {
+	if a.tray != nil {
+		return a.tray.windowHandle()
+	}
+	return 0
+}
+
 func (a *App) clearSessionApprovalsLocked(id string) {
 	prefix := id + "|"
 	for k := range a.sessionApprovals {
@@ -112,15 +134,54 @@ func (a *App) clearSessionApprovalsLocked(id string) {
 	}
 }
 
+func deliverReply[T any](mu *sync.Mutex, m map[string]chan T, id string, val T) {
+	mu.Lock()
+	ch := m[id]
+	mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- val:
+		default:
+		}
+	}
+}
+
+func registerWaiter[T any](mu *sync.Mutex, m map[string]chan T, id string) (chan T, func()) {
+	ch := make(chan T, 1)
+	mu.Lock()
+	m[id] = ch
+	mu.Unlock()
+	return ch, func() {
+		mu.Lock()
+		if m[id] == ch {
+			delete(m, id)
+		}
+		mu.Unlock()
+	}
+}
+
+func withRemote[T any](a *App, id string, fn func(*remote.Session) (T, error)) (T, error) {
+	s, err := a.get(id)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return fn(s)
+}
+
+func withRemoteErr(a *App, id string, fn func(*remote.Session) error) error {
+	s, err := a.get(id)
+	if err != nil {
+		return err
+	}
+	return fn(s)
+}
+
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	runtime.OnFileDrop(ctx, func(x, y int, paths []string) {
 		if len(paths) > 0 {
-			runtime.EventsEmit(a.ctx, "shell:filedrop", map[string]any{
-				"x":     x,
-				"y":     y,
-				"paths": paths,
-			})
+			runtime.EventsEmit(a.ctx, "shell:filedrop", map[string]any{"x": x, "y": y, "paths": paths})
 		}
 	})
 	a.initAgentBridge()
@@ -128,21 +189,13 @@ func (a *App) startup(ctx context.Context) {
 		a.ws = ws
 	}
 	a.tray = startSystemTray(a)
-	go func() {
-		var trayHWND uintptr
-		if a.tray != nil {
-			trayHWND = a.tray.windowHandle()
-		}
-		ensureMainWindowIcons(trayHWND)
-	}()
+	go ensureMainWindowIcons(a.trayHWND())
 	if a.singleInstance != nil {
-		a.singleInstance.SetHandler(func() {
-			a.showMainWindow()
-		})
+		a.singleInstance.SetHandler(a.showMainWindow)
 	}
 	go func() {
 		if st, err := a.getCachedSettings(); err != nil || !st.AutoStartInitialized {
-			if err := local.EnsureDefaultAutoStart(); err == nil {
+			if local.EnsureDefaultAutoStart() == nil {
 				a.invalidateSettingsCache()
 			}
 		}
@@ -150,9 +203,7 @@ func (a *App) startup(ctx context.Context) {
 	}()
 }
 
-func (a *App) TermWSURL(sessionID string) string {
-	return a.ws.URLForSession(sessionID)
-}
+func (a *App) TermWSURL(sessionID string) string { return a.ws.URLForSession(sessionID) }
 
 func (a *App) saveWindowBounds(ctx context.Context) {
 	if a.uninstalling.Load() || ctx == nil || runtime.WindowIsMinimised(ctx) {
@@ -166,8 +217,7 @@ func (a *App) saveWindowBounds(ctx context.Context) {
 	_, _ = local.UpdateSettings(func(st *local.AppSettings) error {
 		st.WindowMaximised = maximised
 		if w >= 880 && w <= 3840 && h >= 560 && h <= 2160 {
-			st.WindowWidth = w
-			st.WindowHeight = h
+			st.WindowWidth, st.WindowHeight = w, h
 		}
 		return nil
 	})
@@ -197,11 +247,7 @@ func (a *App) showMainWindow() {
 		runtime.WindowUnminimise(a.ctx)
 	}
 	runtime.WindowShow(a.ctx)
-	var trayHWND uintptr
-	if a.tray != nil {
-		trayHWND = a.tray.windowHandle()
-	}
-	focusShellWindow(trayHWND)
+	focusShellWindow(a.trayHWND())
 }
 
 func (a *App) quitApp() {
@@ -246,25 +292,14 @@ func (a *App) closeAllSessions(cancelTransfers bool) int {
 		a.Disconnect(id)
 	}
 	for _, e := range headlessList {
-		if e != nil {
-			if e.cancel != nil {
-				e.cancel()
-			}
-			if e.session != nil {
-				e.session.Close()
-			}
-			if e.localPTY != nil {
-				_ = e.localPTY.Close()
-			}
-		}
+		e.close()
 	}
 	a.closeAllPooledJumps()
 	return len(ids) + len(headlessList)
 }
 
 func (a *App) disconnectAllSessions() {
-	total := a.closeAllSessions(false)
-	if a.ctx != nil && total > 0 {
+	if total := a.closeAllSessions(false); a.ctx != nil && total > 0 {
 		runtime.EventsEmit(a.ctx, "shell:notice", fmt.Sprintf("已关闭 %d 个终端会话", total))
 	}
 }
@@ -284,8 +319,7 @@ func (a *App) stopRuntimeServices(clearBridge bool) {
 }
 
 func (a *App) shutdown(context.Context) {
-	uninstalling := a.uninstalling.Load()
-	a.stopRuntimeServices(!uninstalling)
+	a.stopRuntimeServices(!a.uninstalling.Load())
 	cleanupRuntimeLeftovers()
 }
 
@@ -305,11 +339,10 @@ func (a *App) SetAutoStart(enabled bool) (bool, error) {
 	}); err == nil {
 		a.invalidateSettingsCache()
 	}
-	cur, err := local.IsAutoStartEnabled()
-	if err != nil {
-		return enabled, nil
+	if cur, err := local.IsAutoStartEnabled(); err == nil {
+		return cur, nil
 	}
-	return cur, nil
+	return enabled, nil
 }
 
 func (a *App) UninstallAndQuit(removeData bool) error {
@@ -329,10 +362,7 @@ func (a *App) UninstallAndQuit(removeData bool) error {
 		}
 	}
 	if a.ctx != nil {
-		go func() {
-			time.Sleep(80 * time.Millisecond)
-			a.quitApp()
-		}()
+		go func() { time.Sleep(80 * time.Millisecond); a.quitApp() }()
 	} else {
 		a.quitApp()
 	}
@@ -346,10 +376,7 @@ type AppInfoView struct {
 
 func (a *App) AppInfo() AppInfoView {
 	dir, _ := local.DataDir()
-	return AppInfoView{
-		Version: appVersion,
-		DataDir: dir,
-	}
+	return AppInfoView{Version: appVersion, DataDir: dir}
 }
 
 func (a *App) OpenDataDir() error {
@@ -363,64 +390,15 @@ func (a *App) OpenDataDir() error {
 
 // --- Profiles ---
 
+// ProfileView embeds local.Profile so its JSON wire format stays completely flat.
 type ProfileView struct {
-	ID               string             `json:"id"`
-	Name             string             `json:"name"`
-	Group            string             `json:"group,omitempty"`
-	Tags             []string           `json:"tags,omitempty"`
-	Color            string             `json:"color,omitempty"`
-	Icon             string             `json:"icon,omitempty"`
-	Pinned           bool               `json:"pinned,omitempty"`
-	Host             string             `json:"host"`
-	Port             int                `json:"port"`
-	User             string             `json:"user"`
-	Auth             string             `json:"auth"`
-	KeyPath          string             `json:"keyPath,omitempty"`
-	JumpHostID       string             `json:"jumpHostId,omitempty"`
-	ProxyType        string             `json:"proxyType,omitempty"`
-	ProxyHost        string             `json:"proxyHost,omitempty"`
-	ProxyPort        int                `json:"proxyPort,omitempty"`
-	ProxyUser        string             `json:"proxyUser,omitempty"`
-	HasProxyPassword bool               `json:"hasProxyPassword,omitempty"`
-	ForwardAgent     bool               `json:"forwardAgent,omitempty"`
-	KeepAliveSec     int                `json:"keepAliveSec,omitempty"`
-	StartupCommand   string             `json:"startupCommand,omitempty"`
-	Notes            string             `json:"notes,omitempty"`
-	AgentAccess      string             `json:"agentAccess,omitempty"`
-	Tunnels          []local.TunnelRule `json:"tunnels,omitempty"`
-	LastUsedAt       int64              `json:"lastUsedAt,omitempty"`
-	Remembered       bool               `json:"remembered"`
+	local.Profile
+	Remembered bool `json:"remembered"`
 }
 
 func toProfileView(p local.Profile, remembered, hasProxyPassword bool) ProfileView {
-	return ProfileView{
-		ID:               p.ID,
-		Name:             p.Name,
-		Group:            p.Group,
-		Tags:             p.Tags,
-		Color:            p.Color,
-		Icon:             p.Icon,
-		Pinned:           p.Pinned,
-		Host:             p.Host,
-		Port:             p.Port,
-		User:             p.User,
-		Auth:             p.Auth,
-		KeyPath:          p.KeyPath,
-		JumpHostID:       p.JumpHostID,
-		ProxyType:        p.ProxyType,
-		ProxyHost:        p.ProxyHost,
-		ProxyPort:        p.ProxyPort,
-		ProxyUser:        p.ProxyUser,
-		HasProxyPassword: hasProxyPassword,
-		ForwardAgent:     p.ForwardAgent,
-		KeepAliveSec:     p.KeepAliveSec,
-		StartupCommand:   p.StartupCommand,
-		Notes:            p.Notes,
-		AgentAccess:      p.AgentAccess,
-		Tunnels:          p.Tunnels,
-		LastUsedAt:       p.LastUsedAt,
-		Remembered:       remembered,
-	}
+	p.HasProxyPassword = hasProxyPassword
+	return ProfileView{Profile: p, Remembered: remembered}
 }
 
 func view(p local.Profile) (ProfileView, error) {
@@ -445,11 +423,8 @@ func profileViewsBatch(rows []local.Profile) ([]ProfileView, error) {
 	}
 	result := make([]ProfileView, 0, len(rows))
 	for _, p := range rows {
-		hasProxyPassword := p.HasProxyPassword
-		if !hasProxyPassword && (p.ProxyType == "socks5" || p.ProxyType == "http") {
-			hasProxyPassword = savedMap["proxy:"+p.ID]
-		}
-		result = append(result, toProfileView(p, savedMap[p.ID], hasProxyPassword))
+		hasProxy := p.HasProxyPassword || ((p.ProxyType == "socks5" || p.ProxyType == "http") && savedMap["proxy:"+p.ID])
+		result = append(result, toProfileView(p, savedMap[p.ID], hasProxy))
 	}
 	return result, nil
 }
@@ -466,8 +441,7 @@ func preserveProxyPasswordFlag(p *local.Profile) {
 	if p == nil || p.HasProxyPassword || strings.TrimSpace(p.ID) == "" {
 		return
 	}
-	mode := strings.ToLower(strings.TrimSpace(p.ProxyType))
-	if mode != "socks5" && mode != "http" {
+	if mode := strings.ToLower(strings.TrimSpace(p.ProxyType)); mode != "socks5" && mode != "http" {
 		return
 	}
 	if has, err := local.HasProxySecret(p.ID); err == nil && has {
@@ -497,7 +471,7 @@ func (a *App) GetProfileSecret(id string) (string, error) {
 	return local.LoadSecret(p)
 }
 
-func (a *App) SaveProfileWithSecret(p local.Profile, secret string, remember bool, keepExisting bool) (ProfileView, error) {
+func (a *App) SaveProfileWithSecret(p local.Profile, secret string, remember, keepExisting bool) (ProfileView, error) {
 	saved, hasSecret, hasProxySecret, err := local.SaveProfileWithSecret(p, secret, remember, keepExisting)
 	if err != nil {
 		return ProfileView{}, err
@@ -570,9 +544,7 @@ func (a *App) SaveProxySecret(profileID, secret string) error {
 	return nil
 }
 
-func (a *App) LoadProxySecret(profileID string) (string, error) {
-	return local.LoadProxySecret(profileID)
-}
+func (a *App) LoadProxySecret(profileID string) (string, error) { return local.LoadProxySecret(profileID) }
 
 func (a *App) DeleteProxySecret(profileID string) error {
 	if err := local.DeleteProxySecret(profileID); err != nil {
@@ -590,36 +562,14 @@ func (a *App) PickKey() (string, error) {
 	if _, err := os.Stat(defaultDir); err != nil {
 		defaultDir = ""
 	}
-	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
-		Title:            "选择 SSH 私钥",
-		DefaultDirectory: defaultDir,
-	})
+	return runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择 SSH 私钥", DefaultDirectory: defaultDir})
 }
 
 // --- SSH Connection & Auth ---
 
-func (a *App) ConfirmHost(id string, accept bool) {
-	a.mu.Lock()
-	ch := a.verify[id]
-	a.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- accept:
-		default:
-		}
-	}
-}
-
+func (a *App) ConfirmHost(id string, accept bool) { deliverReply(&a.mu, a.verify, id, accept) }
 func (a *App) AnswerChallenge(id string, answers []string, accept bool) {
-	a.mu.Lock()
-	ch := a.challenges[id]
-	a.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- challengeReply{answers, accept}:
-		default:
-		}
-	}
+	deliverReply(&a.mu, a.challenges, id, challengeReply{answers, accept})
 }
 
 func (a *App) challenge(ctx context.Context, id, host, user, instruction string, questions []string, echo []bool) ([]string, error) {
@@ -632,24 +582,10 @@ func (a *App) challenge(ctx context.Context, id, host, user, instruction string,
 	if a.ctx == nil {
 		return nil, errors.New("当前界面未就绪，无法完成交互式认证")
 	}
-	ch := make(chan challengeReply, 1)
-	a.mu.Lock()
-	a.challenges[id] = ch
-	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		if a.challenges[id] == ch {
-			delete(a.challenges, id)
-		}
-		a.mu.Unlock()
-	}()
+	ch, cleanup := registerWaiter(&a.mu, a.challenges, id)
+	defer cleanup()
 	runtime.EventsEmit(a.ctx, "ssh:challenge", map[string]any{
-		"id":          id,
-		"host":        host,
-		"user":        user,
-		"instruction": instruction,
-		"questions":   questions,
-		"echo":        echo,
+		"id": id, "host": host, "user": user, "instruction": instruction, "questions": questions, "echo": echo,
 	})
 	select {
 	case result := <-ch:
@@ -674,24 +610,9 @@ func (a *App) confirmHostKey(ctx context.Context, id, host, algo, fingerprint, o
 	if a.ctx == nil {
 		return false
 	}
-	ch := make(chan bool, 1)
-	a.mu.Lock()
-	a.verify[id] = ch
-	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		if a.verify[id] == ch {
-			delete(a.verify, id)
-		}
-		a.mu.Unlock()
-	}()
-	payload := map[string]any{
-		"id":          id,
-		"host":        host,
-		"algorithm":   algo,
-		"fingerprint": fingerprint,
-		"changed":     changed,
-	}
+	ch, cleanup := registerWaiter(&a.mu, a.verify, id)
+	defer cleanup()
+	payload := map[string]any{"id": id, "host": host, "algorithm": algo, "fingerprint": fingerprint, "changed": changed}
 	if oldFingerprint != "" {
 		payload["previousFingerprint"] = oldFingerprint
 	}
@@ -704,57 +625,43 @@ func (a *App) confirmHostKey(ctx context.Context, id, host, algo, fingerprint, o
 	}
 }
 
+func buildProxyConfig(secretOwner, mode, host string, port int, user string) remote.ProxyConfig {
+	password := ""
+	if strings.TrimSpace(secretOwner) != "" {
+		target := local.ProxyTargetFingerprint(mode, host, port, user)
+		if sec, err := local.LoadProxySecretForTarget(secretOwner, target); err == nil {
+			password = sec
+		}
+	}
+	return remote.ProxyConfig{Type: mode, Host: host, Port: port, User: strings.TrimSpace(user), Password: password}
+}
+
 func effectiveProxyConfig(p local.Profile, st local.AppSettings) remote.ProxyConfig {
-	mode := strings.ToLower(strings.TrimSpace(p.ProxyType))
-	switch mode {
-	case "direct":
-		return remote.ProxyConfig{Type: "direct"}
+	switch mode := strings.ToLower(strings.TrimSpace(p.ProxyType)); mode {
+	case "direct", "system":
+		return remote.ProxyConfig{Type: mode}
+	case "socks5", "http":
+		return buildProxyConfig(p.ID, mode, p.ProxyHost, p.ProxyPort, p.ProxyUser)
+	}
+	switch gMode := strings.ToLower(strings.TrimSpace(st.ProxyMode)); gMode {
 	case "system":
 		return remote.ProxyConfig{Type: "system"}
 	case "socks5", "http":
-		password := ""
-		if strings.TrimSpace(p.ID) != "" {
-			target := local.ProxyTargetFingerprint(mode, p.ProxyHost, p.ProxyPort, p.ProxyUser)
-			if sec, err := local.LoadProxySecretForTarget(p.ID, target); err == nil {
-				password = sec
-			}
+		if st.ProxyHost != "" && st.ProxyPort > 0 {
+			return buildProxyConfig("global", gMode, st.ProxyHost, st.ProxyPort, st.ProxyUser)
 		}
-		return remote.ProxyConfig{
-			Type:     mode,
-			Host:     p.ProxyHost,
-			Port:     p.ProxyPort,
-			User:     strings.TrimSpace(p.ProxyUser),
-			Password: password,
-		}
-	default:
-		// Inherit global proxy routing preference ("direct", "system", "socks5", or "http")
-		gMode := strings.ToLower(strings.TrimSpace(st.ProxyMode))
-		if gMode == "" || gMode == "direct" {
-			return remote.ProxyConfig{Type: "direct"}
-		}
-		if gMode == "system" {
-			return remote.ProxyConfig{Type: "system"}
-		}
-		if (gMode == "socks5" || gMode == "http") && st.ProxyHost != "" && st.ProxyPort > 0 {
-			password := ""
-			target := local.ProxyTargetFingerprint(gMode, st.ProxyHost, st.ProxyPort, st.ProxyUser)
-			if sec, err := local.LoadProxySecretForTarget("global", target); err == nil {
-				password = sec
-			}
-			return remote.ProxyConfig{
-				Type:     gMode,
-				Host:     st.ProxyHost,
-				Port:     st.ProxyPort,
-				User:     strings.TrimSpace(st.ProxyUser),
-				Password: password,
-			}
-		}
-		return remote.ProxyConfig{Type: "direct"}
 	}
+	return remote.ProxyConfig{Type: "direct"}
 }
 
-func (a *App) DetectSystemProxy() remote.SystemProxyInfo {
-	return remote.DetectSystemProxy()
+func (a *App) DetectSystemProxy() remote.SystemProxyInfo { return remote.DetectSystemProxy() }
+
+func applyAuthSecret(cfg *remote.Config, secret string) {
+	if cfg.Auth == "key" {
+		cfg.Passphrase = secret
+	} else if cfg.Auth == "password" {
+		cfg.Password = secret
+	}
 }
 
 func (a *App) resolveJumpChain(jumpID string, settings local.AppSettings, visited map[string]bool, depth int) (*remote.Config, error) {
@@ -783,20 +690,94 @@ func (a *App) resolveJumpChain(jumpID string, settings local.AppSettings, visite
 	if keepAlive == 0 && settings.DefaultKeepAlive > 0 {
 		keepAlive = settings.DefaultKeepAlive
 	}
-	rc := &remote.Config{
-		ProfileID:    jp.ID,
-		Host:         jp.Host,
-		Port:         jp.Port,
-		User:         jp.User,
-		Auth:         jp.Auth,
-		KeyPath:      jp.KeyPath,
-		KeepAliveSec: keepAlive,
-		Proxy:        effectiveProxyConfig(jp, settings),
-		Jump:         parent,
-		DialJump:     a.dialJumpClient,
-		OnJumpDead:   a.evictDeadJumpClient,
+	return &remote.Config{
+		ProfileID: jp.ID, Host: jp.Host, Port: jp.Port, User: jp.User, Auth: jp.Auth, KeyPath: jp.KeyPath,
+		KeepAliveSec: keepAlive, Proxy: effectiveProxyConfig(jp, settings), Jump: parent,
+		DialJump: a.dialJumpClient, OnJumpDead: a.evictDeadJumpClient,
+	}, nil
+}
+
+func (a *App) buildRemoteConfig(p local.Profile, secret string, cols, rows int, poolJumps bool) (remote.Config, error) {
+	settings, _ := a.getCachedSettings()
+	keepAlive := p.KeepAliveSec
+	if keepAlive == 0 && settings.DefaultKeepAlive > 0 {
+		keepAlive = settings.DefaultKeepAlive
 	}
-	return rc, nil
+	visited := map[string]bool{}
+	if p.ID != "" {
+		visited[p.ID] = true
+	}
+	jumpCfg, err := a.resolveJumpChain(p.JumpHostID, settings, visited, 1)
+	if err != nil {
+		return remote.Config{}, err
+	}
+	cfg := remote.Config{
+		Host: p.Host, User: p.User, Port: p.Port, Auth: p.Auth, KeyPath: p.KeyPath,
+		Cols: cols, Rows: rows, KeepAliveSec: keepAlive, ForwardAgent: p.ForwardAgent,
+		StartupCommand: p.StartupCommand, Proxy: effectiveProxyConfig(p, settings),
+		Jump: jumpCfg, ProfileID: p.ID,
+	}
+	if poolJumps {
+		cfg.DialJump, cfg.OnJumpDead = a.dialJumpClient, a.evictDeadJumpClient
+	}
+	applyAuthSecret(&cfg, secret)
+	return cfg, nil
+}
+
+func (a *App) sshAuthCallbacks(ctx context.Context, id, defaultHost string, showWindow bool) remote.Callbacks {
+	prep := func() bool {
+		if !showWindow {
+			return true
+		}
+		if a.ctx == nil {
+			return false
+		}
+		a.showMainWindow()
+		return true
+	}
+	return remote.Callbacks{
+		Verify: func(host, algorithm, fingerprint string) bool {
+			return prep() && a.confirm(ctx, id, host, algorithm, fingerprint)
+		},
+		VerifyChanged: func(host, algorithm, newFingerprint, oldFingerprint string) bool {
+			return prep() && a.confirmChanged(ctx, id, host, algorithm, newFingerprint, oldFingerprint)
+		},
+		Challenge: func(user, instruction string, questions []string, echo []bool) ([]string, error) {
+			if !prep() {
+				return nil, errors.New("后台静默模式无法完成交互式 2FA 认证")
+			}
+			return a.challenge(ctx, id, defaultHost, user, instruction, questions, echo)
+		},
+		ChallengeWithHost: func(host, user, instruction string, questions []string, echo []bool) ([]string, error) {
+			if !prep() {
+				return nil, errors.New("后台静默模式无法完成交互式 2FA 认证")
+			}
+			if strings.TrimSpace(host) == "" {
+				host = defaultHost
+			}
+			return a.challenge(ctx, id, host, user, instruction, questions, echo)
+		},
+	}
+}
+
+func (a *App) registerLiveSession(id string, entry *liveSession) (func(), error) {
+	a.mu.Lock()
+	if _, found := a.live[id]; found {
+		a.mu.Unlock()
+		entry.cancel()
+		return nil, errors.New("此会话已打开")
+	}
+	a.live[id] = entry
+	a.mu.Unlock()
+	return func() {
+		a.mu.Lock()
+		if a.live[id] == entry {
+			delete(a.live, id)
+		}
+		a.clearSessionApprovalsLocked(id)
+		a.mu.Unlock()
+		entry.cancel()
+	}, nil
 }
 
 func (a *App) Connect(id string, p local.Profile, secret string, remember bool, cols, rows int) (connectErr error) {
@@ -810,122 +791,59 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 			return err
 		}
 	}
-	settings, _ := a.getCachedSettings()
-	keepAlive := p.KeepAliveSec
-	if keepAlive == 0 && settings.DefaultKeepAlive > 0 {
-		keepAlive = settings.DefaultKeepAlive
+	cfg, err := a.buildRemoteConfig(p, secret, cols, rows, true)
+	if err != nil {
+		return err
 	}
-	visited := map[string]bool{}
-	if p.ID != "" {
-		visited[p.ID] = true
-	}
-	jumpCfg, err := a.resolveJumpChain(p.JumpHostID, settings, visited, 1)
+	ctx, cancel := context.WithCancel(a.baseContext())
+	entry := &liveSession{cancel: cancel, profile: p}
+	remove, err := a.registerLiveSession(id, entry)
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithCancel(a.baseContext())
-	entry := &liveSession{cancel: cancel, profile: p}
-	a.mu.Lock()
-	if _, found := a.live[id]; found {
-		a.mu.Unlock()
-		cancel()
-		return errors.New("此会话已打开")
-	}
-	a.live[id] = entry
-	a.mu.Unlock()
-	remove := func() {
-		a.mu.Lock()
-		if a.live[id] == entry {
-			delete(a.live, id)
-		}
-		a.clearSessionApprovalsLocked(id)
-		a.mu.Unlock()
-		cancel()
-	}
-
-	cfg := remote.Config{
-		Host:           p.Host,
-		User:           p.User,
-		Port:           p.Port,
-		Auth:           p.Auth,
-		KeyPath:        p.KeyPath,
-		Cols:           cols,
-		Rows:           rows,
-		KeepAliveSec:   keepAlive,
-		ForwardAgent:   p.ForwardAgent,
-		StartupCommand: p.StartupCommand,
-		Proxy:          effectiveProxyConfig(p, settings),
-		Jump:           jumpCfg,
-		ProfileID:      p.ID,
-		DialJump:       a.dialJumpClient,
-		OnJumpDead:     a.evictDeadJumpClient,
-	}
-	if p.Auth == "key" {
-		cfg.Passphrase = secret
-	} else if p.Auth == "password" {
-		cfg.Password = secret
-	}
-
 	var exited atomic.Bool
-	s, err := remote.Connect(ctx, cfg, remote.Callbacks{
-		Status: func(stage, message string) {
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "ssh:status", id, stage, message)
-			}
-		},
-		Verify: func(host, algorithm, fingerprint string) bool {
-			return a.confirm(ctx, id, host, algorithm, fingerprint)
-		},
-		VerifyChanged: func(host, algorithm, newFingerprint, oldFingerprint string) bool {
-			return a.confirmChanged(ctx, id, host, algorithm, newFingerprint, oldFingerprint)
-		},
-		Challenge: func(user, instruction string, questions []string, echo []bool) ([]string, error) {
-			return a.challenge(ctx, id, p.Host, user, instruction, questions, echo)
-		},
-		ChallengeWithHost: func(host, user, instruction string, questions []string, echo []bool) ([]string, error) {
-			if strings.TrimSpace(host) == "" {
-				host = p.Host
-			}
-			return a.challenge(ctx, id, host, user, instruction, questions, echo)
-		},
-		OnReady: func(ready *remote.Session) {
-			a.mu.Lock()
-			active := a.live[id] == entry
-			if active {
-				entry.session = ready
-			}
-			a.mu.Unlock()
-			if active {
-				a.finishVisibleConnect(p, id, nil)
-			}
-		},
-		Output: func(data []byte) {
-			a.sendTerminalOutput(id, data)
-		},
-		Latency: func(ms int64) {
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "ssh:latency", id, ms)
-			}
-		},
-		End: func(err error) {
-			exited.Store(true)
-			message := "连接已关闭"
-			if err != nil && ctx.Err() == nil {
-				message = err.Error()
-			}
-			remove()
-			a.ws.FinishSession(id)
-			if a.ctx != nil {
-				runtime.EventsEmit(a.ctx, "ssh:end", id, message)
-			}
-		},
-	})
+	cb := a.sshAuthCallbacks(ctx, id, p.Host, false)
+	cb.Status = func(stage, message string) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "ssh:status", id, stage, message)
+		}
+	}
+	cb.OnReady = func(ready *remote.Session) {
+		a.mu.Lock()
+		active := a.live[id] == entry
+		if active {
+			entry.session = ready
+		}
+		a.mu.Unlock()
+		if active {
+			a.finishVisibleConnect(p, id, nil)
+		}
+	}
+	cb.Output = func(data []byte) { a.sendTerminalOutput(id, data) }
+	cb.Latency = func(ms int64) {
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "ssh:latency", id, ms)
+		}
+	}
+	cb.End = func(err error) {
+		exited.Store(true)
+		message := "连接已关闭"
+		if err != nil && ctx.Err() == nil {
+			message = err.Error()
+		}
+		remove()
+		a.ws.FinishSession(id)
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "ssh:end", id, message)
+		}
+	}
+
+	s, err := remote.Connect(ctx, cfg, cb)
 	if err != nil {
 		remove()
 		return err
 	}
-
 	a.mu.Lock()
 	active := a.live[id] == entry
 	if active {
@@ -934,18 +852,14 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 	a.mu.Unlock()
 	if !active {
 		if exited.Load() {
-			// End is already draining the terminal; reporting a failed connect would close the UI socket early.
 			return nil
 		}
 		s.Close()
 		return context.Canceled
 	}
-	// Run disk persistence & auto-start tunnels asynchronously so Connect returns immediately and typing is unblocked.
 	go func(prof local.Profile, sec string, rem bool, sess *remote.Session) {
-		if prof.ID != "" {
-			if err := local.TouchProfile(prof.ID); err == nil {
-				a.invalidateProfileCache()
-			}
+		if prof.ID != "" && local.TouchProfile(prof.ID) == nil {
+			a.invalidateProfileCache()
 		}
 		if rem && sec != "" && prof.ID != "" && prof.Auth != "agent" {
 			if err := local.RememberSecret(prof, sec); err != nil && a.ctx != nil {
@@ -956,16 +870,10 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 			if !tr.AutoStart {
 				continue
 			}
-			_, tErr := sess.StartTunnel(remote.TunnelSpec{
-				ID:         tr.ID,
-				Name:       tr.Name,
-				Mode:       tr.Mode,
-				BindHost:   tr.BindHost,
-				BindPort:   tr.BindPort,
-				TargetHost: tr.TargetHost,
-				TargetPort: tr.TargetPort,
-			})
-			if tErr != nil && a.ctx != nil {
+			if _, tErr := sess.StartTunnel(remote.TunnelSpec{
+				ID: tr.ID, Name: tr.Name, Mode: tr.Mode, BindHost: tr.BindHost, BindPort: tr.BindPort,
+				TargetHost: tr.TargetHost, TargetPort: tr.TargetPort,
+			}); tErr != nil && a.ctx != nil {
 				runtime.EventsEmit(a.ctx, "shell:notice", fmt.Sprintf("自动启动端口转发「%s」失败：%v", tr.Name, tErr))
 			}
 		}
@@ -973,13 +881,9 @@ func (a *App) Connect(id string, p local.Profile, secret string, remember bool, 
 	return nil
 }
 
-// TestConnection tests SSH reachability, authentication, and non-interactive keepalive RTT (ms)
-// for a draft or saved profile (resolving jump chain, proxy, stored secret, and host-key trust).
 func (a *App) TestConnection(p local.Profile, secret string) (int64, error) {
-	p.Host = strings.TrimSpace(p.Host)
-	p.User = strings.TrimSpace(p.User)
-	p.KeyPath = strings.TrimSpace(p.KeyPath)
-	p.Auth = strings.ToLower(strings.TrimSpace(p.Auth))
+	p.Host, p.User = strings.TrimSpace(p.Host), strings.TrimSpace(p.User)
+	p.KeyPath, p.Auth = strings.TrimSpace(p.KeyPath), strings.ToLower(strings.TrimSpace(p.Auth))
 	p.JumpHostID = strings.TrimSpace(p.JumpHostID)
 
 	if p.Host == "" {
@@ -1012,60 +916,21 @@ func (a *App) TestConnection(p local.Profile, secret string) (int64, error) {
 			return 0, err
 		}
 	}
-
-	settings, _ := a.getCachedSettings()
-	visited := map[string]bool{}
-	if p.ID != "" {
-		visited[p.ID] = true
-	}
-	jumpCfg, err := a.resolveJumpChain(p.JumpHostID, settings, visited, 1)
+	cfg, err := a.buildRemoteConfig(p, secret, 0, 0, false)
 	if err != nil {
 		return 0, err
 	}
-	for hop := jumpCfg; hop != nil; hop = hop.Jump {
+	cfg.KeepAliveSec, cfg.StartupCommand = 0, ""
+	for hop := cfg.Jump; hop != nil; hop = hop.Jump {
 		if err := a.loadJumpCredential(hop); err != nil {
 			return 0, err
 		}
 	}
 
-	cfg := remote.Config{
-		Host:         p.Host,
-		User:         p.User,
-		Port:         p.Port,
-		Auth:         p.Auth,
-		KeyPath:      p.KeyPath,
-		ForwardAgent: p.ForwardAgent,
-		Proxy:        effectiveProxyConfig(p, settings),
-		Jump:         jumpCfg,
-		ProfileID:    p.ID,
-	}
-	if p.Auth == "key" {
-		cfg.Passphrase = secret
-	} else if p.Auth == "password" {
-		cfg.Password = secret
-	}
-
 	testID := "test-" + newTransferID()
 	ctx, cancel := context.WithTimeout(a.baseContext(), 25*time.Second)
 	defer cancel()
-
-	return remote.TestConnection(ctx, cfg, remote.Callbacks{
-		Verify: func(host, algorithm, fingerprint string) bool {
-			return a.confirm(ctx, testID, host, algorithm, fingerprint)
-		},
-		VerifyChanged: func(host, algorithm, newFingerprint, oldFingerprint string) bool {
-			return a.confirmChanged(ctx, testID, host, algorithm, newFingerprint, oldFingerprint)
-		},
-		Challenge: func(user, instruction string, questions []string, echo []bool) ([]string, error) {
-			return a.challenge(ctx, testID, p.Host, user, instruction, questions, echo)
-		},
-		ChallengeWithHost: func(host, user, instruction string, questions []string, echo []bool) ([]string, error) {
-			if strings.TrimSpace(host) == "" {
-				host = p.Host
-			}
-			return a.challenge(ctx, testID, host, user, instruction, questions, echo)
-		},
-	})
+	return remote.TestConnection(ctx, cfg, a.sshAuthCallbacks(ctx, testID, p.Host, false))
 }
 
 func (a *App) get(id string) (*remote.Session, error) {
@@ -1077,48 +942,54 @@ func (a *App) get(id string) (*remote.Session, error) {
 	return nil, errors.New("SSH 会话未连接")
 }
 
-func (a *App) writeTerminalInput(id string, data []byte) error {
+type terminalTarget interface {
+	Write([]byte) error
+	Resize(cols, rows int) error
+}
+
+func (a *App) getTerminal(id string) (terminalTarget, error) {
 	a.mu.Lock()
 	e := a.live[id]
 	var lp *localpty.Session
 	var rs *remote.Session
 	if e != nil {
-		lp = e.localPTY
-		rs = e.session
+		lp, rs = e.localPTY, e.session
 	}
 	a.mu.Unlock()
 	if lp != nil {
-		return lp.Write(data)
+		return lp, nil
 	}
 	if rs != nil {
-		return rs.Write(data)
+		return rs, nil
 	}
-	return errors.New("终端会话未连接")
+	return nil, errors.New("终端会话未连接")
 }
 
-// LocalShells returns all detected local Windows shells and WSL distributions.
+func (a *App) writeTerminalInput(id string, data []byte) error {
+	t, err := a.getTerminal(id)
+	if err != nil {
+		return err
+	}
+	return t.Write(data)
+}
+
 func (a *App) LocalShells() []localpty.ShellProfile {
-	shells := localpty.DetectShells()
-	if shells == nil {
-		return []localpty.ShellProfile{}
+	if shells := localpty.DetectShells(); shells != nil {
+		return shells
 	}
-	return shells
+	return []localpty.ShellProfile{}
 }
 
-// StartLocalTerminal spawns a native Windows ConPTY session for the requested shell (or default)
-// and wires its I/O through the same zero-latency binary WebSocket / Wails event channel as SSH.
 func (a *App) StartLocalTerminal(id, shellID, cwd string, cols, rows int) (localpty.ShellProfile, error) {
 	id = strings.TrimSpace(id)
 	if len(id) < 1 || len(id) > 80 {
 		return localpty.ShellProfile{}, errors.New("无效的会话标识")
 	}
-
 	var (
 		shell localpty.ShellProfile
 		err   error
 	)
-	shellID = strings.TrimSpace(shellID)
-	if shellID == "" {
+	if shellID = strings.TrimSpace(shellID); shellID == "" {
 		settings, _ := a.getCachedSettings()
 		shell, err = localpty.ResolveShellOrDefault(settings.DefaultLocalShell)
 	} else {
@@ -1130,44 +1001,18 @@ func (a *App) StartLocalTerminal(id, shellID, cwd string, cols, rows int) (local
 
 	ctx, cancel := context.WithCancel(a.baseContext())
 	entry := &liveSession{
-		cancel:     cancel,
-		isLocal:    true,
-		localShell: shell,
-		localCwd:   strings.TrimSpace(cwd),
-		profile: local.Profile{
-			Name: shell.Name,
-			Host: "local",
-		},
+		cancel: cancel, isLocal: true, localShell: shell, localCwd: strings.TrimSpace(cwd),
+		profile: local.Profile{Name: shell.Name, Host: "local"},
 	}
-	a.mu.Lock()
-	if _, found := a.live[id]; found {
-		a.mu.Unlock()
-		cancel()
-		return localpty.ShellProfile{}, errors.New("此会话已打开")
-	}
-	a.live[id] = entry
-	a.mu.Unlock()
-
-	remove := func() {
-		a.mu.Lock()
-		if a.live[id] == entry {
-			delete(a.live, id)
-		}
-		a.clearSessionApprovalsLocked(id)
-		a.mu.Unlock()
-		cancel()
+	remove, err := a.registerLiveSession(id, entry)
+	if err != nil {
+		return localpty.ShellProfile{}, err
 	}
 
 	var exited atomic.Bool
 	sess, err := localpty.Start(localpty.Options{
-		Command: shell.Command,
-		Args:    shell.Args,
-		Cwd:     cwd,
-		Cols:    cols,
-		Rows:    rows,
-		OnOutput: func(data []byte) {
-			a.sendTerminalOutput(id, data)
-		},
+		Command: shell.Command, Args: shell.Args, Cwd: cwd, Cols: cols, Rows: rows,
+		OnOutput: func(data []byte) { a.sendTerminalOutput(id, data) },
 		OnExit: func(exitCode int, exitErr error) {
 			exited.Store(true)
 			message := "本地终端已退出"
@@ -1187,7 +1032,6 @@ func (a *App) StartLocalTerminal(id, shellID, cwd string, cols, rows int) (local
 		remove()
 		return localpty.ShellProfile{}, err
 	}
-
 	a.mu.Lock()
 	active := a.live[id] == entry
 	if active {
@@ -1205,22 +1049,8 @@ func (a *App) Disconnect(id string) {
 	a.mu.Lock()
 	e := a.live[id]
 	delete(a.live, id)
-	var session *remote.Session
-	var lp *localpty.Session
-	if e != nil {
-		session = e.session
-		lp = e.localPTY
-	}
 	a.mu.Unlock()
-	if e != nil && e.cancel != nil {
-		e.cancel()
-	}
-	if session != nil {
-		session.Close()
-	}
-	if lp != nil {
-		_ = lp.Close()
-	}
+	e.close()
 	if a.ws != nil {
 		a.ws.CloseSession(id)
 	}
@@ -1238,46 +1068,21 @@ func (a *App) Input(id, data string) error {
 }
 
 func (a *App) Resize(id string, cols, rows int) error {
-	a.mu.Lock()
-	e := a.live[id]
-	var lp *localpty.Session
-	var rs *remote.Session
-	if e != nil {
-		lp = e.localPTY
-		rs = e.session
-	}
-	a.mu.Unlock()
-	if lp != nil {
-		return lp.Resize(cols, rows)
-	}
-	if rs != nil {
-		return rs.Resize(cols, rows)
-	}
-	return errors.New("终端会话未连接")
-}
-
-func (a *App) ProbeSession(id string) (int64, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return 0, err
-	}
-	return s.Probe(a.baseContext())
-}
-
-func (a *App) FetchStats(id string) (remote.ServerStats, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return remote.ServerStats{}, err
-	}
-	return s.FetchStats(a.baseContext())
-}
-
-func (a *App) InstallPublicKey(id, pubKey string) error {
-	s, err := a.get(id)
+	t, err := a.getTerminal(id)
 	if err != nil {
 		return err
 	}
-	return s.InstallPublicKey(a.baseContext(), pubKey)
+	return t.Resize(cols, rows)
+}
+
+func (a *App) ProbeSession(id string) (int64, error) {
+	return withRemote(a, id, func(s *remote.Session) (int64, error) { return s.Probe(a.baseContext()) })
+}
+func (a *App) FetchStats(id string) (remote.ServerStats, error) {
+	return withRemote(a, id, func(s *remote.Session) (remote.ServerStats, error) { return s.FetchStats(a.baseContext()) })
+}
+func (a *App) InstallPublicKey(id, pubKey string) error {
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.InstallPublicKey(a.baseContext(), pubKey) })
 }
 
 var saveTranscriptDialog = func(ctx context.Context, opts runtime.SaveDialogOptions) (string, error) {
@@ -1297,17 +1102,14 @@ func (a *App) sendTerminalOutput(sessionID string, data []byte) {
 	termbuf.PutChunk(data)
 }
 
-func writeTranscriptAtomic(dest string, data []byte) error {
-	return winfs.WriteAtomic(dest, data)
-}
+func writeTranscriptAtomic(dest string, data []byte) error { return winfs.WriteAtomic(dest, data) }
 
 func (a *App) SaveTranscript(defaultName, content string) (string, error) {
 	if defaultName == "" {
 		defaultName = "shell-session.log"
 	}
 	dest, err := saveTranscriptDialog(a.ctx, runtime.SaveDialogOptions{
-		Title:           "导出终端日志",
-		DefaultFilename: defaultName,
+		Title: "导出终端日志", DefaultFilename: defaultName,
 		Filters: []runtime.FileFilter{
 			{DisplayName: "日志文件 (*.log;*.txt)", Pattern: "*.log;*.txt"},
 			{DisplayName: "所有文件 (*.*)", Pattern: "*.*"},
@@ -1325,35 +1127,18 @@ func (a *App) SaveTranscript(defaultName, content string) (string, error) {
 // --- SFTP File Operations ---
 
 func (a *App) RealPath(id, dir string) (string, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return "", err
-	}
-	return s.RealPath(dir)
+	return withRemote(a, id, func(s *remote.Session) (string, error) { return s.RealPath(dir) })
 }
-
 func (a *App) ListFiles(id, dir string) ([]remote.Entry, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return nil, err
-	}
-	return s.List(dir)
+	return withRemote(a, id, func(s *remote.Session) ([]remote.Entry, error) { return s.List(dir) })
 }
-
 func (a *App) BrowseDirectory(id, dir string) (remote.DirectoryListing, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return remote.DirectoryListing{}, err
-	}
-	return s.BrowseDirectory(a.baseContext(), dir)
+	return withRemote(a, id, func(s *remote.Session) (remote.DirectoryListing, error) {
+		return s.BrowseDirectory(a.baseContext(), dir)
+	})
 }
-
 func (a *App) ResolveFileLink(id, filePath string) (remote.Entry, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return remote.Entry{}, err
-	}
-	return s.ResolveFileLink(filePath)
+	return withRemote(a, id, func(s *remote.Session) (remote.Entry, error) { return s.ResolveFileLink(filePath) })
 }
 
 func newTransferID() string {
@@ -1368,13 +1153,12 @@ func (a *App) registerTransfer() (string, context.Context, func()) {
 	a.mu.Lock()
 	a.transfers[tid] = cancel
 	a.mu.Unlock()
-	cleanup := func() {
+	return tid, ctx, func() {
 		cancel()
 		a.mu.Lock()
 		delete(a.transfers, tid)
 		a.mu.Unlock()
 	}
-	return tid, ctx, cleanup
 }
 
 func (a *App) CancelTransfer(transferID string) {
@@ -1418,9 +1202,7 @@ func (a *App) UploadLocalPaths(id, dir string, paths []string, overwrite bool) (
 			})
 		} else {
 			upErr = a.runTrackedTransfer(id, leaf, "upload", localPath, target, info.Size(), false, func(ctx context.Context, report func(int64, int64, string)) error {
-				return s.UploadFile(ctx, localPath, target, overwrite, func(done, total int64) {
-					report(done, total, "")
-				})
+				return s.UploadFile(ctx, localPath, target, overwrite, func(done, total int64) { report(done, total, "") })
 			})
 		}
 		if upErr != nil {
@@ -1440,11 +1222,8 @@ func (a *App) UploadFile(id, dir string) (string, error) {
 		return "", err
 	}
 	done, err := a.UploadLocalPaths(id, dir, files, true)
-	if err != nil {
+	if err != nil || len(done) == 0 {
 		return "", err
-	}
-	if len(done) == 0 {
-		return "", nil
 	}
 	return done[len(done)-1], nil
 }
@@ -1458,14 +1237,10 @@ func (a *App) DownloadFile(id, remotePath string, overwrite bool) (string, error
 	if leaf == "." || leaf == ".." || strings.ContainsAny(leaf, `<>:"/\|?*`) {
 		return "", errors.New("文件名不适用于 Windows")
 	}
-	name, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
-		Title:           "下载到",
-		DefaultFilename: leaf,
-	})
+	name, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{Title: "下载到", DefaultFilename: leaf})
 	if err != nil || name == "" {
 		return "", err
 	}
-	// SaveFileDialog already asks user for confirmation when overwriting an existing file on Windows.
 	if err := a.downloadRemoteFileInto(s, id, remotePath, name, leaf); err != nil {
 		return "", err
 	}
@@ -1473,80 +1248,35 @@ func (a *App) DownloadFile(id, remotePath string, overwrite bool) (string, error
 }
 
 func (a *App) MakeDir(id, remoteDir string) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.Mkdir(remoteDir)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.Mkdir(remoteDir) })
 }
-
 func (a *App) CreateRemoteFile(id, remotePath string) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.CreateEmptyFile(remotePath)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.CreateEmptyFile(remotePath) })
 }
-
 func (a *App) RenameRemote(id, oldPath, newPath string) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.Rename(oldPath, newPath)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.Rename(oldPath, newPath) })
 }
-
 func (a *App) DeleteRemote(id, targetPath string) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.DeleteContext(a.baseContext(), targetPath)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.DeleteContext(a.baseContext(), targetPath) })
 }
-
 func (a *App) ChmodRemote(id, remotePath string, mode uint32) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.Chmod(remotePath, mode)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.Chmod(remotePath, mode) })
 }
-
 func (a *App) ReadRemoteText(id, remotePath string) (string, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return "", err
-	}
-	return s.ReadText(remotePath)
+	return withRemote(a, id, func(s *remote.Session) (string, error) { return s.ReadText(remotePath) })
 }
-
 func (a *App) WriteRemoteText(id, remotePath, content string) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	return s.EditText(remotePath, content)
+	return withRemoteErr(a, id, func(s *remote.Session) error { return s.EditText(remotePath, content) })
 }
 
 // --- Port Forwarding Tunnels ---
 
 func (a *App) StartTunnel(id string, spec remote.TunnelSpec) (remote.TunnelStatus, error) {
-	s, err := a.get(id)
-	if err != nil {
-		return remote.TunnelStatus{}, err
-	}
-	return s.StartTunnel(spec)
+	return withRemote(a, id, func(s *remote.Session) (remote.TunnelStatus, error) { return s.StartTunnel(spec) })
 }
-
 func (a *App) StopTunnel(id, tunnelID string) error {
-	s, err := a.get(id)
-	if err != nil {
-		return err
-	}
-	s.StopTunnel(tunnelID)
-	return nil
+	return withRemoteErr(a, id, func(s *remote.Session) error { s.StopTunnel(tunnelID); return nil })
 }
-
 func (a *App) ListTunnels(id string) ([]remote.TunnelStatus, error) {
 	s, err := a.get(id)
 	if err != nil {
@@ -1560,8 +1290,8 @@ func (a *App) ListTunnels(id string) ([]remote.TunnelStatus, error) {
 func (a *App) Snippets() ([]local.Snippet, error)                 { return local.Snippets() }
 func (a *App) SaveSnippet(s local.Snippet) (local.Snippet, error) { return local.SaveSnippet(s) }
 func (a *App) DeleteSnippet(id string) error                      { return local.DeleteSnippet(id) }
+func (a *App) GetSettings() (local.AppSettings, error)            { return a.getCachedSettings() }
 
-func (a *App) GetSettings() (local.AppSettings, error) { return a.getCachedSettings() }
 func (a *App) SaveSettings(s local.AppSettings) (local.AppSettings, error) {
 	saved, err := local.SaveSettings(s)
 	if err == nil {
@@ -1581,23 +1311,18 @@ func (a *App) UpdatePreferences(changes map[string]any) (local.AppSettings, erro
 		if err := json.Unmarshal(data, &s); err != nil {
 			return err
 		}
-		s.WindowWidth = current.WindowWidth
-		s.WindowHeight = current.WindowHeight
-		s.WindowMaximised = current.WindowMaximised
-		s.AutoStartInitialized = current.AutoStartInitialized
+		s.WindowWidth, s.WindowHeight = current.WindowWidth, current.WindowHeight
+		s.WindowMaximised, s.AutoStartInitialized = current.WindowMaximised, current.AutoStartInitialized
 		*current = s
 		return nil
 	})
 	if err == nil {
 		a.invalidateSettingsCache()
-		if _, p1 := changes["proxyMode"]; p1 {
-			a.retirePooledJumpsByProfile("")
-		} else if _, p2 := changes["proxyHost"]; p2 {
-			a.retirePooledJumpsByProfile("")
-		} else if _, p3 := changes["proxyPort"]; p3 {
-			a.retirePooledJumpsByProfile("")
-		} else if _, p4 := changes["proxyUser"]; p4 {
-			a.retirePooledJumpsByProfile("")
+		for _, k := range []string{"proxyMode", "proxyHost", "proxyPort", "proxyUser"} {
+			if _, ok := changes[k]; ok {
+				a.retirePooledJumpsByProfile("")
+				break
+			}
 		}
 	}
 	return saved, err
@@ -1607,8 +1332,7 @@ func (a *App) KnownHosts() ([]local.KnownHostEntry, error) { return local.ListKn
 func (a *App) RemoveKnownHost(line int) error              { return local.RemoveKnownHost(line) }
 func (a *App) RemoveKnownHosts(lines []int) error          { return local.RemoveKnownHosts(lines) }
 func (a *App) ClearKnownHosts() error                      { return local.ClearKnownHosts() }
-
-func (a *App) LocalKeys() ([]local.LocalKeyInfo, error) { return local.ListLocalKeys() }
+func (a *App) LocalKeys() ([]local.LocalKeyInfo, error)    { return local.ListLocalKeys() }
 func (a *App) GenerateSSHKey(name, algo, passphrase, comment string) (local.LocalKeyInfo, error) {
 	return local.GenerateKey(name, algo, passphrase, comment)
 }
@@ -1654,9 +1378,8 @@ func (a *App) ExportBackup(includeSecrets bool, passphrase string) (string, erro
 		defaultName = "shell-vault.json"
 	}
 	dest, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
-		Title:           "导出配置备份",
-		DefaultFilename: defaultName,
-		Filters:         []runtime.FileFilter{{DisplayName: "JSON 备份 (*.json)", Pattern: "*.json"}},
+		Title: "导出配置备份", DefaultFilename: defaultName,
+		Filters: []runtime.FileFilter{{DisplayName: "JSON 备份 (*.json)", Pattern: "*.json"}},
 	})
 	if err != nil || dest == "" {
 		return "", err
@@ -1669,8 +1392,7 @@ func (a *App) ExportBackup(includeSecrets bool, passphrase string) (string, erro
 
 func (a *App) ImportBackup(passphrase string) (local.ImportSummary, error) {
 	src, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
-		Title:   "选择配置备份文件",
-		Filters: []runtime.FileFilter{{DisplayName: "JSON 备份 (*.json)", Pattern: "*.json"}},
+		Title: "选择配置备份文件", Filters: []runtime.FileFilter{{DisplayName: "JSON 备份 (*.json)", Pattern: "*.json"}},
 	})
 	if err != nil || src == "" {
 		return local.ImportSummary{}, err

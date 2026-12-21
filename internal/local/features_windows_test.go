@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/haoch1/Shell/internal/security"
+	"github.com/haoch1/Shell/internal/termbuf"
 )
 
 func TestSSHConfigParserAndImport(t *testing.T) {
@@ -218,10 +219,10 @@ func TestImportPreservesJumpHostAfterSkippedInvalidProfile(t *testing.T) {
 }
 
 func TestCappedBufferHelper(t *testing.T) {
-	cb := cappedBuffer{limit: 8}
+	cb := termbuf.LimitedBuffer{Limit: 8}
 	n, err := cb.Write([]byte("0123456789abcdef"))
-	if err != nil || n != 16 || cb.buf.String() != "01234567" {
-		t.Fatalf("unexpected cappedBuffer write: n=%d err=%v got=%q", n, err, cb.buf.String())
+	if err != nil || n != 16 || cb.String() != "01234567" {
+		t.Fatalf("unexpected LimitedBuffer write: n=%d err=%v got=%q", n, err, cb.String())
 	}
 }
 

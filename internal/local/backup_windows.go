@@ -32,8 +32,26 @@ type encryptedEnvelope struct {
 
 const vaultFormat = "shell-vault-aes256gcm-scrypt"
 
-func deriveVaultKey(passphrase string, salt []byte) ([]byte, error) {
-	return scrypt.Key([]byte(passphrase), salt, 32768, 8, 1, 32)
+func newVaultGCM(passphrase string, salt []byte) (cipher.AEAD, error) {
+	key, err := scrypt.Key([]byte(passphrase), salt, 32768, 8, 1, 32)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+func copyProxySecret(vault map[string]credential, secrets, targets map[string]string, key string) {
+	if item, ok := vault[key]; ok && item.Secret != "" {
+		secrets[key] = item.Secret
+		if item.ProxyTarget != "" {
+			targets[key] = item.ProxyTarget
+		}
+	}
 }
 
 // ExportData serializes profiles, snippets, and settings.
@@ -70,21 +88,9 @@ func ExportData(includeSecrets bool, passphrase string) ([]byte, error) {
 				if item, ok := vault[p.ID]; ok && item.For == identityKey(p) && item.Secret != "" {
 					secrets[p.ID] = item.Secret
 				}
-				pk := proxySecretKey(p.ID)
-				if item, ok := vault[pk]; ok && item.Secret != "" {
-					secrets[pk] = item.Secret
-					if item.ProxyTarget != "" {
-						proxyTargets[pk] = item.ProxyTarget
-					}
-				}
+				copyProxySecret(vault, secrets, proxyTargets, proxySecretKey(p.ID))
 			}
-			gk := proxySecretKey("global")
-			if item, ok := vault[gk]; ok && item.Secret != "" {
-				secrets[gk] = item.Secret
-				if item.ProxyTarget != "" {
-					proxyTargets[gk] = item.ProxyTarget
-				}
-			}
+			copyProxySecret(vault, secrets, proxyTargets, proxySecretKey("global"))
 		}
 		return nil
 	}); err != nil {
@@ -110,16 +116,7 @@ func ExportData(includeSecrets bool, passphrase string) ([]byte, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return nil, err
 	}
-	key, err := deriveVaultKey(passphrase, salt)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(key)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := newVaultGCM(passphrase, salt)
 	if err != nil {
 		return nil, err
 	}
@@ -170,16 +167,7 @@ func ImportData(raw []byte, passphrase string) (ImportSummary, error) {
 		if err != nil {
 			return ImportSummary{}, errors.New("备份文件损坏（无效密文）")
 		}
-		key, err := deriveVaultKey(passphrase, salt)
-		if err != nil {
-			return ImportSummary{}, err
-		}
-		defer clear(key)
-		block, err := aes.NewCipher(key)
-		if err != nil {
-			return ImportSummary{}, err
-		}
-		gcm, err := cipher.NewGCM(block)
+		gcm, err := newVaultGCM(passphrase, salt)
 		if err != nil {
 			return ImportSummary{}, err
 		}

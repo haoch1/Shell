@@ -2,12 +2,12 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -42,14 +42,11 @@ const (
 	coinitApartmentThreaded = 0x2
 	coinitDisableOLE1DDE    = 0x4
 	seErrAccessDenied       = 5
-)
-
-const (
-	githubRepoOwner   = "haoch1"
-	githubRepoName    = "Shell"
-	releaseAssetName  = "Shell-Windows-x64.exe"
-	checksumAssetName = "SHA256SUMS.txt"
-	maxUpdateBytes    = 128 << 20 // 128 MiB safety cap
+	githubRepoOwner         = "haoch1"
+	githubRepoName          = "Shell"
+	releaseAssetName        = "Shell-Windows-x64.exe"
+	checksumAssetName       = "SHA256SUMS.txt"
+	maxUpdateBytes          = 128 << 20
 )
 
 // UpdateInfo describes the latest available GitHub Release relative to the running binary.
@@ -68,21 +65,64 @@ type UpdateInfo struct {
 
 // UpdateProgress is streamed via Wails event "update:progress" during in-app updates.
 type UpdateProgress struct {
-	Phase      string `json:"phase"` // "checking", "downloading", "verifying", "applying", "restarting", "error"
+	Phase      string `json:"phase"`
 	Downloaded int64  `json:"downloaded"`
 	Total      int64  `json:"total"`
 	Percent    int    `json:"percent"`
 	Message    string `json:"message"`
 }
 
+// parseCLIFlags parses simple --flag / --key val / --key=val arguments without pulling stdlib flag.
+func parseCLIFlags(args []string, boolFlags, valFlags map[string]bool) (map[string]string, error) {
+	out := make(map[string]string, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
+			return nil, fmt.Errorf("unexpected arg %q", arg)
+		}
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
+		name, val, hasEq := strings.Cut(trimmed, "=")
+		if boolFlags[name] {
+			if hasEq {
+				if _, err := strconv.ParseBool(val); err != nil {
+					return nil, err
+				}
+				out[name] = val
+			} else {
+				out[name] = "true"
+			}
+		} else if valFlags[name] {
+			if !hasEq {
+				if i+1 >= len(args) {
+					return nil, fmt.Errorf("missing value for -%s", name)
+				}
+				i++
+				val = args[i]
+			}
+			out[name] = val
+		} else {
+			return nil, fmt.Errorf("unknown flag -%s", name)
+		}
+	}
+	return out, nil
+}
+
+func resolveCurrentExecutable() (string, error) {
+	exePath, err := os.Executable()
+	if err != nil || exePath == "" {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
+		return resolved, nil
+	}
+	return exePath, nil
+}
+
 func resolveSettingsProxy(st local.AppSettings) *url.URL {
-	switch strings.ToLower(strings.TrimSpace(st.ProxyMode)) {
+	switch mode := strings.ToLower(strings.TrimSpace(st.ProxyMode)); mode {
 	case "socks5", "http":
 		if st.ProxyHost != "" && st.ProxyPort > 0 {
-			u := &url.URL{
-				Scheme: strings.ToLower(strings.TrimSpace(st.ProxyMode)),
-				Host:   net.JoinHostPort(st.ProxyHost, strconv.Itoa(st.ProxyPort)),
-			}
+			u := &url.URL{Scheme: mode, Host: net.JoinHostPort(st.ProxyHost, strconv.Itoa(st.ProxyPort))}
 			if st.ProxyUser != "" {
 				u.User = url.User(st.ProxyUser)
 			}
@@ -100,10 +140,7 @@ func resolveSystemProxyURL(sp remote.SystemProxyInfo, host string) *url.URL {
 	if scheme == "" {
 		scheme = "http"
 	}
-	u := &url.URL{
-		Scheme: scheme,
-		Host:   net.JoinHostPort(sp.Host, strconv.Itoa(sp.Port)),
-	}
+	u := &url.URL{Scheme: scheme, Host: net.JoinHostPort(sp.Host, strconv.Itoa(sp.Port))}
 	if sp.User != "" || sp.Password != "" {
 		u.User = url.UserPassword(sp.User, sp.Password)
 	}
@@ -120,9 +157,7 @@ var (
 
 func invalidateUpdaterProxyCache() {
 	updaterProxyCacheMu.Lock()
-	updaterProxyCacheAt = time.Time{}
-	updaterProxyCacheDir = ""
-	updaterSettingsProxy = nil
+	updaterProxyCacheAt, updaterProxyCacheDir, updaterSettingsProxy = time.Time{}, "", nil
 	updaterSysProxyCached = remote.SystemProxyInfo{}
 	updaterProxyCacheMu.Unlock()
 }
@@ -131,8 +166,7 @@ func cachedUpdaterProxyConfig() (*url.URL, remote.SystemProxyInfo) {
 	dataDir, _ := local.DataDir()
 	updaterProxyCacheMu.Lock()
 	if !updaterProxyCacheAt.IsZero() && updaterProxyCacheDir == dataDir && time.Since(updaterProxyCacheAt) < 3*time.Second {
-		stURL := updaterSettingsProxy
-		sp := updaterSysProxyCached
+		stURL, sp := updaterSettingsProxy, updaterSysProxyCached
 		updaterProxyCacheMu.Unlock()
 		return stURL, sp
 	}
@@ -146,18 +180,12 @@ func cachedUpdaterProxyConfig() (*url.URL, remote.SystemProxyInfo) {
 	if stURL == nil {
 		sp = remote.DetectSystemProxy()
 	}
-
 	updaterProxyCacheMu.Lock()
-	updaterProxyCacheAt = time.Now()
-	updaterProxyCacheDir = dataDir
-	updaterSettingsProxy = stURL
-	updaterSysProxyCached = sp
+	updaterProxyCacheAt, updaterProxyCacheDir, updaterSettingsProxy, updaterSysProxyCached = time.Now(), dataDir, stURL, sp
 	updaterProxyCacheMu.Unlock()
 	return stURL, sp
 }
 
-// outboundHTTPProxy resolves an HTTP/SOCKS5 proxy URL for outbound app requests (auto-update).
-// It honors environment variables first, then configured Shell global proxy, then Windows system proxy.
 func outboundHTTPProxy(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
@@ -173,10 +201,7 @@ func outboundHTTPProxy(req *http.Request) (*url.URL, error) {
 	if stURL != nil {
 		return stURL, nil
 	}
-	if u := resolveSystemProxyURL(sp, host); u != nil {
-		return u, nil
-	}
-	return nil, nil
+	return resolveSystemProxyURL(sp, host), nil
 }
 
 var updaterTransport = func() *http.Transport {
@@ -187,8 +212,7 @@ var updaterTransport = func() *http.Transport {
 
 func newUpdaterHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: updaterTransport,
+		Timeout: timeout, Transport: updaterTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 6 {
 				return errors.New("更新下载重定向次数过多")
@@ -201,12 +225,23 @@ func newUpdaterHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
+func httpGet(ctx context.Context, client *http.Client, rawURL, version, accept string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Shell/"+version)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	return client.Do(req)
+}
+
 func isTrustedReleaseURL(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	// Allow loopback HTTP only for local unit tests.
 	if u.Scheme == "http" && (host == "127.0.0.1" || host == "localhost") {
 		return true
 	}
@@ -220,51 +255,34 @@ func isTrustedReleaseURL(u *url.URL) bool {
 	return strings.HasSuffix(host, ".githubusercontent.com")
 }
 
-// compareSemver compares two version strings (with or without leading "v").
-// Returns -1 if a < b, 0 if a == b, 1 if a > b.
 func compareSemver(a, b string) int {
 	parse := func(v string) ([3]int, string) {
-		v = strings.TrimSpace(v)
-		v = strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")
-		pre := ""
-		if idx := strings.IndexByte(v, '+'); idx >= 0 {
-			v = v[:idx]
-		}
-		if idx := strings.IndexByte(v, '-'); idx >= 0 {
-			pre = v[idx+1:]
-			v = v[:idx]
-		}
+		v = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(v), "v"), "V")
+		v, _, _ = strings.Cut(v, "+")
+		v, pre, _ := strings.Cut(v, "-")
 		var nums [3]int
-		parts := strings.Split(v, ".")
-		for i := 0; i < 3 && i < len(parts); i++ {
-			n, _ := strconv.Atoi(parts[i])
-			nums[i] = n
+		for i, p := range strings.Split(v, ".") {
+			if i >= 3 {
+				break
+			}
+			nums[i], _ = strconv.Atoi(p)
 		}
 		return nums, pre
 	}
 	an, ap := parse(a)
 	bn, bp := parse(b)
-	for i := 0; i < 3; i++ {
-		if an[i] < bn[i] {
-			return -1
+	for i := range 3 {
+		if c := cmp.Compare(an[i], bn[i]); c != 0 {
+			return c
 		}
-		if an[i] > bn[i] {
+	}
+	if (ap == "") != (bp == "") {
+		if ap == "" {
 			return 1
 		}
-	}
-	if ap == "" && bp != "" {
-		return 1
-	}
-	if ap != "" && bp == "" {
 		return -1
 	}
-	if ap < bp {
-		return -1
-	}
-	if ap > bp {
-		return 1
-	}
-	return 0
+	return cmp.Compare(ap, bp)
 }
 
 type githubReleaseResp struct {
@@ -286,14 +304,7 @@ func checkReleaseFromAPI(ctx context.Context, client *http.Client, apiURL, curre
 		CurrentVersion: strings.TrimPrefix(strings.TrimSpace(currentVersion), "v"),
 		ReleaseURL:     fmt.Sprintf("https://github.com/%s/%s/releases", githubRepoOwner, githubRepoName),
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return info, err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "Shell/"+info.CurrentVersion)
-
-	resp, err := client.Do(req)
+	resp, err := httpGet(ctx, client, apiURL, info.CurrentVersion, "application/vnd.github+json")
 	if err != nil {
 		return info, fmt.Errorf("检查更新失败，请检查网络或代理设置：%w", err)
 	}
@@ -309,7 +320,6 @@ func checkReleaseFromAPI(ctx context.Context, client *http.Client, apiURL, curre
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return info, fmt.Errorf("检查更新返回异常状态码 HTTP %d", resp.StatusCode)
 	}
-
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	if err != nil {
 		return info, fmt.Errorf("读取版本信息失败：%w", err)
@@ -323,20 +333,15 @@ func checkReleaseFromAPI(ctx context.Context, client *http.Client, apiURL, curre
 		info.LatestVersion = info.CurrentVersion
 		return info, nil
 	}
-	info.LatestVersion = latest
+	info.LatestVersion, info.Notes, info.PublishedAt = latest, strings.TrimSpace(rel.Body), rel.PublishedAt
 	if rel.HTMLURL != "" {
 		info.ReleaseURL = rel.HTMLURL
 	}
-	info.Notes = strings.TrimSpace(rel.Body)
-	info.PublishedAt = rel.PublishedAt
 	info.HasUpdate = !rel.Draft && !rel.Prerelease && compareSemver(info.CurrentVersion, latest) < 0
-
 	for _, a := range rel.Assets {
 		switch a.Name {
 		case releaseAssetName:
-			info.AssetName = a.Name
-			info.AssetSize = a.Size
-			info.DownloadURL = a.BrowserDownloadURL
+			info.AssetName, info.AssetSize, info.DownloadURL = a.Name, a.Size, a.BrowserDownloadURL
 		case checksumAssetName:
 			info.ChecksumsURL = a.BrowserDownloadURL
 		}
@@ -348,15 +353,15 @@ func parseSHA256Sums(body, targetFile string) (string, error) {
 	scanner := bufio.NewScanner(strings.NewReader(body))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || line[0] == '#' {
 			continue
 		}
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
-		sum := strings.ToLower(strings.TrimSpace(fields[0]))
-		name := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
+		sum := strings.ToLower(fields[0])
+		name := strings.TrimPrefix(fields[1], "*")
 		if strings.EqualFold(filepath.Base(name), targetFile) {
 			if len(sum) != 64 {
 				return "", errors.New("SHA256 校验值长度异常")
@@ -370,42 +375,27 @@ func parseSHA256Sums(body, targetFile string) (string, error) {
 	return "", fmt.Errorf("校验文件中未找到 %s 的 SHA-256 摘要", targetFile)
 }
 
-func downloadVerifiedExecutable(
-	ctx context.Context,
-	client *http.Client,
-	info UpdateInfo,
-	destPath string,
-	onProgress func(UpdateProgress),
-) error {
+func downloadVerifiedExecutable(ctx context.Context, client *http.Client, info UpdateInfo, destPath string, onProgress func(UpdateProgress)) error {
 	if info.DownloadURL == "" {
 		return errors.New("当前发布版本缺少 Windows 可执行程序附件")
 	}
 	if info.ChecksumsURL == "" {
 		return errors.New("当前发布版本缺少 SHA256SUMS.txt 校验文件，为确保安全已中止自动更新")
 	}
-	dlURL, err := url.Parse(info.DownloadURL)
-	if err != nil || !isTrustedReleaseURL(dlURL) {
+	if dlURL, err := url.Parse(info.DownloadURL); err != nil || !isTrustedReleaseURL(dlURL) {
 		return errors.New("更新包下载地址不在受信任的 GitHub 域名范围内")
 	}
-	sumURL, err := url.Parse(info.ChecksumsURL)
-	if err != nil || !isTrustedReleaseURL(sumURL) {
+	if sumURL, err := url.Parse(info.ChecksumsURL); err != nil || !isTrustedReleaseURL(sumURL) {
 		return errors.New("校验文件地址不在受信任的 GitHub 域名范围内")
 	}
-
 	emit := func(p UpdateProgress) {
 		if onProgress != nil {
 			onProgress(p)
 		}
 	}
 
-	// 1. Fetch expected SHA-256 digest first
 	emit(UpdateProgress{Phase: "downloading", Message: "正在获取校验文件…"})
-	sumReq, err := http.NewRequestWithContext(ctx, http.MethodGet, info.ChecksumsURL, nil)
-	if err != nil {
-		return err
-	}
-	sumReq.Header.Set("User-Agent", "Shell/"+info.CurrentVersion)
-	sumResp, err := client.Do(sumReq)
+	sumResp, err := httpGet(ctx, client, info.ChecksumsURL, info.CurrentVersion, "")
 	if err != nil {
 		return fmt.Errorf("下载校验文件失败：%w", err)
 	}
@@ -422,13 +412,7 @@ func downloadVerifiedExecutable(
 		return err
 	}
 
-	// 2. Stream executable to temporary file while hashing
-	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
-	if err != nil {
-		return err
-	}
-	dlReq.Header.Set("User-Agent", "Shell/"+info.CurrentVersion)
-	dlResp, err := client.Do(dlReq)
+	dlResp, err := httpGet(ctx, client, info.DownloadURL, info.CurrentVersion, "")
 	if err != nil {
 		return fmt.Errorf("下载更新包失败：%w", err)
 	}
@@ -436,7 +420,6 @@ func downloadVerifiedExecutable(
 	if dlResp.StatusCode < 200 || dlResp.StatusCode >= 300 {
 		return fmt.Errorf("下载更新包失败（HTTP %d）", dlResp.StatusCode)
 	}
-
 	total := dlResp.ContentLength
 	if total <= 0 {
 		total = info.AssetSize
@@ -458,10 +441,11 @@ func downloadVerifiedExecutable(
 	}()
 
 	hasher := sha256.New()
+	mw := io.MultiWriter(f, hasher)
 	var downloaded int64
-	buf := make([]byte, 64<<10)
 	var firstBytes [2]byte
-	lastEmit := time.Time{}
+	buf := make([]byte, 64<<10)
+	var lastEmit time.Time
 
 	for {
 		n, rErr := dlResp.Body.Read(buf)
@@ -475,24 +459,17 @@ func downloadVerifiedExecutable(
 			if downloaded > maxUpdateBytes {
 				return errors.New("更新包大小超出安全限制，已中止")
 			}
-			if _, wErr := f.Write(buf[:n]); wErr != nil {
+			if _, wErr := mw.Write(buf[:n]); wErr != nil {
 				return fmt.Errorf("写入更新文件失败：%w", wErr)
 			}
-			_, _ = hasher.Write(buf[:n])
-			if time.Since(lastEmit) >= 120*time.Millisecond || rErr == io.EOF {
+			if time.Since(lastEmit) >= 120*time.Millisecond || errors.Is(rErr, io.EOF) {
 				pct := 0
 				if total > 0 {
-					pct = int((downloaded * 100) / total)
-					if pct > 100 {
-						pct = 100
-					}
+					pct = min(100, int((downloaded*100)/total))
 				}
 				emit(UpdateProgress{
-					Phase:      "downloading",
-					Downloaded: downloaded,
-					Total:      total,
-					Percent:    pct,
-					Message:    fmt.Sprintf("正在下载 v%s…", info.LatestVersion),
+					Phase: "downloading", Downloaded: downloaded, Total: total, Percent: pct,
+					Message: fmt.Sprintf("正在下载 v%s…", info.LatestVersion),
 				})
 				lastEmit = time.Now()
 			}
@@ -511,13 +488,11 @@ func downloadVerifiedExecutable(
 		return err
 	}
 
-	// 3. Verify PE header & SHA-256
 	emit(UpdateProgress{Phase: "verifying", Downloaded: downloaded, Total: total, Percent: 100, Message: "正在校验 SHA-256 完整性…"})
 	if downloaded < 64 || firstBytes[0] != 'M' || firstBytes[1] != 'Z' {
 		return errors.New("下载的文件不是有效的 Windows 可执行程序")
 	}
-	actualSum := hex.EncodeToString(hasher.Sum(nil))
-	if !strings.EqualFold(actualSum, expectedSum) {
+	if actualSum := hex.EncodeToString(hasher.Sum(nil)); !strings.EqualFold(actualSum, expectedSum) {
 		return fmt.Errorf("SHA-256 校验不匹配（期望 %s…，实际 %s…），已中止更新", expectedSum[:12], actualSum[:12])
 	}
 	success = true
@@ -525,17 +500,12 @@ func downloadVerifiedExecutable(
 }
 
 func isRetryableMoveErr(err error) bool {
-	if err == nil {
-		return false
-	}
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
 		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
 
-func isProcessElevated() bool {
-	return windows.GetCurrentProcessToken().IsElevated()
-}
+func isProcessElevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
 
 func isDirWritable(dir string) bool {
 	f, err := os.CreateTemp(dir, ".shell-writecheck-*.tmp")
@@ -552,8 +522,7 @@ func sanitizeVersionForFilename(v string) string {
 	v = strings.TrimSpace(v)
 	var b strings.Builder
 	for i := 0; i < len(v); i++ {
-		c := v[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+		if c := v[i]; (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
 			b.WriteByte(c)
 		}
 	}
@@ -575,7 +544,7 @@ func updateStagingDirPath() string {
 
 func ensureUpdateStagingDir() (string, error) {
 	if dir, err := local.UpdatesDir(); err == nil && dir != "" {
-		if mkErr := os.MkdirAll(dir, 0700); mkErr == nil && isDirWritable(dir) {
+		if os.MkdirAll(dir, 0700) == nil && isDirWritable(dir) {
 			return dir, nil
 		}
 	}
@@ -590,19 +559,18 @@ func sameFilePath(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	ca := filepath.Clean(a)
-	cb := filepath.Clean(b)
-	if ra, err := filepath.EvalSymlinks(ca); err == nil && ra != "" {
-		ca = filepath.Clean(ra)
+	clean := func(p string) string {
+		c := filepath.Clean(p)
+		if r, err := filepath.EvalSymlinks(c); err == nil && r != "" {
+			return filepath.Clean(r)
+		}
+		return c
 	}
-	if rb, err := filepath.EvalSymlinks(cb); err == nil && rb != "" {
-		cb = filepath.Clean(rb)
-	}
-	return strings.EqualFold(ca, cb)
+	return strings.EqualFold(clean(a), clean(b))
 }
 
-func validatePEFile(path string) error {
-	f, err := os.Open(path)
+func validatePEFile(p string) error {
+	f, err := os.Open(p)
 	if err != nil {
 		return err
 	}
@@ -627,7 +595,6 @@ func copyFileStrict(src, dst string) error {
 		return err
 	}
 	defer in.Close()
-
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
 	if err != nil {
 		return err
@@ -639,7 +606,6 @@ func copyFileStrict(src, dst string) error {
 			_ = os.Remove(dst)
 		}
 	}()
-
 	if _, err := io.Copy(out, in); err != nil {
 		return err
 	}
@@ -653,7 +619,7 @@ func copyFileStrict(src, dst string) error {
 	return nil
 }
 
-func setFileHidden(path string, hidden bool) {
+func updateFileAttr(path string, bit uint32, set bool) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return
@@ -662,60 +628,38 @@ func setFileHidden(path string, hidden bool) {
 	if err != nil {
 		return
 	}
-	if hidden {
-		attrs |= windows.FILE_ATTRIBUTE_HIDDEN
+	next := attrs
+	if set {
+		next |= bit
 	} else {
-		attrs &^= windows.FILE_ATTRIBUTE_HIDDEN
-		if attrs == 0 {
-			attrs = windows.FILE_ATTRIBUTE_NORMAL
+		next &^= bit
+		if next == 0 {
+			next = windows.FILE_ATTRIBUTE_NORMAL
 		}
 	}
-	_ = windows.SetFileAttributes(p, attrs)
+	if next != attrs {
+		_ = windows.SetFileAttributes(p, next)
+	}
 }
 
-func clearReadOnlyAttr(path string) {
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return
-	}
-	attrs, err := windows.GetFileAttributes(p)
-	if err != nil || attrs&windows.FILE_ATTRIBUTE_READONLY == 0 {
-		return
-	}
-	attrs &^= windows.FILE_ATTRIBUTE_READONLY
-	if attrs == 0 {
-		attrs = windows.FILE_ATTRIBUTE_NORMAL
-	}
-	_ = windows.SetFileAttributes(p, attrs)
-}
+func setFileHidden(path string, hidden bool) { updateFileAttr(path, windows.FILE_ATTRIBUTE_HIDDEN, hidden) }
+func clearReadOnlyAttr(path string)          { updateFileAttr(path, windows.FILE_ATTRIBUTE_READONLY, false) }
 
 func scheduleDeleteOnReboot(path string) {
-	p, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return
+	if p, err := windows.UTF16PtrFromString(path); err == nil {
+		_ = windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
 	}
-	_ = windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
 }
 
-// delayDeleteOnReboot schedules best-effort deletion of a still-locked file on next reboot.
-// Overridable in tests so unit tests never write to HKLM PendingFileRenameOperations.
 var delayDeleteOnReboot = scheduleDeleteOnReboot
 
-func moveFileExOnce(from, to string) error {
-	return winfs.MoveFileAtomic(from, to, true, 1, 0)
-}
+func moveFileExOnce(from, to string) error { return winfs.MoveFileAtomic(from, to, true, 1, 0) }
 
 func moveFileWithRetry(from, to string, attempts int, baseDelay, maxDelay time.Duration) error {
-	if attempts < 1 {
-		attempts = 1
-	}
+	attempts = max(1, attempts)
 	var lastErr error
-	for i := 0; i < attempts; i++ {
-		lastErr = moveFileExOnce(from, to)
-		if lastErr == nil {
-			return nil
-		}
-		if !isRetryableMoveErr(lastErr) || i == attempts-1 {
+	for i := range attempts {
+		if lastErr = moveFileExOnce(from, to); lastErr == nil || !isRetryableMoveErr(lastErr) || i == attempts-1 {
 			return lastErr
 		}
 		delay := baseDelay * time.Duration(i+1)
@@ -729,11 +673,8 @@ func moveFileWithRetry(from, to string, attempts int, baseDelay, maxDelay time.D
 
 func uniqueOldBackupPath(exePath string) string {
 	candidate := fmt.Sprintf("%s.old.%d", exePath, os.Getpid())
-	if _, err := os.Stat(candidate); err == nil {
-		// If a same-PID backup already exists and cannot be removed, disambiguate with a timestamp.
-		if os.Remove(candidate) != nil {
-			return fmt.Sprintf("%s.old.%d.%d", exePath, os.Getpid(), time.Now().UnixNano())
-		}
+	if _, err := os.Stat(candidate); err == nil && os.Remove(candidate) != nil {
+		return fmt.Sprintf("%s.old.%d.%d", exePath, os.Getpid(), time.Now().UnixNano())
 	}
 	return candidate
 }
@@ -751,52 +692,27 @@ func shellExecuteElevated(exePath string, args []string) error {
 	go func() {
 		goruntime.LockOSThread()
 		defer goruntime.UnlockOSThread()
-
-		hr, _, _ := procCoInitEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE)
-		if hr == 0 || hr == 1 { // S_OK or S_FALSE
+		if hr, _, _ := procCoInitEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE); hr == 0 || hr == 1 {
 			defer procCoUninit.Call()
 		}
-
-		verbPtr, err := windows.UTF16PtrFromString("runas")
-		if err != nil {
-			errCh <- err
-			return
+		ptrs := make([]*uint16, 4)
+		for i, s := range []string{"runas", exePath, joinWindowsArgs(args), filepath.Dir(exePath)} {
+			p, err := windows.UTF16PtrFromString(s)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			ptrs[i] = p
 		}
-		filePtr, err := windows.UTF16PtrFromString(exePath)
-		if err != nil {
-			errCh <- err
-			return
-		}
-		argsPtr, err := windows.UTF16PtrFromString(joinWindowsArgs(args))
-		if err != nil {
-			errCh <- err
-			return
-		}
-		dirPtr, err := windows.UTF16PtrFromString(filepath.Dir(exePath))
-		if err != nil {
-			errCh <- err
-			return
-		}
-
-		r1, _, e1 := procShellExecuteW.Call(
-			0,
-			uintptr(unsafe.Pointer(verbPtr)),
-			uintptr(unsafe.Pointer(filePtr)),
-			uintptr(unsafe.Pointer(argsPtr)),
-			uintptr(unsafe.Pointer(dirPtr)),
-			uintptr(windows.SW_HIDE),
-		)
+		r1, _, e1 := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(ptrs[0])), uintptr(unsafe.Pointer(ptrs[1])), uintptr(unsafe.Pointer(ptrs[2])), uintptr(unsafe.Pointer(ptrs[3])), uintptr(windows.SW_HIDE))
 		if r1 <= 32 {
-			if r1 == seErrAccessDenied || r1 == uintptr(windows.ERROR_CANCELLED) ||
-				errors.Is(e1, windows.ERROR_CANCELLED) || errors.Is(e1, windows.ERROR_ACCESS_DENIED) {
+			if r1 == seErrAccessDenied || r1 == uintptr(windows.ERROR_CANCELLED) || errors.Is(e1, windows.ERROR_CANCELLED) || errors.Is(e1, windows.ERROR_ACCESS_DENIED) {
 				errCh <- errors.New("已取消管理员授权，未能替换受保护目录中的程序文件")
-				return
-			}
-			if errno, ok := e1.(syscall.Errno); ok && errno != 0 {
+			} else if errno, ok := e1.(syscall.Errno); ok && errno != 0 {
 				errCh <- fmt.Errorf("无法以管理员权限启动更新程序：%w", errno)
-				return
+			} else {
+				errCh <- fmt.Errorf("无法以管理员权限启动更新程序（错误码 %d）", r1)
 			}
-			errCh <- fmt.Errorf("无法以管理员权限启动更新程序（错误码 %d）", r1)
 			return
 		}
 		errCh <- nil
@@ -807,37 +723,22 @@ func shellExecuteElevated(exePath string, args []string) error {
 func launchDetachedUpdater(stagedPath string, args []string) error {
 	cmd := exec.Command(stagedPath, args...)
 	cmd.Dir = filepath.Dir(stagedPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW,
-	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW}
 	return cmd.Start()
 }
 
 func relaunchExecutable(targetExe string, elevated bool) error {
 	if elevated {
-		// Launch through explorer.exe so the restarted Shell runs at standard desktop
-		// integrity rather than remaining elevated as Administrator.
-		explorer := "explorer.exe"
-		if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
-			candidate := filepath.Join(sysRoot, "explorer.exe")
-			if _, err := os.Stat(candidate); err == nil {
-				explorer = candidate
-			}
-		}
-		cmd := exec.Command(explorer, targetExe)
+		cmd := exec.Command(explorerExePath(), targetExe)
 		cmd.Dir = filepath.Dir(targetExe)
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
-		}
-		if err := cmd.Start(); err == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+		if cmd.Start() == nil {
 			return nil
 		}
 	}
 	cmd := exec.Command(targetExe, "--updated-cleanup")
 	cmd.Dir = filepath.Dir(targetExe)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
-	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
 	return cmd.Start()
 }
 
@@ -847,45 +748,33 @@ func waitForProcessExit(pid int, timeout time.Duration) {
 	}
 	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
 	if err != nil {
-		// If the process already exited before we started, OpenProcess fails with
-		// ERROR_INVALID_PARAMETER. If access is denied, pause briefly and let the
-		// replacement retry loop handle any transient file locks.
 		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 			time.Sleep(500 * time.Millisecond)
 		}
 		return
 	}
 	defer windows.CloseHandle(h)
-
-	ms := uint32(timeout / time.Millisecond)
-	if ms == 0 {
-		ms = 1
-	}
-	ev, _ := windows.WaitForSingleObject(h, ms)
-	if ev == windows.WAIT_OBJECT_0 {
-		// Give the OS kernel a brief moment to release the mapped image handle.
+	ms := max(uint32(1), uint32(timeout/time.Millisecond))
+	if ev, _ := windows.WaitForSingleObject(h, ms); ev == windows.WAIT_OBJECT_0 {
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
 func applyStagedUpdate(parentPID int, stagedExe, targetExe string, relaunch bool) error {
-	targetExe = strings.TrimSpace(targetExe)
-	stagedExe = strings.TrimSpace(stagedExe)
+	targetExe, stagedExe = strings.TrimSpace(targetExe), strings.TrimSpace(stagedExe)
 	if targetExe == "" {
 		return errors.New("未指定目标程序路径")
 	}
 	if stagedExe == "" {
 		return errors.New("未指定暂存更新文件路径")
 	}
-	targetExe = filepath.Clean(targetExe)
-	stagedExe = filepath.Clean(stagedExe)
+	targetExe, stagedExe = filepath.Clean(targetExe), filepath.Clean(stagedExe)
 	if resolved, err := filepath.EvalSymlinks(targetExe); err == nil && resolved != "" {
 		targetExe = resolved
 	}
 	if err := validatePEFile(stagedExe); err != nil {
 		return err
 	}
-
 	waitForProcessExit(parentPID, 20*time.Second)
 
 	if !sameFilePath(stagedExe, targetExe) {
@@ -897,7 +786,6 @@ func applyStagedUpdate(parentPID int, stagedExe, targetExe string, relaunch bool
 		if err := copyFileStrict(stagedExe, sameDirTemp); err != nil {
 			return fmt.Errorf("复制更新文件至目标目录失败：%w", err)
 		}
-		// Keep temporary staging file hidden while swapping so Explorer stays clean.
 		setFileHidden(sameDirTemp, true)
 		replaced := false
 		defer func() {
@@ -905,16 +793,13 @@ func applyStagedUpdate(parentPID int, stagedExe, targetExe string, relaunch bool
 				_ = os.Remove(sameDirTemp)
 			}
 		}()
-
 		clearReadOnlyAttr(targetExe)
 
-		// Phase 1: Direct atomic replacement (ZERO .old file created in normal updates!).
-		// Retry with short backoff for transient OS teardown or AV scanning locks.
 		var lastErr error
-		const directAttempts = 8
-		for attempt := 0; attempt < directAttempts; attempt++ {
-			lastErr = moveFileExOnce(sameDirTemp, targetExe)
-			if lastErr == nil {
+		// Phase 1: direct atomic replacement; Phase 2 (attempt >= 8): rename locked target aside.
+		const directAttempts, totalAttempts = 8, 25
+		for attempt := range totalAttempts {
+			if lastErr = moveFileExOnce(sameDirTemp, targetExe); lastErr == nil {
 				setFileHidden(targetExe, false)
 				replaced = true
 				break
@@ -922,32 +807,7 @@ func applyStagedUpdate(parentPID int, stagedExe, targetExe string, relaunch bool
 			if !isRetryableMoveErr(lastErr) {
 				break
 			}
-			if attempt < directAttempts-1 {
-				delay := time.Duration(100+50*attempt) * time.Millisecond
-				if delay > 250*time.Millisecond {
-					delay = 250 * time.Millisecond
-				}
-				time.Sleep(delay)
-			}
-		}
-
-		// Phase 2: Rare fallback only when another process (e.g. Shell.exe --mcp) still holds
-		// targetExe open after direct retries. Rename target aside into a hidden file, place the
-		// new executable, immediately clear HIDDEN on target, and delete (or delay-delete) the aside file.
-		if !replaced && isRetryableMoveErr(lastErr) {
-			const fallbackAttempts = 17
-			for attempt := 0; attempt < fallbackAttempts; attempt++ {
-				if err := moveFileExOnce(sameDirTemp, targetExe); err == nil {
-					setFileHidden(targetExe, false)
-					replaced = true
-					break
-				} else if !isRetryableMoveErr(err) {
-					lastErr = err
-					break
-				} else {
-					lastErr = err
-				}
-
+			if attempt >= directAttempts {
 				asidePath := uniqueOldBackupPath(targetExe)
 				if moveFileExOnce(targetExe, asidePath) == nil {
 					setFileHidden(asidePath, true)
@@ -964,17 +824,18 @@ func applyStagedUpdate(parentPID int, stagedExe, targetExe string, relaunch bool
 					_ = moveFileWithRetry(asidePath, targetExe, 6, 100*time.Millisecond, 300*time.Millisecond)
 					setFileHidden(targetExe, false)
 				}
-				if attempt < fallbackAttempts-1 {
-					time.Sleep(250 * time.Millisecond)
+			}
+			if attempt < totalAttempts-1 {
+				delay := 250 * time.Millisecond
+				if attempt < directAttempts {
+					delay = min(250*time.Millisecond, time.Duration(100+50*attempt)*time.Millisecond)
 				}
+				time.Sleep(delay)
 			}
 		}
 		if !replaced {
 			return fmt.Errorf("替换目标程序失败：%w", lastErr)
 		}
-
-		// Clean up any pre-existing legacy *.old* / *.new* files in the install directory
-		// right away (including while elevated for protected directories like Program Files).
 		_ = cleanupStaleUpdateFiles(targetDir, filepath.Base(targetExe))
 	}
 
@@ -987,25 +848,25 @@ func applyStagedUpdate(parentPID int, stagedExe, targetExe string, relaunch bool
 }
 
 func runApplyUpdateCLI(args []string) int {
-	fs := flag.NewFlagSet("apply-update", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	applyFlag := fs.Bool("apply-update", false, "")
-	pid := fs.Int("pid", 0, "")
-	target := fs.String("target", "", "")
-	relaunch := fs.Bool("relaunch", false, "")
-
-	if err := fs.Parse(args); err != nil || !*applyFlag || strings.TrimSpace(*target) == "" {
+	flags, err := parseCLIFlags(args,
+		map[string]bool{"apply-update": true, "relaunch": true},
+		map[string]bool{"pid": true, "target": true},
+	)
+	if err != nil || flags["apply-update"] != "true" || strings.TrimSpace(flags["target"]) == "" {
 		return 2
 	}
-	selfExe, err := os.Executable()
+	pid := 0
+	if rawPID := flags["pid"]; rawPID != "" {
+		if pid, err = strconv.Atoi(rawPID); err != nil {
+			return 2
+		}
+	}
+	selfExe, err := resolveCurrentExecutable()
 	if err != nil || selfExe == "" {
 		fmt.Fprintln(os.Stderr, "无法定位当前更新程序路径")
 		return 1
 	}
-	if resolved, err := filepath.EvalSymlinks(selfExe); err == nil && resolved != "" {
-		selfExe = resolved
-	}
-	if err := applyStagedUpdate(*pid, selfExe, *target, *relaunch); err != nil {
+	if err := applyStagedUpdate(pid, selfExe, flags["target"], flags["relaunch"] == "true"); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -1013,26 +874,15 @@ func runApplyUpdateCLI(args []string) int {
 }
 
 func isStaleExeSibling(name, exeBase string) bool {
-	lowerName := strings.ToLower(name)
-	lowerBase := strings.ToLower(exeBase)
+	lowerName, lowerBase := strings.ToLower(name), strings.ToLower(exeBase)
 	if lowerName == "" || lowerBase == "" || lowerName == lowerBase {
 		return false
 	}
-	if lowerName == lowerBase+".old" || strings.HasPrefix(lowerName, lowerBase+".old.") {
-		return true
-	}
-	if lowerName == lowerBase+".new" || strings.HasPrefix(lowerName, lowerBase+".new.") {
-		return true
-	}
-	if strings.HasPrefix(lowerName, ".shell-writecheck-") && strings.HasSuffix(lowerName, ".tmp") {
-		return true
-	}
-	return false
+	return lowerName == lowerBase+".old" || strings.HasPrefix(lowerName, lowerBase+".old.") ||
+		lowerName == lowerBase+".new" || strings.HasPrefix(lowerName, lowerBase+".new.") ||
+		(strings.HasPrefix(lowerName, ".shell-writecheck-") && strings.HasSuffix(lowerName, ".tmp"))
 }
 
-// cleanupStaleUpdateFiles removes leftover .old*, .new*, and write-check probe files
-// next to exeBase inside dir without touching exeBase itself.
-// It returns true if no matching stale files remain.
 func cleanupStaleUpdateFiles(dir, exeBase string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1040,10 +890,7 @@ func cleanupStaleUpdateFiles(dir, exeBase string) bool {
 	}
 	allRemoved := true
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		if !isStaleExeSibling(entry.Name(), exeBase) {
+		if entry.IsDir() || !isStaleExeSibling(entry.Name(), exeBase) {
 			continue
 		}
 		fullPath := filepath.Join(dir, entry.Name())
@@ -1062,8 +909,6 @@ func isStagedUpdateFilename(name string) bool {
 	return strings.HasPrefix(lower, "shell-update-") && strings.HasSuffix(lower, ".exe")
 }
 
-// cleanupUpdateStagingDir removes stale staged update executables older than minAge
-// (never removing currentExe). It returns true if no staged update files remain.
 func cleanupUpdateStagingDir(stageDir, currentExe string, minAge time.Duration) bool {
 	if stageDir == "" {
 		return true
@@ -1096,31 +941,16 @@ func cleanupUpdateStagingDir(stageDir, currentExe string, minAge time.Duration) 
 	return !remaining
 }
 
-// cleanupPreviousExecutable removes any leftover .old*/.new.* files next to the running binary
-// as well as stale staged update binaries in %LOCALAPPDATA%\Shell\runtime\updates.
-// It retries for up to 60s so files briefly held by exiting background processes (e.g. --mcp)
-// are cleaned up automatically without user intervention.
 func cleanupPreviousExecutable() {
-	exePath, err := os.Executable()
+	exePath, err := resolveCurrentExecutable()
 	if err != nil || exePath == "" {
 		return
 	}
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
-		exePath = resolved
-	}
-	dir := filepath.Dir(exePath)
-	base := filepath.Base(exePath)
-	stageDir := updateStagingDirPath()
-
+	dir, base, stageDir := filepath.Dir(exePath), filepath.Base(exePath), updateStagingDirPath()
 	go func() {
 		deadline := time.Now().Add(60 * time.Second)
 		for attempt := 0; ; attempt++ {
-			exeClean := cleanupStaleUpdateFiles(dir, base)
-			stageClean := cleanupUpdateStagingDir(stageDir, exePath, 3*time.Second)
-			if exeClean && stageClean {
-				return
-			}
-			if time.Now().After(deadline) {
+			if cleanupStaleUpdateFiles(dir, base) && cleanupUpdateStagingDir(stageDir, exePath, 3*time.Second) || time.Now().After(deadline) {
 				return
 			}
 			if attempt < 12 {
@@ -1132,7 +962,6 @@ func cleanupPreviousExecutable() {
 	}()
 }
 
-// CheckForUpdate queries GitHub Releases for a newer version of Shell.
 func (a *App) CheckForUpdate() (UpdateInfo, error) {
 	ctx, cancel := context.WithTimeout(a.baseContext(), 15*time.Second)
 	defer cancel()
@@ -1140,9 +969,6 @@ func (a *App) CheckForUpdate() (UpdateInfo, error) {
 	return checkReleaseFromAPI(ctx, newUpdaterHTTPClient(15*time.Second), apiURL, appVersion)
 }
 
-// DownloadAndApplyUpdate downloads the latest Shell-Windows-x64.exe into a user-writable
-// staging directory, verifies PE header & SHA-256, and hands off replacement to the staged
-// binary (--apply-update) before quitting so the install directory never accumulates .old files.
 func (a *App) DownloadAndApplyUpdate() error {
 	a.updateMu.Lock()
 	if a.updating {
@@ -1162,55 +988,38 @@ func (a *App) DownloadAndApplyUpdate() error {
 			runtime.EventsEmit(a.ctx, "update:progress", p)
 		}
 	}
+	fail := func(err error) error {
+		emit(UpdateProgress{Phase: "error", Message: err.Error()})
+		return err
+	}
 
-	exePath, err := os.Executable()
+	exePath, err := resolveCurrentExecutable()
 	if err != nil || exePath == "" {
 		return errors.New("无法定位当前程序路径")
 	}
-	if resolved, err := filepath.EvalSymlinks(exePath); err == nil && resolved != "" {
-		exePath = resolved
-	}
-
 	emit(UpdateProgress{Phase: "checking", Message: "正在获取最新版本信息…"})
 	info, err := a.CheckForUpdate()
 	if err != nil {
-		emit(UpdateProgress{Phase: "error", Message: err.Error()})
-		return err
+		return fail(err)
 	}
 	if !info.HasUpdate {
 		return errors.New("当前已是最新版本，无需更新")
 	}
-
-	// 1. Always stage & verify in user-writable %LOCALAPPDATA%\Shell\runtime\updates\ first.
 	stageDir, err := ensureUpdateStagingDir()
 	if err != nil {
-		emit(UpdateProgress{Phase: "error", Message: err.Error()})
-		return err
+		return fail(err)
 	}
-	stagedPath := filepath.Join(
-		stageDir,
-		fmt.Sprintf("Shell-update-%s-%d.exe", sanitizeVersionForFilename(info.LatestVersion), os.Getpid()),
-	)
+	stagedPath := filepath.Join(stageDir, fmt.Sprintf("Shell-update-%s-%d.exe", sanitizeVersionForFilename(info.LatestVersion), os.Getpid()))
 
 	ctx, cancel := context.WithTimeout(a.baseContext(), 5*time.Minute)
 	defer cancel()
-
 	if err := downloadVerifiedExecutable(ctx, newUpdaterHTTPClient(5*time.Minute), info, stagedPath, emit); err != nil {
-		emit(UpdateProgress{Phase: "error", Message: err.Error()})
-		return err
+		return fail(err)
 	}
 
-	// 2. Always hand off to the verified staged binary via --apply-update so this process exits
-	// cleanly first and targetExe is replaced directly in place without leaving any .old file.
-	applyArgs := []string{
-		"--apply-update",
-		"--pid", strconv.Itoa(os.Getpid()),
-		"--target", exePath,
-		"--relaunch",
-	}
-	dirWritable := isDirWritable(filepath.Dir(exePath))
+	applyArgs := []string{"--apply-update", "--pid", strconv.Itoa(os.Getpid()), "--target", exePath, "--relaunch"}
 	var launchErr error
-	if !dirWritable && !isProcessElevated() {
+	if !isDirWritable(filepath.Dir(exePath)) && !isProcessElevated() {
 		emit(UpdateProgress{Phase: "applying", Percent: 100, Message: "正在请求管理员权限以替换程序文件…"})
 		launchErr = shellExecuteElevated(stagedPath, applyArgs)
 	} else {
@@ -1219,14 +1028,10 @@ func (a *App) DownloadAndApplyUpdate() error {
 	}
 	if launchErr != nil {
 		_ = os.Remove(stagedPath)
-		emit(UpdateProgress{Phase: "error", Message: launchErr.Error()})
-		return launchErr
+		return fail(launchErr)
 	}
 
 	emit(UpdateProgress{Phase: "restarting", Percent: 100, Message: fmt.Sprintf("已更新至 v%s，正在重启…", info.LatestVersion)})
-	go func() {
-		time.Sleep(120 * time.Millisecond)
-		a.quitApp()
-	}()
+	go func() { time.Sleep(120 * time.Millisecond); a.quitApp() }()
 	return nil
 }

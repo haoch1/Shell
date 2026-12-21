@@ -23,16 +23,13 @@ import (
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-// termWSServer provides a loopback-only RFC 6455 binary WebSocket stream for low-latency
-// full-duplex terminal I/O, bypassing Wails JSON/Base64 ExecuteScript IPC overhead.
 type termWSServer struct {
 	app    *App
 	token  string
 	server *http.Server
 	port   int
-
-	mu    sync.RWMutex
-	conns map[string]*termWSConn
+	mu     sync.RWMutex
+	conns  map[string]*termWSConn
 }
 
 type termWSConn struct {
@@ -55,18 +52,11 @@ func startTermWSServer(app *App) (*termWSServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &termWSServer{
-		app:   app,
-		token: hex.EncodeToString(rawTok[:]),
-		port:  ln.Addr().(*net.TCPAddr).Port,
-		conns: make(map[string]*termWSConn),
-	}
+	s := &termWSServer{app: app, token: hex.EncodeToString(rawTok[:]), port: ln.Addr().(*net.TCPAddr).Port, conns: make(map[string]*termWSConn)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws/term", s.handleUpgrade)
 	s.server = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
-		_ = s.server.Serve(ln)
-	}()
+	go func() { _ = s.server.Serve(ln) }()
 	return s, nil
 }
 
@@ -90,19 +80,24 @@ func (s *termWSServer) URLForSession(sessionID string) string {
 	return "ws://127.0.0.1:" + strconv.Itoa(s.port) + "/ws/term?id=" + url.QueryEscape(sessionID) + "&token=" + s.token
 }
 
-// SendOutput transfers ownership of a terminal output buffer to the attached WebSocket.
-// When it returns false, the caller still owns the buffer and can use Wails EventsEmit.
-func (s *termWSServer) SendOutput(sessionID string, data []byte) bool {
-	if s == nil || len(data) == 0 {
-		return false
+func (s *termWSServer) lookup(sessionID string) *termWSConn {
+	if s == nil {
+		return nil
 	}
 	s.mu.RLock()
 	c := s.conns[sessionID]
 	s.mu.RUnlock()
-	if c == nil {
+	return c
+}
+
+func (s *termWSServer) SendOutput(sessionID string, data []byte) bool {
+	if len(data) == 0 {
 		return false
 	}
-	return c.Enqueue(data)
+	if c := s.lookup(sessionID); c != nil {
+		return c.Enqueue(data)
+	}
+	return false
 }
 
 func (s *termWSServer) CloseSession(sessionID string) {
@@ -118,14 +113,8 @@ func (s *termWSServer) CloseSession(sessionID string) {
 	}
 }
 
-// FinishSession flushes the final output of a naturally exited terminal before closing its socket.
 func (s *termWSServer) FinishSession(sessionID string) {
-	if s == nil {
-		return
-	}
-	s.mu.RLock()
-	c := s.conns[sessionID]
-	s.mu.RUnlock()
+	c := s.lookup(sessionID)
 	if c == nil {
 		return
 	}
@@ -164,8 +153,7 @@ func (s *termWSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	tok := q.Get("token")
-	if subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(q.Get("token")), []byte(s.token)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -179,7 +167,6 @@ func (s *termWSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upgrade required", http.StatusUpgradeRequired)
 		return
 	}
-
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
@@ -195,28 +182,17 @@ func (s *termWSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	_ = raw.SetDeadline(time.Time{})
 
 	sum := sha1.Sum([]byte(wsKey + wsGUID))
-	accept := base64.StdEncoding.EncodeToString(sum[:])
-	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
-		"Upgrade: websocket\r\n" +
-		"Connection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
-	if _, err := rw.WriteString(resp); err != nil {
-		raw.Close()
-		return
-	}
-	if err := rw.Flush(); err != nil {
+	resp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+		base64.StdEncoding.EncodeToString(sum[:]) + "\r\n\r\n"
+	if _, err := rw.WriteString(resp); err != nil || rw.Flush() != nil {
 		raw.Close()
 		return
 	}
 
 	c := &termWSConn{
-		sessionID: sessionID,
-		raw:       raw,
-		bw:        bufio.NewWriterSize(raw, 64<<10),
-		outCh:     make(chan []byte, 512),
-		done:      make(chan struct{}),
+		sessionID: sessionID, raw: raw, bw: bufio.NewWriterSize(raw, 64<<10),
+		outCh: make(chan []byte, 512), done: make(chan struct{}),
 	}
-
 	s.mu.Lock()
 	if old := s.conns[sessionID]; old != nil {
 		old.Close()
@@ -250,13 +226,9 @@ func (c *termWSConn) Enqueue(data []byte) bool {
 }
 
 func (c *termWSConn) Close() {
-	c.closeOnce.Do(func() {
-		close(c.done)
-		_ = c.raw.Close()
-	})
+	c.closeOnce.Do(func() { close(c.done); _ = c.raw.Close() })
 }
 
-// writeLoop coalesces already queued output and flushes immediately.
 func (c *termWSConn) writeLoop() {
 	const maxBatch = 64 << 10
 	var batch []byte
@@ -272,10 +244,8 @@ func (c *termWSConn) writeLoop() {
 			_ = c.writeFrame(0x8, nil)
 			return
 		}
-		payload := first
-		batched := false
+		payload, batched, finished := first, false, false
 		batch = batch[:0]
-		finished := false
 	drain:
 		for len(payload) < maxBatch {
 			select {
@@ -315,27 +285,22 @@ func (c *termWSConn) writeLoop() {
 func (c *termWSConn) writeFrame(opcode byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-
 	if now := time.Now(); now.Sub(c.lastDeadline) >= 2*time.Second {
 		_ = c.raw.SetWriteDeadline(now.Add(10 * time.Second))
 		c.lastDeadline = now
 	}
 	var hdr [10]byte
 	hdr[0] = 0x80 | (opcode & 0x0F)
-	n := len(payload)
-	var hdrLen int
+	n, hdrLen := len(payload), 2
 	switch {
 	case n < 126:
 		hdr[1] = byte(n)
-		hdrLen = 2
 	case n <= 65535:
-		hdr[1] = 126
+		hdr[1], hdrLen = 126, 4
 		binary.BigEndian.PutUint16(hdr[2:4], uint16(n))
-		hdrLen = 4
 	default:
-		hdr[1] = 127
+		hdr[1], hdrLen = 127, 10
 		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
-		hdrLen = 10
 	}
 	if _, err := c.bw.Write(hdr[:hdrLen]); err != nil {
 		return err
@@ -349,22 +314,25 @@ func (c *termWSConn) writeFrame(opcode byte, payload []byte) error {
 }
 
 func (c *termWSConn) readLoop(br *bufio.Reader, srv *termWSServer) {
-	var msgBuf []byte
-	var frameBuf []byte
+	var msgBuf, frameBuf []byte
+	flushMsg := func() {
+		if len(msgBuf) > 0 {
+			_ = srv.app.writeTerminalInput(c.sessionID, msgBuf)
+			msgBuf = msgBuf[:0]
+		}
+	}
 	for {
 		fin, opcode, payload, err := readWSFrameInto(br, 2<<20, &frameBuf)
 		if err != nil {
 			return
 		}
 		switch opcode {
-		case 0x8: // Close
+		case 0x8:
 			_ = c.writeFrame(0x8, nil)
 			return
-		case 0x9: // Ping -> Pong
+		case 0x9:
 			_ = c.writeFrame(0xA, payload)
-		case 0xA: // Pong
-			continue
-		case 0x1, 0x2: // Text / Binary frame
+		case 0x1, 0x2:
 			if fin && len(msgBuf) == 0 {
 				if len(payload) > 0 {
 					_ = srv.app.writeTerminalInput(c.sessionID, payload)
@@ -372,21 +340,15 @@ func (c *termWSConn) readLoop(br *bufio.Reader, srv *termWSServer) {
 			} else {
 				msgBuf = append(msgBuf[:0], payload...)
 				if fin {
-					if len(msgBuf) > 0 {
-						_ = srv.app.writeTerminalInput(c.sessionID, msgBuf)
-					}
-					msgBuf = msgBuf[:0]
+					flushMsg()
 				}
 			}
-		case 0x0: // Continuation
+		case 0x0:
 			if len(msgBuf)+len(payload) <= 2<<20 {
 				msgBuf = append(msgBuf, payload...)
 			}
 			if fin {
-				if len(msgBuf) > 0 {
-					_ = srv.app.writeTerminalInput(c.sessionID, msgBuf)
-				}
-				msgBuf = msgBuf[:0]
+				flushMsg()
 			}
 		}
 		if cap(frameBuf) > 64<<10 {
@@ -395,7 +357,7 @@ func (c *termWSConn) readLoop(br *bufio.Reader, srv *termWSServer) {
 	}
 }
 
-func readWSFrame(r io.Reader, maxLen int) (fin bool, opcode byte, payload []byte, err error) {
+func readWSFrame(r io.Reader, maxLen int) (bool, byte, []byte, error) {
 	return readWSFrameInto(r, maxLen, nil)
 }
 
@@ -404,10 +366,7 @@ func readWSFrameInto(r io.Reader, maxLen int, scratch *[]byte) (fin bool, opcode
 	if _, err = io.ReadFull(r, h[:]); err != nil {
 		return false, 0, nil, err
 	}
-	fin = (h[0] & 0x80) != 0
-	opcode = h[0] & 0x0F
-	masked := (h[1] & 0x80) != 0
-	length := uint64(h[1] & 0x7F)
+	fin, opcode, masked, length := (h[0]&0x80) != 0, h[0]&0x0F, (h[1]&0x80) != 0, uint64(h[1]&0x7F)
 	switch length {
 	case 126:
 		var ext [2]byte

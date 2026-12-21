@@ -142,33 +142,34 @@ func normalizeTunnel(r TunnelRule) (TunnelRule, error) {
 	return r, nil
 }
 
+func isCustomProxy(kind string) bool { return kind == "socks5" || kind == "http" }
+
+func findProfileIndex(list []Profile, id string) int {
+	for i := range list {
+		if list[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
 func normalize(p Profile) (Profile, error) {
 	host, err := cleanHost(p.Host)
 	if err != nil {
 		return p, err
 	}
 	p.Host = host
-	p.Name = strings.TrimSpace(p.Name)
-	p.Group = strings.TrimSpace(p.Group)
-	p.Icon = strings.ToLower(strings.TrimSpace(p.Icon))
-	p.User = strings.TrimSpace(p.User)
-	p.KeyPath = strings.TrimSpace(p.KeyPath)
-	p.JumpHostID = strings.TrimSpace(p.JumpHostID)
+	p.Name, p.Group = strings.TrimSpace(p.Name), strings.TrimSpace(p.Group)
+	p.Icon, p.Color = strings.ToLower(strings.TrimSpace(p.Icon)), strings.ToLower(strings.TrimSpace(p.Color))
+	p.User, p.KeyPath, p.JumpHostID = strings.TrimSpace(p.User), strings.TrimSpace(p.KeyPath), strings.TrimSpace(p.JumpHostID)
 	p.ProxyType = strings.ToLower(strings.TrimSpace(p.ProxyType))
-	p.ProxyHost = strings.TrimSpace(p.ProxyHost)
-	p.ProxyUser = strings.TrimSpace(p.ProxyUser)
+	p.ProxyHost, p.ProxyUser = strings.TrimSpace(p.ProxyHost), strings.TrimSpace(p.ProxyUser)
+	p.Notes, p.StartupCommand = strings.TrimSpace(p.Notes), strings.TrimSpace(p.StartupCommand)
 	switch p.ProxyType {
 	case "", "none":
-		p.ProxyType = ""
-		p.ProxyHost = ""
-		p.ProxyPort = 0
-		p.ProxyUser = ""
-		p.HasProxyPassword = false
+		p.ProxyType, p.ProxyHost, p.ProxyPort, p.ProxyUser, p.HasProxyPassword = "", "", 0, "", false
 	case "direct", "system":
-		p.ProxyHost = ""
-		p.ProxyPort = 0
-		p.ProxyUser = ""
-		p.HasProxyPassword = false
+		p.ProxyHost, p.ProxyPort, p.ProxyUser, p.HasProxyPassword = "", 0, "", false
 	case "socks5", "http":
 		if p.ProxyHost == "" || p.ProxyPort < 1 || p.ProxyPort > 65535 {
 			return p, errors.New("启用 SOCKS5/HTTP 代理时请填写有效代理地址和端口")
@@ -176,16 +177,12 @@ func normalize(p Profile) (Profile, error) {
 	default:
 		return p, errors.New("代理类型仅支持直连、系统代理、socks5 或 http")
 	}
-	p.Color = strings.ToLower(strings.TrimSpace(p.Color))
-	p.Notes = strings.TrimSpace(p.Notes)
-	p.StartupCommand = strings.TrimSpace(p.StartupCommand)
-	switch strings.ToLower(strings.TrimSpace(p.AgentAccess)) {
+	switch access := strings.ToLower(strings.TrimSpace(p.AgentAccess)); access {
 	case "", "readonly", "allow", "deny":
-		p.AgentAccess = strings.ToLower(strings.TrimSpace(p.AgentAccess))
+		p.AgentAccess = access
 	default:
 		p.AgentAccess = ""
 	}
-
 	if p.Name == "" {
 		p.Name = host
 	}
@@ -201,12 +198,7 @@ func normalize(p Profile) (Profile, error) {
 	if !validColors[p.Color] {
 		p.Color = ""
 	}
-	if p.KeepAliveSec < 0 {
-		p.KeepAliveSec = 0
-	}
-	if p.KeepAliveSec > 3600 {
-		p.KeepAliveSec = 3600
-	}
+	p.KeepAliveSec = min(max(p.KeepAliveSec, 0), 3600)
 	if p.JumpHostID != "" && p.JumpHostID == p.ID {
 		return p, errors.New("跳板机不能指向主机自身")
 	}
@@ -223,14 +215,12 @@ func normalize(p Profile) (Profile, error) {
 		cleaned := make([]string, 0, len(p.Tags))
 		for _, tag := range p.Tags {
 			tag = strings.TrimSpace(tag)
-			if tag == "" || utf8.RuneCountInString(tag) > 48 || strings.IndexFunc(tag, unicode.IsControl) >= 0 {
+			key := strings.ToLower(tag)
+			if tag == "" || utf8.RuneCountInString(tag) > 48 || strings.IndexFunc(tag, unicode.IsControl) >= 0 || seen[key] {
 				continue
 			}
-			key := strings.ToLower(tag)
-			if !seen[key] {
-				seen[key] = true
-				cleaned = append(cleaned, tag)
-			}
+			seen[key] = true
+			cleaned = append(cleaned, tag)
 			if len(cleaned) >= 16 {
 				break
 			}
@@ -253,8 +243,7 @@ func normalize(p Profile) (Profile, error) {
 	}
 	switch p.Auth {
 	case "", "password":
-		p.Auth = "password"
-		p.KeyPath = ""
+		p.Auth, p.KeyPath = "password", ""
 	case "agent":
 		p.KeyPath = ""
 	case "key":
@@ -330,12 +319,8 @@ func GetProfile(id string) (Profile, bool, error) {
 		if err != nil {
 			return err
 		}
-		for _, item := range list {
-			if item.ID == id {
-				found = item
-				ok = true
-				return nil
-			}
+		if idx := findProfileIndex(list, id); idx >= 0 {
+			found, ok = list[idx], true
 		}
 		return nil
 	})
@@ -353,35 +338,30 @@ func SaveProfile(p Profile) (Profile, error) {
 			return err
 		}
 		if p.ID == "" {
-			id, err := newID()
-			if err != nil {
+			if p.ID, err = newID(); err != nil {
 				return err
 			}
-			p.ID = id
 			return writeProfiles(dir, append(list, p))
 		}
-		for i := range list {
-			if list[i].ID == p.ID {
-				var dropSecrets []string
-				if identityKey(list[i]) != identityKey(p) {
-					dropSecrets = append(dropSecrets, p.ID)
-				}
-				if (list[i].ProxyType == "socks5" || list[i].ProxyType == "http") && p.ProxyType != "socks5" && p.ProxyType != "http" {
-					dropSecrets = append(dropSecrets, proxySecretKey(p.ID))
-				}
-				if len(dropSecrets) > 0 {
-					if err := removeSecrets(dir, dropSecrets); err != nil {
-						return err
-					}
-				}
-				if p.LastUsedAt == 0 {
-					p.LastUsedAt = list[i].LastUsedAt
-				}
-				list[i] = p
-				return writeProfiles(dir, list)
-			}
+		idx := findProfileIndex(list, p.ID)
+		if idx < 0 {
+			return errors.New("连接资料已被删除，请刷新列表")
 		}
-		return errors.New("连接资料已被删除，请刷新列表")
+		var dropSecrets []string
+		if identityKey(list[idx]) != identityKey(p) {
+			dropSecrets = append(dropSecrets, p.ID)
+		}
+		if isCustomProxy(list[idx].ProxyType) && !isCustomProxy(p.ProxyType) {
+			dropSecrets = append(dropSecrets, proxySecretKey(p.ID))
+		}
+		if err := removeSecrets(dir, dropSecrets); err != nil {
+			return err
+		}
+		if p.LastUsedAt == 0 {
+			p.LastUsedAt = list[idx].LastUsedAt
+		}
+		list[idx] = p
+		return writeProfiles(dir, list)
 	})
 	if err != nil {
 		return Profile{}, err
@@ -408,20 +388,12 @@ func SaveProfileWithSecret(p Profile, secret string, remember, keepExisting bool
 		carriedSecret := secret
 
 		if p.ID == "" {
-			id, err := newID()
-			if err != nil {
+			if p.ID, err = newID(); err != nil {
 				return err
 			}
-			p.ID = id
 			list = append(list, p)
 		} else {
-			idx := -1
-			for i := range list {
-				if list[i].ID == p.ID {
-					idx = i
-					break
-				}
-			}
+			idx := findProfileIndex(list, p.ID)
 			if idx < 0 {
 				return errors.New("连接资料已被删除，请刷新列表")
 			}
@@ -431,14 +403,12 @@ func SaveProfileWithSecret(p Profile, secret string, remember, keepExisting bool
 					carriedSecret = item.Secret
 				}
 			}
-			if p.ProxyType == "socks5" || p.ProxyType == "http" {
+			if isCustomProxy(p.ProxyType) {
 				if item, ok := vault[proxySecretKey(p.ID)]; ok && item.Secret != "" {
-					p.HasProxyPassword = true
-					hasProxySecret = true
+					p.HasProxyPassword, hasProxySecret = true, true
 				}
-			} else if old.ProxyType == "socks5" || old.ProxyType == "http" {
-				pKey := proxySecretKey(p.ID)
-				if _, ok := vault[pKey]; ok {
+			} else if isCustomProxy(old.ProxyType) {
+				if pKey := proxySecretKey(p.ID); vault[pKey].Secret != "" || vault[pKey].For.ID != "" {
 					delete(vault, pKey)
 					vaultDirty = true
 				}
@@ -491,11 +461,9 @@ func TouchProfile(id string) error {
 		if err != nil {
 			return err
 		}
-		for i := range list {
-			if list[i].ID == id {
-				list[i].LastUsedAt = time.Now().Unix()
-				return writeProfiles(dir, list)
-			}
+		if idx := findProfileIndex(list, id); idx >= 0 {
+			list[idx].LastUsedAt = time.Now().Unix()
+			return writeProfiles(dir, list)
 		}
 		return nil
 	})
@@ -509,70 +477,38 @@ func DuplicateProfile(id string) (Profile, error) {
 		if err != nil {
 			return err
 		}
-		for _, item := range list {
-			if item.ID == id {
-				newid, err := newID()
-				if err != nil {
+		idx := findProfileIndex(list, id)
+		if idx < 0 {
+			return errors.New("未找到要复制的连接配置")
+		}
+		item := list[idx]
+		newid, err := newID()
+		if err != nil {
+			return err
+		}
+		clone = item
+		clone.ID, clone.Name, clone.Pinned, clone.HasProxyPassword, clone.LastUsedAt = newid, item.Name+" 副本", false, false, 0
+		if len(item.Tags) > 0 {
+			clone.Tags = append([]string(nil), item.Tags...)
+		}
+		if len(item.Tunnels) > 0 {
+			clone.Tunnels = make([]TunnelRule, len(item.Tunnels))
+			for i, tr := range item.Tunnels {
+				if tr.ID, err = newID(); err != nil {
 					return err
 				}
-				clone = item
-				clone.ID = newid
-				clone.Name = item.Name + " 副本"
-				clone.Pinned = false
-				clone.HasProxyPassword = false
-				clone.LastUsedAt = 0
-				if len(item.Tags) > 0 {
-					clone.Tags = append([]string(nil), item.Tags...)
-				}
-				if len(item.Tunnels) > 0 {
-					clone.Tunnels = make([]TunnelRule, len(item.Tunnels))
-					for idx, tr := range item.Tunnels {
-						tid, err := newID()
-						if err != nil {
-							return err
-						}
-						tr.ID = tid
-						clone.Tunnels[idx] = tr
-					}
-				}
-				return writeProfiles(dir, append(list, clone))
+				clone.Tunnels[i] = tr
 			}
 		}
-		return errors.New("未找到要复制的连接配置")
+		return writeProfiles(dir, append(list, clone))
 	})
 	return clone, err
 }
 
-func DeleteProfile(id string) error {
-	return withStore(func(dir string) error {
-		list, err := readProfiles(dir)
-		if err != nil {
-			return err
-		}
-		for i := range list {
-			if list[i].ID == id {
-				if err := removeSecrets(dir, []string{id, proxySecretKey(id)}); err != nil {
-					return err
-				}
-				next := append(list[:i], list[i+1:]...)
-				// Clear any jumpHostId references pointing to the deleted profile.
-				for j := range next {
-					if next[j].JumpHostID == id {
-						next[j].JumpHostID = ""
-					}
-				}
-				return writeProfiles(dir, next)
-			}
-		}
-		return nil
-	})
-}
+func DeleteProfile(id string) error { return DeleteProfiles([]string{id}) }
 
 // DeleteProfiles removes multiple host profiles and their DPAPI secrets in one atomic lock.
 func DeleteProfiles(ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
 	drop := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if id != "" {
@@ -588,10 +524,10 @@ func DeleteProfiles(ids []string) error {
 			return err
 		}
 		next := make([]Profile, 0, len(list))
-		removed := make([]string, 0, len(drop))
+		dropKeys := make([]string, 0, len(drop)*2)
 		for _, item := range list {
 			if drop[item.ID] {
-				removed = append(removed, item.ID)
+				dropKeys = append(dropKeys, item.ID, proxySecretKey(item.ID))
 				continue
 			}
 			if drop[item.JumpHostID] {
@@ -599,14 +535,11 @@ func DeleteProfiles(ids []string) error {
 			}
 			next = append(next, item)
 		}
-		if len(removed) > 0 {
-			dropKeys := make([]string, 0, len(removed)*2)
-			for _, rid := range removed {
-				dropKeys = append(dropKeys, rid, proxySecretKey(rid))
-			}
-			if err := removeSecrets(dir, dropKeys); err != nil {
-				return err
-			}
+		if len(dropKeys) == 0 {
+			return nil
+		}
+		if err := removeSecrets(dir, dropKeys); err != nil {
+			return err
 		}
 		return writeProfiles(dir, next)
 	})

@@ -25,7 +25,6 @@ type SystemProxyInfo struct {
 	Summary  string `json:"summary,omitempty"` // e.g. "http://127.0.0.1:7897"
 }
 
-// DetectSystemProxy inspects Windows Internet Settings (Registry) and standard proxy environment variables.
 func DetectSystemProxy() SystemProxyInfo {
 	if info, ok := readWindowsRegistryProxy(); ok {
 		return info
@@ -36,63 +35,45 @@ func DetectSystemProxy() SystemProxyInfo {
 	return SystemProxyInfo{}
 }
 
+func (s *SystemProxyInfo) withSummary(source, bypass string) {
+	s.Enabled, s.Source, s.Bypass = true, source, strings.TrimSpace(bypass)
+	s.Summary = fmt.Sprintf("%s://%s", s.Protocol, net.JoinHostPort(s.Host, strconv.Itoa(s.Port)))
+}
+
 func readWindowsRegistryProxy() (SystemProxyInfo, bool) {
-	k, err := registry.OpenKey(
-		registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
-		registry.QUERY_VALUE,
-	)
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
 	if err != nil {
 		return SystemProxyInfo{}, false
 	}
 	defer k.Close()
-
-	enabled, _, err := k.GetIntegerValue("ProxyEnable")
-	if err != nil || enabled == 0 {
+	if enabled, _, err := k.GetIntegerValue("ProxyEnable"); err != nil || enabled == 0 {
 		return SystemProxyInfo{}, false
 	}
 	server, _, err := k.GetStringValue("ProxyServer")
 	if err != nil || strings.TrimSpace(server) == "" {
 		return SystemProxyInfo{}, false
 	}
-	bypass, _, _ := k.GetStringValue("ProxyOverride")
 	info, ok := parseWindowsProxyServer(server)
 	if !ok {
 		return SystemProxyInfo{}, false
 	}
-	info.Enabled = true
-	info.Bypass = strings.TrimSpace(bypass)
-	info.Source = "windows"
-	info.Summary = fmt.Sprintf("%s://%s", info.Protocol, net.JoinHostPort(info.Host, strconv.Itoa(info.Port)))
+	bypass, _, _ := k.GetStringValue("ProxyOverride")
+	info.withSummary("windows", bypass)
 	return info, true
 }
 
-// parseWindowsProxyServer parses Windows ProxyServer strings such as:
-// - "127.0.0.1:7897"
-// - "http://127.0.0.1:7897"
-// - "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"
-// - "socks=127.0.0.1:10808"
-// For raw SSH TCP traffic, socks= is preferred when explicitly configured; otherwise https=/http=/bare host:port uses HTTP CONNECT.
 func parseWindowsProxyServer(raw string) (SystemProxyInfo, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw = strings.TrimSpace(raw); raw == "" {
 		return SystemProxyInfo{}, false
 	}
 	if !strings.Contains(raw, "=") {
 		return parseSingleProxyEndpoint(raw, "http")
 	}
-
 	entries := map[string]string{}
 	for _, part := range strings.Split(raw, ";") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+		if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok {
+			entries[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
 		}
-		k, v, ok := strings.Cut(part, "=")
-		if !ok {
-			continue
-		}
-		entries[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
 	}
 	for _, key := range []string{"socks", "socks5", "socks4", "https", "http"} {
 		if val := entries[key]; val != "" {
@@ -109,8 +90,7 @@ func parseWindowsProxyServer(raw string) (SystemProxyInfo, bool) {
 }
 
 func parseSingleProxyEndpoint(raw, defaultProto string) (SystemProxyInfo, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if raw = strings.TrimSpace(raw); raw == "" {
 		return SystemProxyInfo{}, false
 	}
 	if !strings.Contains(raw, "://") {
@@ -120,9 +100,8 @@ func parseSingleProxyEndpoint(raw, defaultProto string) (SystemProxyInfo, bool) 
 	if err != nil || u.Hostname() == "" {
 		return SystemProxyInfo{}, false
 	}
-	scheme := strings.ToLower(u.Scheme)
-	proto := defaultProto
-	switch {
+	var proto string
+	switch scheme := strings.ToLower(u.Scheme); {
 	case strings.HasPrefix(scheme, "socks"):
 		proto = "socks5"
 	case scheme == "http" || scheme == "https":
@@ -130,31 +109,23 @@ func parseSingleProxyEndpoint(raw, defaultProto string) (SystemProxyInfo, bool) 
 	default:
 		return SystemProxyInfo{}, false
 	}
-	port := 0
+	port := 8080
+	if proto == "socks5" {
+		port = 1080
+	}
 	if pStr := u.Port(); pStr != "" {
 		p, err := strconv.Atoi(pStr)
 		if err != nil || p < 1 || p > 65535 {
 			return SystemProxyInfo{}, false
 		}
 		port = p
-	} else if proto == "socks5" {
-		port = 1080
-	} else {
-		port = 8080
 	}
 	var user, pass string
 	if u.User != nil {
 		user = u.User.Username()
 		pass, _ = u.User.Password()
 	}
-	return SystemProxyInfo{
-		Enabled:  true,
-		Protocol: proto,
-		Host:     u.Hostname(),
-		Port:     port,
-		User:     user,
-		Password: pass,
-	}, true
+	return SystemProxyInfo{Enabled: true, Protocol: proto, Host: u.Hostname(), Port: port, User: user, Password: pass}, true
 }
 
 func readEnvProxy() (SystemProxyInfo, bool) {
@@ -168,20 +139,17 @@ func readEnvProxy() (SystemProxyInfo, bool) {
 			defProto = "socks5"
 		}
 		if info, ok := parseSingleProxyEndpoint(val, defProto); ok {
-			info.Source = "env"
-			info.Bypass = strings.TrimSpace(os.Getenv("NO_PROXY"))
-			if info.Bypass == "" {
-				info.Bypass = strings.TrimSpace(os.Getenv("no_proxy"))
+			bypass := os.Getenv("NO_PROXY")
+			if strings.TrimSpace(bypass) == "" {
+				bypass = os.Getenv("no_proxy")
 			}
-			info.Summary = fmt.Sprintf("%s://%s", info.Protocol, net.JoinHostPort(info.Host, strconv.Itoa(info.Port)))
+			info.withSummary("env", bypass)
 			return info, true
 		}
 	}
 	return SystemProxyInfo{}, false
 }
 
-// ResolveSystemProxy returns the ProxyConfig for targetAddr when "system" routing is selected.
-// Returns (ProxyConfig{}, false) if no system proxy is active or if targetAddr matches bypass rules (direct).
 func ResolveSystemProxy(targetAddr string) (ProxyConfig, bool) {
 	info := DetectSystemProxy()
 	if !info.Enabled {
@@ -194,26 +162,14 @@ func ResolveSystemProxy(targetAddr string) (ProxyConfig, bool) {
 	if shouldBypassProxy(host, info.Bypass) {
 		return ProxyConfig{}, false
 	}
-	return ProxyConfig{
-		Type:     info.Protocol,
-		Host:     info.Host,
-		Port:     info.Port,
-		User:     info.User,
-		Password: info.Password,
-	}, true
+	return ProxyConfig{Type: info.Protocol, Host: info.Host, Port: info.Port, User: info.User, Password: info.Password}, true
 }
 
-// ShouldBypass reports whether host matches the detected Windows system proxy bypass list.
-func (s SystemProxyInfo) ShouldBypass(host string) bool {
-	return shouldBypassProxy(host, s.Bypass)
-}
+func (s SystemProxyInfo) ShouldBypass(host string) bool { return shouldBypassProxy(host, s.Bypass) }
 
 func shouldBypassProxy(host, bypassList string) bool {
 	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
-	if host == "" {
-		return true
-	}
-	if host == "localhost" {
+	if host == "" || host == "localhost" {
 		return true
 	}
 	ip, ipErr := netip.ParseAddr(host)
@@ -224,43 +180,29 @@ func shouldBypassProxy(host, bypassList string) bool {
 	if strings.TrimSpace(bypassList) == "" {
 		return false
 	}
-	tokens := strings.FieldsFunc(bypassList, func(r rune) bool { return r == ';' || r == ',' || r == ' ' })
-	for _, rawRule := range tokens {
+	for _, rawRule := range strings.FieldsFunc(bypassList, func(r rune) bool { return r == ';' || r == ',' || r == ' ' }) {
 		rule := strings.ToLower(strings.TrimSpace(rawRule))
-		if rule == "" {
-			continue
-		}
-		if rule == "<local>" {
+		switch {
+		case rule == "":
+		case rule == "*":
+			return true
+		case rule == "<local>":
 			if !strings.Contains(host, ".") && !isIP {
 				return true
 			}
-			continue
-		}
-		if rule == "*" {
-			return true
-		}
-		// CIDR rule (e.g. 10.0.0.0/8, 192.168.0.0/16)
-		if isIP && strings.Contains(rule, "/") {
+		case isIP && strings.Contains(rule, "/"):
 			if pfx, err := netip.ParsePrefix(rule); err == nil && pfx.Contains(ip) {
 				return true
 			}
-			continue
-		}
-		// Wildcard match (e.g. 192.168.*, *.local, 10.*)
-		if strings.Contains(rule, "*") {
+		case strings.Contains(rule, "*"):
 			if matchWildcardSimple(rule, host) {
 				return true
 			}
-			continue
-		}
-		// Leading dot domain suffix (e.g. .corp.local)
-		if strings.HasPrefix(rule, ".") {
+		case strings.HasPrefix(rule, "."):
 			if strings.HasSuffix(host, rule) || host == rule[1:] {
 				return true
 			}
-			continue
-		}
-		if host == rule || strings.HasSuffix(host, "."+rule) {
+		case host == rule || strings.HasSuffix(host, "."+rule):
 			return true
 		}
 	}

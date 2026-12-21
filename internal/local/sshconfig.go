@@ -498,17 +498,10 @@ func DiscoverSSHConfig() ([]SSHConfigHost, error) {
 	if err != nil {
 		return nil, err
 	}
-	existing, err := Profiles()
-	if err != nil {
-		return entries, nil
-	}
-	byKey := make(map[string]bool, len(existing))
-	for _, p := range existing {
-		byKey[strings.ToLower(p.User+"@"+p.Host+":"+strconv.Itoa(p.Port))] = true
-	}
-	for i := range entries {
-		k := strings.ToLower(entries[i].User + "@" + entries[i].HostName + ":" + strconv.Itoa(entries[i].Port))
-		entries[i].AlreadySaved = byKey[k]
+	if byKey := existingHostKeySet(); len(byKey) > 0 {
+		for i := range entries {
+			entries[i].AlreadySaved = byKey[hostSavedKey(entries[i].User, entries[i].HostName, entries[i].Port)]
+		}
 	}
 	return entries, nil
 }
@@ -521,7 +514,7 @@ func ImportSSHConfigEntries(entries []SSHConfigHost, group string) ([]Profile, e
 	if len(entries) == 0 {
 		return []Profile{}, nil
 	}
-	imported := sshConfigHostsToImported(entries)
+	imported := SSHConfigHostsToImported(entries)
 	for i, e := range entries {
 		imported[i].Tags = []string{"ssh-config"}
 		if e.IdentityFile != "" {

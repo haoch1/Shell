@@ -75,32 +75,39 @@ func DefaultSettings() AppSettings {
 	}
 }
 
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	return boolPtr(*p)
+}
+
+func defaultBoolPtr(p *bool, def bool) *bool {
+	if p == nil {
+		return boolPtr(def)
+	}
+	return boolPtr(*p)
+}
+
 func cloneSettings(s AppSettings) AppSettings {
 	if s.GroupOrder != nil {
 		s.GroupOrder = append([]string(nil), s.GroupOrder...)
 	}
-	if s.SyntaxHighlight != nil {
-		s.SyntaxHighlight = boolPtr(*s.SyntaxHighlight)
-	}
-	if s.AutoReconnect != nil {
-		s.AutoReconnect = boolPtr(*s.AutoReconnect)
-	}
-	if s.ConfirmMultilinePaste != nil {
-		s.ConfirmMultilinePaste = boolPtr(*s.ConfirmMultilinePaste)
-	}
+	s.SyntaxHighlight = cloneBoolPtr(s.SyntaxHighlight)
+	s.AutoReconnect = cloneBoolPtr(s.AutoReconnect)
+	s.ConfirmMultilinePaste = cloneBoolPtr(s.ConfirmMultilinePaste)
 	return s
 }
 
 func normalizeSettings(s AppSettings) AppSettings {
 	d := DefaultSettings()
-	switch strings.ToLower(strings.TrimSpace(s.Theme)) {
+	switch theme := strings.ToLower(strings.TrimSpace(s.Theme)); theme {
 	case "light", "dark", "system":
-		s.Theme = strings.ToLower(strings.TrimSpace(s.Theme))
+		s.Theme = theme
 	default:
 		s.Theme = d.Theme
 	}
-	s.TerminalTheme = strings.TrimSpace(s.TerminalTheme)
-	if s.TerminalTheme == "" {
+	if s.TerminalTheme = strings.TrimSpace(s.TerminalTheme); s.TerminalTheme == "" {
 		s.TerminalTheme = d.TerminalTheme
 	}
 	if strings.TrimSpace(s.FontFamily) == "" {
@@ -112,9 +119,7 @@ func normalizeSettings(s AppSettings) AppSettings {
 	if s.LineHeight < 1.0 || s.LineHeight > 2.0 {
 		s.LineHeight = d.LineHeight
 	}
-	switch s.CursorStyle {
-	case "block", "bar", "underline":
-	default:
+	if s.CursorStyle != "block" && s.CursorStyle != "bar" && s.CursorStyle != "underline" {
 		s.CursorStyle = d.CursorStyle
 	}
 	if s.Scrollback < 500 || s.Scrollback > 100000 {
@@ -123,47 +128,30 @@ func normalizeSettings(s AppSettings) AppSettings {
 	if s.DefaultKeepAlive < 0 || s.DefaultKeepAlive > 3600 {
 		s.DefaultKeepAlive = d.DefaultKeepAlive
 	}
-	switch strings.ToLower(strings.TrimSpace(s.ProxyMode)) {
-	case "", "direct":
-		s.ProxyMode = "direct"
+	switch mode := strings.ToLower(strings.TrimSpace(s.ProxyMode)); mode {
 	case "system", "socks5", "http":
-		s.ProxyMode = strings.ToLower(strings.TrimSpace(s.ProxyMode))
+		s.ProxyMode = mode
 	default:
 		s.ProxyMode = "direct"
 	}
-	s.ProxyHost = strings.TrimSpace(s.ProxyHost)
-	s.ProxyUser = strings.TrimSpace(s.ProxyUser)
+	s.ProxyHost, s.ProxyUser = strings.TrimSpace(s.ProxyHost), strings.TrimSpace(s.ProxyUser)
 	if s.ProxyPort < 0 || s.ProxyPort > 65535 {
 		s.ProxyPort = 0
 	}
-	if s.SyntaxHighlight == nil {
-		s.SyntaxHighlight = boolPtr(true)
-	} else {
-		s.SyntaxHighlight = boolPtr(*s.SyntaxHighlight)
-	}
-	if s.AutoReconnect == nil {
-		s.AutoReconnect = boolPtr(true)
-	} else {
-		s.AutoReconnect = boolPtr(*s.AutoReconnect)
-	}
-	if s.ConfirmMultilinePaste == nil {
-		s.ConfirmMultilinePaste = boolPtr(true)
-	} else {
-		s.ConfirmMultilinePaste = boolPtr(*s.ConfirmMultilinePaste)
-	}
+	s.SyntaxHighlight = defaultBoolPtr(s.SyntaxHighlight, true)
+	s.AutoReconnect = defaultBoolPtr(s.AutoReconnect, true)
+	s.ConfirmMultilinePaste = defaultBoolPtr(s.ConfirmMultilinePaste, true)
 	if len(s.GroupOrder) > 0 {
 		seen := make(map[string]struct{}, len(s.GroupOrder))
 		cleaned := make([]string, 0, len(s.GroupOrder))
 		for _, g := range s.GroupOrder {
-			g = strings.TrimSpace(g)
-			if g == "" {
+			if g = strings.TrimSpace(g); g == "" {
 				continue
 			}
-			if _, ok := seen[g]; ok {
-				continue
+			if _, ok := seen[g]; !ok {
+				seen[g] = struct{}{}
+				cleaned = append(cleaned, g)
 			}
-			seen[g] = struct{}{}
-			cleaned = append(cleaned, g)
 		}
 		if len(cleaned) > 0 {
 			s.GroupOrder = cleaned

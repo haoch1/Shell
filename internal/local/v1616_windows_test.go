@@ -235,7 +235,6 @@ func TestWindowsImportsRollbackOnLockedDestination(t *testing.T) {
 				settings.Theme = "dark"
 				payload, marshalErr := json.Marshal(ExportBundle{
 					Profiles: []Profile{{ID: "import-id", Host: "backup.test", User: "test", Auth: "password"}},
-					Snippets: []Snippet{{Name: "imported", Command: "pwd"}},
 					Settings: &settings,
 					Secrets:  map[string]string{"import-id": "imported-password"},
 				})
@@ -253,9 +252,6 @@ func TestWindowsImportsRollbackOnLockedDestination(t *testing.T) {
 				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
 					t.Errorf("import did not restore %s byte-for-byte: %v", filepath.Base(path), err)
 				}
-			}
-			if _, err := os.Stat(configPath(dir, "snippets.json")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("import did not restore absence of snippets.json: %v", err)
 			}
 		})
 	}

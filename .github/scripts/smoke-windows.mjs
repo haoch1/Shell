@@ -245,13 +245,6 @@ const BRIDGE_MOCK_SCRIPT = `
     { id: 'p3', name: 'Local GPU Box', group: '开发测试', icon: 'rocky', host: '192.168.1.88', port: 22, user: 'haochi', auth: 'key', keyPath: 'C:\\\\Users\\\\haochi\\\\.ssh\\\\id_ed25519', remembered: true, keepAliveSec: 30, lastUsedAt: Math.floor(Date.now()/1000) - 86400 }
   ];
   if (location.search === '?host-export') profiles.find(host => host.id === 'p2').jumpHostId = 'p1';
-  let snippets = [
-    { id: 's1', name: '系统负载与内存', category: '系统', command: 'uname -a && uptime && free -h', description: '快速查看内核、运行时间与内存使用', pinned: true },
-    { id: 's2', name: '磁盘占用 Top 15', category: '磁盘', command: 'df -h && du -xh --max-depth=1 {{path}} | sort -hr | head -n 15', description: '定位大目录占用', pinned: true },
-    { id: 's3', name: '监听端口一览', category: '网络', command: 'ss -tulpn', description: '列出所有正在监听的 TCP/UDP 端口及进程', pinned: true },
-    { id: 's4', name: 'Docker 容器状态', category: 'Docker', command: 'docker ps --format "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}"', description: '整洁展示运行中的容器' },
-    { id: 's5', name: '校验并重载 Nginx', category: '服务', command: 'sudo nginx -t && sudo systemctl reload nginx', description: '先校验再重载' }
-  ];
   window.runtime = {
     EventsEmit: emit,
     EventsOn(ev, cb) {
@@ -502,9 +495,6 @@ const BRIDGE_MOCK_SCRIPT = `
       { id: 't1', name: 'PostgreSQL 生产库', mode: 'local', bindHost: '127.0.0.1', bindPort: 15432, targetHost: '127.0.0.1', targetPort: 5432, active: true, connections: 2, bytesIn: 482000, bytesOut: 124000 },
       { id: 't2', name: '内网 SOCKS5 代理', mode: 'dynamic', bindHost: '127.0.0.1', bindPort: 10808, active: true, connections: 5, bytesIn: 3145728, bytesOut: 891200 }
     ],
-    Snippets: async () => snippets,
-    SaveSnippet: async (s) => { const item = { ...s, id: s.id || 's' + Date.now() }; snippets = [...snippets.filter(x => x.id !== item.id), item]; return item; },
-    DeleteSnippet: async (id) => { snippets = snippets.filter(x => x.id !== id); },
     GetSettings: async () => ({ ...settings }),
     SaveSettings: async (s) => { settings = { ...s }; return { ...settings }; },
     UpdatePreferences: async (changes) => { settings = { ...settings, ...changes }; return { ...settings }; },
@@ -521,7 +511,7 @@ const BRIDGE_MOCK_SCRIPT = `
     ],
     GenerateSSHKey: async () => ({}),
     ExportBackup: async () => '',
-    ImportBackup: async () => ({ profiles: 0, snippets: 0, secrets: 0 }),
+    ImportBackup: async () => ({ profiles: 0, secrets: 0 }),
     GetAgentStatus: async () => ({
       enabled: true, running: true, port: 17822, execMode: 'silent', token: 'sh_demo_token_9f8e7d6c5b4a32109876543210abcdef',
       exePath: 'C:\\\\Tools\\\\Shell.exe',
@@ -1167,7 +1157,7 @@ async function verifyFrontendUI() {
     assert.equal(tabCountAfterDbl, 1, 'Expected double-clicking a host to open strictly 1 tab');
     // Verify uniform icon-only right titlebar toolbar, removal of #aiOpen and statusbar cols x rows readout
     const chromeAudit = await evaluate(`(() => {
-      const ids = ['#sftpBtn', '#tunnelsBtn', '#snippetsBtn', '#paletteBtn'];
+      const ids = ['#sftpBtn', '#tunnelsBtn', '#paletteBtn'];
       const buttons = ids.map(sel => {
         const el = document.querySelector(sel);
         const r = el?.getBoundingClientRect();
@@ -1176,9 +1166,10 @@ async function verifyFrontendUI() {
       const statusLeft = document.querySelector('.statusbar-left')?.textContent || '';
       const statusRight = document.querySelector('.statusbar-right')?.textContent || '';
       const legacyOverlay = document.querySelectorAll('.pane-connecting-center, .pane-loading-track').length;
-      return { buttons, hasAiBtn: Boolean(document.querySelector('#aiOpen')), statusLeft, statusHasDuration: /\\b\\d{2}:\\d{2}\\b/.test(statusLeft), statusHasGridSize: /\\d+×\\d+/.test(statusRight), legacyOverlay };
+      return { buttons, hasAiBtn: Boolean(document.querySelector('#aiOpen')), hasSnippetsBtn: Boolean(document.querySelector('#snippetsBtn')), statusLeft, statusHasDuration: /\\b\\d{2}:\\d{2}\\b/.test(statusLeft), statusHasGridSize: /\\d+×\\d+/.test(statusRight), legacyOverlay };
     })()`);
     assert.equal(chromeAudit.hasAiBtn, false, 'Expected #aiOpen button completely removed from titlebar');
+    assert.equal(chromeAudit.hasSnippetsBtn, false, 'Expected #snippetsBtn completely removed from titlebar');
     assert.ok(
       chromeAudit.buttons.every(b => b.text === '' && Math.abs(b.w - 28) <= 1 && Math.abs(b.h - 28) <= 1),
       'Expected uniform 28x28 icon-only titlebar buttons, got ' + JSON.stringify(chromeAudit.buttons),
@@ -1458,27 +1449,7 @@ async function verifyFrontendUI() {
     assert.deepEqual(await measureDrawer('端口转发管理'), sftpWidths);
     await shot('05-Terminal-Tunnels');
 
-    await click('#snippetsBtn');
-    assert.deepEqual(await measureDrawer('快捷命令片段'), sftpWidths);
-
-    // Interactive check: snippets empty search state + clear + Escape closes new-snippet modal
-    await evaluate(`(() => {
-      const inp = document.querySelector('.right-drawer input[aria-label="搜索命令片段"]');
-      if (!inp) return;
-      const setVal = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-      setVal.call(inp, '__no_match_snippet__');
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-    })()`);
-    await until(() => evaluate("(document.querySelector('.snippets-empty')?.textContent || '').includes('未找到匹配的命令片段')"), 'snippets empty search state');
-    await click('.right-drawer button[aria-label="清空搜索"]');
-    assert.equal(await evaluate("document.activeElement?.getAttribute('aria-label')"), '搜索命令片段');
-    await until(() => evaluate("!document.querySelector('.snippets-empty') && document.querySelectorAll('.right-drawer .soft-card').length >= 1"), 'cleared snippets search');
-    await click('.right-drawer button[aria-label="新建片段"]');
-    await until(() => evaluate("!!document.querySelector('#snippetEditDialog')"), 'opened snippet edit modal');
-    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
-    await until(() => evaluate("!document.querySelector('#snippetEditDialog')"), 'Escape dismissed snippet edit modal');
-
-    await click('#snippetsBtn');
+    await click('#tunnelsBtn');
     await until(() => evaluate("!document.querySelector('.right-drawer-shell.is-open') && !document.querySelector('.right-drawer')"), 'smooth slide-out and unmount of right drawer');
     assert.equal(
       await evaluate("Math.round(document.querySelector('.terminal-stage')?.getBoundingClientRect().width || 0)"),
@@ -2737,14 +2708,6 @@ async function verifyFrontendUI() {
     await shot('48-Agent-Approval-Danger-Dark');
     await evaluate(`[...document.querySelectorAll('#agentApprovalDialog .modal-footer button')].find(b => b.textContent.includes('拒绝'))?.click()`);
     await until(() => evaluate("!document.querySelector('#agentApprovalDialog')"), 'dismissed agent approval dialog');
-
-    // Verify Snippets Drawer uses the unified search-box-sm in the dark theme.
-    await click('#snippetsBtn');
-    await until(() => evaluate("!!document.querySelector('.right-drawer .search-box.search-box-sm') && document.querySelector('.right-drawer-shell')?.classList.contains('phase-open') && !document.querySelector('.right-drawer-shell').getAnimations().length"), 'snippets drawer with search-box-sm and settled docked phase');
-    await sleep(160);
-    await shot('49-Snippets-Drawer-Dark');
-    await click('#snippetsBtn');
-    await until(() => evaluate("!document.querySelector('.right-drawer')"), 'closed snippets drawer');
 
     const { verifySplitWorkspace } = await import('./split-workspace.mjs');
     await verifySplitWorkspace({ call, evaluate, until, click });

@@ -6,7 +6,6 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Code2,
   Columns2,
   Command,
   CopyPlus,
@@ -687,18 +686,6 @@ export const Titlebar: React.FC<TitlebarProps> = React.memo(({
             )}
           </>
         )}
-
-        <Tooltip label="快捷命令片段" side="bottom">
-          <button
-            id="snippetsBtn"
-            type="button"
-            className={`icon-btn ${drawer === 'snippets' ? 'active' : ''}`}
-            aria-label="快捷命令片段"
-            onClick={() => onToggleDrawer('snippets')}
-          >
-            <Code2 size={14} strokeWidth={1.75} />
-          </button>
-        </Tooltip>
 
         <Tooltip label="命令面板" shortcut="Ctrl+K" side="bottom">
           <button

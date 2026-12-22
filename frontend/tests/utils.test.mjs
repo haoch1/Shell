@@ -8,59 +8,9 @@ import {
   TestConnection,
 } from '../src/lib/bridge.ts';
 import {
-  applySnippetVars,
-  extractSnippetVars,
-  extractSnippetVarSpecs,
   formatSSHCommand,
   shellQuoteArg,
 } from '../src/lib/utils.ts';
-
-test('extractSnippetVarSpecs and extractSnippetVars handle plain and default placeholders while ignoring Go templates', () => {
-  const cmd =
-    'tail -n {{lines:100}} {{file:/var/log/syslog}} && curl http://{{addr:127.0.0.1:8080}}/health && docker ps --format "{{.Names}} {{.Status}}" && echo {{note}} {{lines}} {{empty:}}';
-
-  assert.deepEqual(extractSnippetVars(cmd), ['lines', 'file', 'addr', 'note', 'empty']);
-  assert.deepEqual(extractSnippetVarSpecs(cmd), [
-    { name: 'lines', defaultValue: '100' },
-    { name: 'file', defaultValue: '/var/log/syslog' },
-    { name: 'addr', defaultValue: '127.0.0.1:8080' },
-    { name: 'note', defaultValue: '' },
-    { name: 'empty', defaultValue: '' },
-  ]);
-
-  // Later occurrence fills in default if first occurrence had none
-  assert.deepEqual(extractSnippetVarSpecs('echo {{env}} && deploy {{env:staging}}'), [
-    { name: 'env', defaultValue: 'staging' },
-  ]);
-});
-
-test('applySnippetVars prefers non-empty values, falls back to defaults, and preserves Go templates', () => {
-  const cmd =
-    'tail -n {{lines:50}} {{file:/var/log/app.log}} && echo {{tag}} && docker ps --format "{{.Names}}"';
-
-  assert.equal(
-    applySnippetVars(cmd, { lines: '200', file: '/tmp/a.log', tag: 'v2' }),
-    'tail -n 200 /tmp/a.log && echo v2 && docker ps --format "{{.Names}}"',
-  );
-
-  // Missing or empty string values fall back to defaultValue (or '' when no default)
-  assert.equal(
-    applySnippetVars(cmd, { lines: '', tag: '' }),
-    'tail -n 50 /var/log/app.log && echo  && docker ps --format "{{.Names}}"',
-  );
-
-  // Repeated var shares default when second occurrence omits :default
-  assert.equal(
-    applySnippetVars('echo {{host:prod-01}} && ping -c 1 {{host}}', {}),
-    'echo prod-01 && ping -c 1 prod-01',
-  );
-
-  // Defaults containing spaces and colons
-  assert.equal(
-    applySnippetVars('echo "{{msg:hello world}}" && nc {{target:10.0.0.1:443}}', {}),
-    'echo "hello world" && nc 10.0.0.1:443',
-  );
-});
 
 test('shellQuoteArg safely escapes POSIX shell arguments and keeps simple paths clean', () => {
   assert.equal(shellQuoteArg(''), "''");

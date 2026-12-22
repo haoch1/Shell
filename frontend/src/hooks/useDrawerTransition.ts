@@ -29,17 +29,11 @@ export function useDrawerTransition(activeSession: SessionRecord | undefined) {
   }, [activeSession?.id, activeSession?.kind, activeSession?.state, drawer]);
 
   const visibleDrawer: DrawerMode =
-    drawer === 'sftp'
-      ? activeSession?.state === 'connected' && activeSession.kind !== 'local'
-        ? 'sftp'
-        : 'none'
-      : drawer === 'tunnels'
-        ? activeSession?.state === 'connected' && activeSession.kind !== 'local'
-          ? 'tunnels'
-          : 'none'
-        : drawer === 'snippets'
-          ? 'snippets'
-          : 'none';
+    (drawer === 'sftp' || drawer === 'tunnels') &&
+    activeSession?.state === 'connected' &&
+    activeSession.kind !== 'local'
+      ? drawer
+      : 'none';
 
   const clearDrawerTimer = useCallback(() => {
     if (drawerTimerRef.current !== null) {

@@ -1285,11 +1285,8 @@ func (a *App) ListTunnels(id string) ([]remote.TunnelStatus, error) {
 	return s.ListTunnels(), nil
 }
 
-// --- Snippets, Settings, Known Hosts, SSH Keys, Backup ---
+// --- Settings, Known Hosts, SSH Keys, Backup ---
 
-func (a *App) Snippets() ([]local.Snippet, error)                 { return local.Snippets() }
-func (a *App) SaveSnippet(s local.Snippet) (local.Snippet, error) { return local.SaveSnippet(s) }
-func (a *App) DeleteSnippet(id string) error                      { return local.DeleteSnippet(id) }
 func (a *App) GetSettings() (local.AppSettings, error)            { return a.getCachedSettings() }
 
 func (a *App) SaveSettings(s local.AppSettings) (local.AppSettings, error) {

@@ -202,65 +202,6 @@ export function parseQuickConnect(raw: string): { user: string; host: string; po
   return { user, host: hostPart, port };
 }
 
-export interface SnippetVarSpec {
-  name: string;
-  defaultValue: string;
-}
-
-const SNIPPET_VAR_RE = /\{\{([a-zA-Z_][a-zA-Z0-9_-]*)(?::((?:(?!\}\})[^\r\n])*))?\}\}/g;
-
-/**
- * Extracts unique {{variable}} and {{variable:default}} placeholder specs from a snippet command
- * in order of first appearance (ignoring Go template {{.Field}} syntax).
- */
-export function extractSnippetVarSpecs(command: string): SnippetVarSpec[] {
-  const specs: SnippetVarSpec[] = [];
-  const byName = new Map<string, SnippetVarSpec>();
-  SNIPPET_VAR_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = SNIPPET_VAR_RE.exec(command)) !== null) {
-    const name = m[1];
-    const defaultValue = m[2] ?? '';
-    const existing = byName.get(name);
-    if (!existing) {
-      const spec: SnippetVarSpec = { name, defaultValue };
-      byName.set(name, spec);
-      specs.push(spec);
-    } else if (!existing.defaultValue && defaultValue) {
-      existing.defaultValue = defaultValue;
-    }
-  }
-  return specs;
-}
-
-/** Extracts unique {{variable}} names (without :default) from a snippet command. */
-export function extractSnippetVars(command: string): string[] {
-  return extractSnippetVarSpecs(command).map((s) => s.name);
-}
-
-/**
- * Replaces {{name}} and {{name:default}} placeholders using values[name] when non-empty,
- * otherwise falling back to the placeholder's defaultValue (or '' if neither).
- */
-export function applySnippetVars(command: string, values: Record<string, string>): string {
-  const defaultByName = new Map<string, string>();
-  for (const spec of extractSnippetVarSpecs(command)) {
-    if (spec.defaultValue) {
-      defaultByName.set(spec.name, spec.defaultValue);
-    }
-  }
-  return command.replace(SNIPPET_VAR_RE, (_, name: string, fallback: string | undefined) => {
-    const provided = values[name];
-    if (provided !== undefined && provided !== '') {
-      return provided;
-    }
-    if (fallback !== undefined) {
-      return fallback;
-    }
-    return defaultByName.get(name) ?? '';
-  });
-}
-
 const SAFE_POSIX_ARG_RE = /^[A-Za-z0-9_./:@%+=,-]+$/;
 
 /**

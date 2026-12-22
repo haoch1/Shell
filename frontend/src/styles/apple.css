@@ -992,8 +992,7 @@ html, body, #root {
 }
 
 .icon-btn:focus-visible,
-.btn:focus-visible,
-.snippet-cat-pill:focus-visible {
+.btn:focus-visible {
   outline: none;
   border-color: var(--border-focus);
   box-shadow: 0 0 0 2px var(--focus-ring);
@@ -2826,36 +2825,6 @@ html, body, #root {
 .pill-badge.danger { background: var(--red-soft); color: var(--red); }
 .pill-badge.neutral { background: var(--bg-input); color: var(--ink-secondary); }
 .pill-badge.accent { background: var(--bg-accent-soft); color: var(--accent-text); }
-
-.snippet-categories {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  max-height: min(20vh, 112px);
-  overflow-y: auto;
-  padding: 2px;
-  margin: -2px;
-}
-
-.snippet-cat-pill {
-  max-width: 100%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  padding: 3px 9px;
-  border-radius: var(--radius-full);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-input);
-  color: var(--ink-secondary);
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-.snippet-cat-pill:hover:not(.active) { background: var(--bg-hover); border-color: var(--border-control); color: var(--ink-primary); }
-.snippet-cat-pill.active { background: var(--bg-active); color: var(--ink-primary); border-color: var(--border-control); font-weight: 600; }
 
 /* ==========================================================================
    Sheets / Modals Base Primitives

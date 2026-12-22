@@ -18,7 +18,7 @@ Shell/
 ├── agent_runtime.go            # MCP / AI 工具调度、审批弹窗与通用导入绑定
 ├── cmd/genrsrc/                # 纯 Go Windows 图标与 .syso 资源生成器
 ├── internal/
-│   ├── local/                  # 主机配置、DPAPI 凭据、导入器、片段、密钥、保险库、AI 客户端
+│   ├── local/                  # 主机配置、DPAPI 凭据、导入器、密钥、保险库、AI 客户端
 │   ├── remote/                 # SSH、ProxyJump、SOCKS5/HTTP 代理、SFTP、端口转发、状态监控
 │   ├── security/               # 敏感信息脱敏、结构化命令权限引擎、审计日志
 │   └── agentbridge/            # MCP Streamable HTTP 服务端、REST API 与 stdio 桥接

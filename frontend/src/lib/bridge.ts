@@ -20,7 +20,6 @@ import type {
   RemoteEntry,
   RemoteEntryDetail,
   ServerStats,
-  Snippet,
   SystemProxyInfo,
   TunnelRule,
   TunnelStatus,
@@ -96,10 +95,6 @@ interface GoAppBindings {
   StartTunnel(id: string, spec: TunnelRule): Promise<TunnelStatus>;
   StopTunnel(id: string, tunnelId: string): Promise<void>;
   ListTunnels(id: string): Promise<TunnelStatus[]>;
-
-  Snippets(): Promise<Snippet[]>;
-  SaveSnippet(s: Snippet): Promise<Snippet>;
-  DeleteSnippet(id: string): Promise<void>;
 
   GetSettings(): Promise<AppSettings>;
   UpdatePreferences(changes: Partial<AppSettings>): Promise<AppSettings>;

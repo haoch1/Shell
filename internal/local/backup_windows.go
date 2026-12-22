@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 
 	"golang.org/x/crypto/scrypt"
 )
@@ -16,7 +15,6 @@ import (
 type ExportBundle struct {
 	Version      int               `json:"version"`
 	Profiles     []Profile         `json:"profiles"`
-	Snippets     []Snippet         `json:"snippets"`
 	Settings     *AppSettings      `json:"settings,omitempty"`
 	Secrets      map[string]string `json:"secrets,omitempty"`
 	ProxyTargets map[string]string `json:"proxyTargets,omitempty"`
@@ -54,24 +52,19 @@ func copyProxySecret(vault map[string]credential, secrets, targets map[string]st
 	}
 }
 
-// ExportData serializes profiles, snippets, and settings.
+// ExportData serializes profiles and settings.
 // When passphrase is non-empty, output is encrypted with AES-256-GCM + scrypt and can optionally include DPAPI secrets.
 func ExportData(includeSecrets bool, passphrase string) ([]byte, error) {
 	if includeSecrets && passphrase == "" {
 		return nil, errors.New("包含凭据的导出必须设置备份加密口令")
 	}
 	var profiles []Profile
-	var snippets []Snippet
 	settings := DefaultSettings()
 	var secrets map[string]string
 	proxyTargets := make(map[string]string)
 	if err := withStore(func(dir string) error {
 		var err error
 		profiles, err = readProfiles(dir)
-		if err != nil {
-			return err
-		}
-		snippets, err = readSnippets(dir)
 		if err != nil {
 			return err
 		}
@@ -99,7 +92,6 @@ func ExportData(includeSecrets bool, passphrase string) ([]byte, error) {
 	bundle := ExportBundle{
 		Version:      2,
 		Profiles:     profiles,
-		Snippets:     snippets,
 		Settings:     &settings,
 		Secrets:      secrets,
 		ProxyTargets: proxyTargets,
@@ -138,11 +130,10 @@ func ExportData(includeSecrets bool, passphrase string) ([]byte, error) {
 // ImportSummary reports counts imported from a backup file.
 type ImportSummary struct {
 	Profiles int `json:"profiles"`
-	Snippets int `json:"snippets"`
 	Secrets  int `json:"secrets"`
 }
 
-// ImportData merges profiles, snippets, optional settings, and optional encrypted secrets from a backup payload.
+// ImportData merges profiles, optional settings, and optional encrypted secrets from a backup payload.
 func ImportData(raw []byte, passphrase string) (ImportSummary, error) {
 	if len(raw) == 0 || len(raw) > 8<<20 {
 		return ImportSummary{}, errors.New("备份文件为空或超过 8 MiB")
@@ -300,38 +291,6 @@ func ImportData(raw []byte, passphrase string) (ImportSummary, error) {
 					return err
 				}
 				replacements = append(replacements, storeReplacement{credentialsVaultPath(dir), data})
-			}
-		}
-
-		if len(bundle.Snippets) > 0 {
-			snips, err := readStoredSnippets(dir)
-			if errors.Is(err, os.ErrNotExist) {
-				snips = defaultSnippets()
-			} else if err != nil {
-				return err
-			}
-			snipsDirty := false
-			for _, s := range bundle.Snippets {
-				s.ID = ""
-				ns, err := normalizeSnippet(s)
-				if err != nil {
-					continue
-				}
-				id, err := newID()
-				if err != nil {
-					return err
-				}
-				ns.ID = id
-				snips = append(snips, ns)
-				snipsDirty = true
-				summary.Snippets++
-			}
-			if snipsDirty {
-				data, err := marshalSnippets(snips)
-				if err != nil {
-					return err
-				}
-				replacements = append(replacements, storeReplacement{configPath(dir, "snippets.json"), data})
 			}
 		}
 

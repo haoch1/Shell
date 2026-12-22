@@ -9,13 +9,12 @@ import type {
   LocalShellProfile,
   Profile,
   SessionRecord,
-  Snippet,
   TunnelRule,
 } from './types/shell';
 import { errorMessage, getApi, hasDesktopBridge } from './lib/bridge';
 import { sameSessionTarget } from './lib/sessionAttempt';
 import { toastStore } from './lib/runtimeStores';
-import { extractSnippetVarSpecs, shellQuoteArg } from './lib/utils';
+import { shellQuoteArg } from './lib/utils';
 import { Titlebar } from './components/Titlebar';
 import { Sidebar } from './components/Sidebar';
 import { WelcomeView } from './components/WelcomeView';
@@ -37,7 +36,6 @@ const loadSplitWorkspace = () => import('./components/SplitWorkspace');
 const SplitWorkspace = React.lazy(() => loadSplitWorkspace().then((m) => ({ default: m.SplitWorkspace })));
 const SftpDrawer = React.lazy(() => import('./components/SftpDrawer').then((m) => ({ default: m.SftpDrawer })));
 const TunnelsDrawer = React.lazy(() => import('./components/TunnelsDrawer').then((m) => ({ default: m.TunnelsDrawer })));
-const SnippetsDrawer = React.lazy(() => import('./components/SnippetsDrawer').then((m) => ({ default: m.SnippetsDrawer })));
 const HostModal = React.lazy(() => import('./components/HostModal').then((m) => ({ default: m.HostModal })));
 const CommandPalette = React.lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
 const SSHConfigImportModal = React.lazy(() =>
@@ -62,9 +60,6 @@ const ChallengeDialog = React.lazy(() =>
 const AgentApprovalDialog = React.lazy(() =>
   import('./components/AgentApprovalDialog').then((m) => ({ default: m.AgentApprovalDialog })),
 );
-const SnippetVarModal = React.lazy(() =>
-  import('./components/SnippetVarModal').then((m) => ({ default: m.SnippetVarModal })),
-);
 
 const EMPTY_GROUP_ORDER: string[] = [];
 
@@ -78,7 +73,6 @@ const DEFAULT_PREVIEW_LOCAL_SHELLS: LocalShellProfile[] = [
 
 export const App: React.FC = () => {
   const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [snippets, setSnippets] = useState<Snippet[]>([]);
   const [localShells, setLocalShells] = useState<LocalShellProfile[]>(() =>
     hasDesktopBridge() ? [] : DEFAULT_PREVIEW_LOCAL_SHELLS,
   );
@@ -115,10 +109,6 @@ export const App: React.FC = () => {
   const [confirmDelete, setConfirmDelete] = useState<Profile | null>(null);
   const [sftpRefreshToken, setSftpRefreshToken] = useState(0);
   const [sftpNavNonce, setSftpNavNonce] = useState(0);
-  const [snippetVarPrompt, setSnippetVarPrompt] = useState<{
-    snippet: Snippet;
-    mode: 'insert' | 'run';
-  } | null>(null);
 
   // Security & Agent Approval dialogs
   const [verifyQueue, setVerifyQueue] = useState<HostVerifyRequest[]>([]);
@@ -178,15 +168,13 @@ export const App: React.FC = () => {
     }
     const revBefore = settingsRevisionRef.current;
     const api = getApi();
-    const [profs, snips, cfg, agSt, shells] = await Promise.all([
+    const [profs, cfg, agSt, shells] = await Promise.all([
       api.Profiles().catch(() => []),
-      api.Snippets().catch(() => []),
       api.GetSettings().catch(() => null),
       api.GetAgentStatus().catch(() => null),
       typeof api.LocalShells === 'function' ? api.LocalShells().catch(() => null) : Promise.resolve(null),
     ]);
     setProfiles(profs || []);
-    setSnippets(snips || []);
     if (Array.isArray(shells) && shells.length > 0) {
       setLocalShells(shells);
     } else if (typeof api.LocalShells !== 'function') {
@@ -442,17 +430,6 @@ export const App: React.FC = () => {
     [reloadData],
   );
 
-  const handleRunPaletteSnippet = useCallback(
-    (snippet: Snippet, execute = false) => {
-      if (extractSnippetVarSpecs(snippet.command).length > 0) {
-        setSnippetVarPrompt({ snippet, mode: execute ? 'run' : 'insert' });
-        return;
-      }
-      sessionMgr.sendCommandToActive(snippet.command, Boolean(execute));
-    },
-    [sessionMgr.sendCommandToActive],
-  );
-
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleCloseSearch = useCallback(() => setSearchOpen(false), []);
   const handleOpenTunnels = useCallback(() => toggleDrawer('tunnels'), [toggleDrawer]);
@@ -537,22 +514,6 @@ export const App: React.FC = () => {
       if (activeSessionId) sessionMgr.updateTunnelsCount(activeSessionId, count);
     },
     [activeSessionId, sessionMgr.updateTunnelsCount],
-  );
-  const handleSaveSnippet = useCallback(
-    async (s: Snippet) => {
-      await getApi().SaveSnippet(s);
-      setSnippets(await getApi().Snippets());
-      toast('命令片段已保存');
-    },
-    [toast],
-  );
-  const handleDeleteSnippet = useCallback(
-    async (id: string) => {
-      await getApi().DeleteSnippet(id);
-      setSnippets(await getApi().Snippets());
-      toast('已删除命令片段');
-    },
-    [toast],
   );
 
   const activeVerify = verifyQueue[0] ?? null;
@@ -736,18 +697,6 @@ export const App: React.FC = () => {
                           onToast={toast}
                         />
                       )}
-
-                      {renderedDrawer === 'snippets' && (
-                        <SnippetsDrawer
-                          snippets={snippets}
-                          hasActiveSession={activeSession?.state === 'connected'}
-                          onClose={handleCloseDrawer}
-                          onInsertCommand={sessionMgr.sendCommandToActive}
-                          onSaveSnippet={handleSaveSnippet}
-                          onDeleteSnippet={handleDeleteSnippet}
-                          onToast={toast}
-                        />
-                      )}
                     </Suspense>
                   </div>
                 )}
@@ -798,7 +747,6 @@ export const App: React.FC = () => {
               profiles={profiles}
               localShells={localShells}
               defaultLocalShellId={settings.defaultLocalShell}
-              snippets={snippets}
               hasActiveSession={activeSession?.state === 'connected'}
               isActiveLocalSession={activeSession?.kind === 'local'}
               isDark={effectiveDark}
@@ -811,7 +759,6 @@ export const App: React.FC = () => {
               onConnectProfile={splitPicker ? sessionMgr.chooseSplitProfile : sessionMgr.connectOrPromptProfile}
               onQuickConnect={(target) => handleQuickConnect(target, splitPicker?.target)}
               onOpenLocalTerminal={(shellId) => sessionMgr.openLocalTerminal(shellId, splitPicker?.target)}
-              onRunSnippet={handleRunPaletteSnippet}
               onNewHost={() => setHostModal({ open: true, profile: null, split: splitPicker?.target })}
               onImportSSH={handleOpenImportSSH}
               onSplit={(dir) =>
@@ -886,23 +833,6 @@ export const App: React.FC = () => {
               onClose={() => setEditorTarget(null)}
               onSaved={() => setSftpRefreshToken((n) => n + 1)}
               onToast={toast}
-            />
-          </Suspense>
-        )}
-
-        {snippetVarPrompt && (
-          <Suspense fallback={null}>
-            <SnippetVarModal
-              snippet={snippetVarPrompt.snippet}
-              mode={snippetVarPrompt.mode}
-              onClose={() => {
-                setSnippetVarPrompt(null);
-                sessionMgr.restoreActiveTerminalFocus();
-              }}
-              onConfirm={(resolved, mode) => {
-                setSnippetVarPrompt(null);
-                sessionMgr.sendCommandToActive(resolved, mode === 'run');
-              }}
             />
           </Suspense>
         )}

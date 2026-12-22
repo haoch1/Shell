@@ -35,9 +35,9 @@ export const BackupTab: React.FC<BackupTabProps> = ({
     setBackupErr('');
     try {
       const sum = await getApi().ImportBackup(vaultPass);
-      if (sum.profiles || sum.snippets) {
+      if (sum.profiles) {
         await onProfilesImported();
-        onToast(`已恢复 ${sum.profiles} 台主机、${sum.snippets} 个片段`);
+        onToast(`已恢复 ${sum.profiles} 台主机`);
       }
     } catch (ex) {
       setBackupErr(errorMessage(ex));

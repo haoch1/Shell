@@ -66,19 +66,8 @@ Host *.ignored
 	}
 }
 
-func TestSnippetsAndSettingsLifecycle(t *testing.T) {
+func TestSettingsLifecycle(t *testing.T) {
 	isolated(t)
-	seed, err := Snippets()
-	if err != nil || len(seed) < 5 {
-		t.Fatalf("expected starter snippets, got %d, %v", len(seed), err)
-	}
-	saved, err := SaveSnippet(Snippet{Name: "Ping", Category: "网络", Command: "ping -c 4 {{host}}"})
-	if err != nil || saved.ID == "" {
-		t.Fatalf("save snippet failed: %+v, %v", saved, err)
-	}
-	if err := DeleteSnippet(saved.ID); err != nil {
-		t.Fatal(err)
-	}
 
 	s, err := LoadSettings()
 	if err != nil || s.Theme != "light" || s.FontSize != 13 {
@@ -95,6 +84,31 @@ func TestSnippetsAndSettingsLifecycle(t *testing.T) {
 	reloadedSet, err := LoadSettings()
 	if err != nil || reloadedSet.Theme != "dark" || reloadedSet.TerminalTheme != "tokyo-night" || reloadedSet.FontSize != 16 {
 		t.Fatalf("settings reload after save failed: %+v, %v", reloadedSet, err)
+	}
+}
+
+func TestImportDataIgnoresLegacySnippets(t *testing.T) {
+	isolated(t)
+	payload := []byte(`{
+		"version": 2,
+		"profiles": [{"id": "legacy-1", "name": "legacy-host", "host": "10.0.0.9", "port": 22, "user": "root", "auth": "password"}],
+		"snippets": [{"name": "old", "command": "ls"}],
+		"settings": {"theme": "dark", "fontSize": 15}
+	}`)
+	sum, err := ImportData(payload, "")
+	if err != nil {
+		t.Fatalf("expected legacy backup with snippets to import cleanly, got %v", err)
+	}
+	if sum.Profiles != 1 {
+		t.Fatalf("expected 1 imported profile, got %+v", sum)
+	}
+	profs, err := Profiles()
+	if err != nil || len(profs) != 1 || profs[0].Host != "10.0.0.9" {
+		t.Fatalf("unexpected profiles after legacy import: %+v, %v", profs, err)
+	}
+	cfg, err := LoadSettings()
+	if err != nil || cfg.Theme != "dark" || cfg.FontSize != 15 {
+		t.Fatalf("unexpected settings after legacy import: %+v, %v", cfg, err)
 	}
 }
 

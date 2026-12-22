@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
-  Code2,
   Columns2,
   Download,
   FolderOpen,
@@ -18,7 +17,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react';
-import type { ClosedTabSnapshot, LocalShellProfile, Profile, Snippet, WorkspaceTab } from '../types/shell';
+import type { ClosedTabSnapshot, LocalShellProfile, Profile, WorkspaceTab } from '../types/shell';
 import { collectLeaves, formatHostDisplay, formatRelativeTime, parseQuickConnect, profileSearchText, resolveHostDisplayName } from '../lib/utils';
 import { sameSessionTarget } from '../lib/sessionAttempt';
 import { HostIcon } from './HostIcon';
@@ -36,7 +35,7 @@ interface PaletteAction {
   category: string;
   icon: React.ReactNode;
   opensModal?: boolean;
-  run: (execute?: boolean) => void;
+  run: () => void;
 }
 
 interface CommandPaletteProps {
@@ -50,7 +49,6 @@ interface CommandPaletteProps {
   onSelectTab?: (tabId: string) => void;
   closedTabs?: ClosedTabSnapshot[];
   onReopenClosedTab?: (snap: ClosedTabSnapshot) => void;
-  snippets: Snippet[];
   hasActiveSession: boolean;
   isActiveLocalSession?: boolean;
   isDark: boolean;
@@ -60,7 +58,6 @@ interface CommandPaletteProps {
   onConnectProfile: (p: Profile) => void;
   onQuickConnect: (target: { user: string; host: string; port: number }) => void;
   onOpenLocalTerminal?: (shellId?: string) => void;
-  onRunSnippet?: (s: Snippet, execute?: boolean) => void;
   onNewHost: () => void;
   onImportSSH: () => void;
   onSplit: (dir: 'horizontal' | 'vertical') => void;
@@ -84,7 +81,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onSelectTab,
   closedTabs = [],
   onReopenClosedTab,
-  snippets,
   hasActiveSession,
   isActiveLocalSession = false,
   isDark,
@@ -94,7 +90,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onConnectProfile,
   onQuickConnect,
   onOpenLocalTerminal,
-  onRunSnippet,
   onNewHost,
   onImportSSH,
   onSplit,
@@ -336,25 +331,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           out.push(c);
         }
       }
-
-      if (onRunSnippet) {
-        for (const s of snippets) {
-          if (out.length >= limit) break;
-          if (!q || `${s.name} ${s.command} ${s.category}`.toLowerCase().includes(q)) {
-            out.push({
-              id: `snip-${s.id}`,
-              label: s.name,
-              subtitle: s.command,
-              tag: s.category || undefined,
-              shortcut: 'Ctrl+↵ 执行',
-              title: 'Enter 插入到终端 · Ctrl+Enter 立即执行',
-              category: '命令片段',
-              icon: <Code2 size={14} />,
-              run: (executeNow) => onRunSnippet(s, Boolean(executeNow)),
-            });
-          }
-        }
-      }
     }
 
     return out.slice(0, MAX_PALETTE_ITEMS);
@@ -368,7 +344,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onSelectTab,
     closedTabs,
     onReopenClosedTab,
-    snippets,
     splitSource,
     splitSourceLocalShell,
     hasActiveSession,
@@ -385,7 +360,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onToggleSFTP,
     onToggleTunnels,
     onSplit,
-    onRunSnippet,
   ]);
 
   useEffect(() => {
@@ -409,10 +383,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     el?.scrollIntoView({ block: 'nearest' });
   }, [selectedIdx]);
 
-  const execute = (item?: PaletteAction, executeFlag = false) => {
+  const execute = (item?: PaletteAction) => {
     if (!item) return;
     onClose();
-    item.run(executeFlag);
+    item.run();
     if (!item.opensModal) {
       onCloseRestoreFocus?.();
     }
@@ -432,7 +406,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <input
             ref={inputRef}
             aria-label={splitSource ? '选择分屏终端' : '搜索命令'}
-            placeholder={splitSource ? '选择分屏主机或本地终端，或输入 user@host…' : '搜索服务器、本地终端、命令片段、操作，或输入 user@host 快速连接…'}
+            placeholder={splitSource ? '选择分屏主机或本地终端，或输入 user@host…' : '搜索服务器、本地终端、操作，或输入 user@host 快速连接…'}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -454,7 +428,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               }
               if (e.key === 'Enter') {
                 e.preventDefault();
-                execute(items[selectedIdx], e.ctrlKey || e.metaKey);
+                execute(items[selectedIdx]);
               }
             }}
           />
@@ -500,7 +474,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     onMouseEnter={() => {
                       if (pointerMovedRef.current) setSelectedIdx(idx);
                     }}
-                    onClick={(e) => execute(item, e.ctrlKey || e.metaKey)}
+                    onClick={() => execute(item)}
                   >
                     <span style={{ display: 'inline-flex', width: 24, justifyContent: 'center', flexShrink: 0 }}>
                       {item.icon}

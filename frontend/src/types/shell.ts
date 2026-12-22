@@ -183,15 +183,6 @@ export interface ServerStats {
   collectedAt: number;
 }
 
-export interface Snippet {
-  id: string;
-  name: string;
-  category: string;
-  command: string;
-  description?: string;
-  pinned?: boolean;
-}
-
 export interface AppSettings {
   theme: 'light' | 'dark' | 'system';
   terminalTheme: string;
@@ -242,7 +233,6 @@ export interface LocalKeyInfo {
 
 export interface ImportSummary {
   profiles: number;
-  snippets: number;
   secrets: number;
 }
 
@@ -445,4 +435,4 @@ export interface ClosedTabSnapshot {
   closedAt: number;
 }
 
-export type DrawerMode = 'none' | 'sftp' | 'tunnels' | 'snippets';
+export type DrawerMode = 'none' | 'sftp' | 'tunnels';

@@ -40,7 +40,7 @@ func TestCleanV16DirectoryLayoutZeroLooseRootFiles(t *testing.T) {
 	}
 
 	// 2. Exercise every local storage surface: settings, profiles, consolidated credentials,
-	// snippets, agent config, agent token, bridge runtime, known_hosts, and audit log.
+	// agent config, agent token, bridge runtime, known_hosts, and audit log.
 	if _, err := SaveSettings(DefaultSettings()); err != nil {
 		t.Fatal(err)
 	}
@@ -56,9 +56,6 @@ func TestCleanV16DirectoryLayoutZeroLooseRootFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := RememberSecret(p2, "secret-two"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Snippets(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := SaveAgentConfig(DefaultAgentConfig()); err != nil {
@@ -118,7 +115,7 @@ func TestCleanV16DirectoryLayoutZeroLooseRootFiles(t *testing.T) {
 
 	// 4. Assert exact file placement in each subdirectory.
 	expectedSubfiles := map[string][]string{
-		"config":   {"agent.json", "profiles.json", "settings.json", "snippets.json"},
+		"config":   {"agent.json", "profiles.json", "settings.json"},
 		"security": {"agent-token.dpapi", "credentials.dpapi", "known_hosts"},
 		"logs":     {"audit.jsonl"},
 		"runtime":  {"bridge.json", "known_hosts.lock", "store.lock"},
